@@ -23,6 +23,10 @@ extern unsigned char _binary___gdn_gated_rms_norm_f8_gaudi2_o_start;
 extern unsigned char _binary___gdn_gated_rms_norm_f8_gaudi2_o_end;
 extern unsigned char _binary___lfm3_short_conv_decode_gaudi2_o_start;
 extern unsigned char _binary___lfm3_short_conv_decode_gaudi2_o_end;
+extern unsigned char _binary___qwen4_hc_combine_norm_gaudi2_o_start;
+extern unsigned char _binary___qwen4_hc_combine_norm_gaudi2_o_end;
+extern unsigned char _binary___qwen4_hc_gate_mix_gaudi2_o_start;
+extern unsigned char _binary___qwen4_hc_gate_mix_gaudi2_o_end;
 
 using inkling2_glue::CopyElf;
 using inkling2_glue::Is;
@@ -536,4 +540,148 @@ tpc_lib_api::GlueCodeReturn Lfm3ShortConvDecodeGaudi2::GetGcDefinitions(
 
     return CopyElf(out_defs, &_binary___lfm3_short_conv_decode_gaudi2_o_start,
                    &_binary___lfm3_short_conv_decode_gaudi2_o_end);
+}
+
+// ============================================================================
+// 6. Qwen4HcCombineNormGaudi2
+// ============================================================================
+
+tpc_lib_api::GlueCodeReturn Qwen4HcCombineNormGaudi2::GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME])
+{
+    strcpy(kernelName, kGuid);
+    return tpc_lib_api::GLUE_SUCCESS;
+}
+
+tpc_lib_api::GlueCodeReturn Qwen4HcCombineNormGaudi2::GetGcDefinitions(
+    tpc_lib_api::HabanaKernelParams* in_defs, tpc_lib_api::HabanaKernelInstantiation* out_defs)
+{
+    enum Input { RESIDUAL = 0, BLOCK_OUTPUT, INJECTION, NORM_W, NUM_INPUTS };
+    enum Output { COMBINED_OUT = 0, XN_OUT, NUM_OUTPUTS };
+
+    if (in_defs->inputTensorNr != NUM_INPUTS)
+    {
+        in_defs->inputTensorNr = NUM_INPUTS;
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_COUNT;
+    }
+    if (in_defs->outputTensorNr != NUM_OUTPUTS)
+    {
+        in_defs->outputTensorNr = NUM_OUTPUTS;
+        return tpc_lib_api::GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+    }
+    if (in_defs->nodeParams.nodeParams == nullptr || in_defs->nodeParams.nodeParamsSize < sizeof(Params))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const auto* params = static_cast<const Params*>(in_defs->nodeParams.nodeParams);
+    const uint64_t H = in_defs->inputTensors[BLOCK_OUTPUT].geometry.maxSizes[0];
+    const uint64_t B = in_defs->inputTensors[BLOCK_OUTPUT].geometry.maxSizes[1];
+    const uint64_t HC = static_cast<uint64_t>(params->hcCount);
+    if (B == 0 || H == 0 || (H % 64) != 0 || H > kMaxHidden || HC == 0 || HC > 64 || !IsPosFinite(params->eps))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const uint64_t hcH = HC * H;
+    const uint64_t resSz[] = {hcH, B};
+    const uint64_t boSz[] = {H, B};
+    const uint64_t injSz[] = {HC, B};
+    const uint64_t wSz[] = {hcH};
+
+    if (!Is(in_defs->inputTensors[RESIDUAL], tpc_lib_api::DATA_BF16, 2, resSz) ||
+        !Is(in_defs->inputTensors[BLOCK_OUTPUT], tpc_lib_api::DATA_BF16, 2, boSz) ||
+        !Is(in_defs->inputTensors[INJECTION], tpc_lib_api::DATA_BF16, 2, injSz) ||
+        !Is(in_defs->inputTensors[NORM_W], tpc_lib_api::DATA_BF16, 1, wSz) ||
+        !Is(in_defs->outputTensors[COMBINED_OUT], tpc_lib_api::DATA_BF16, 2, resSz) ||
+        !Is(in_defs->outputTensors[XN_OUT], tpc_lib_api::DATA_BF16, 2, resSz))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    out_defs->indexSpaceRank = 3;
+    out_defs->indexSpaceGeometry[0] = 1;
+    out_defs->indexSpaceGeometry[1] = HC;
+    out_defs->indexSpaceGeometry[2] = B;
+
+    auto mapStream2D = [&](tpc_lib_api::TensorAccessPattern& p) {
+        Map(p.mapping[0], 1, static_cast<float>(H), 0, static_cast<float>(H - 1));
+        Map(p.mapping[1], 2, 1, 0, 0);
+    };
+    mapStream2D(out_defs->inputTensorAccessPattern[RESIDUAL]);
+    mapStream2D(out_defs->outputTensorAccessPattern[COMBINED_OUT]);
+    mapStream2D(out_defs->outputTensorAccessPattern[XN_OUT]);
+    {
+        auto& apBo = out_defs->inputTensorAccessPattern[BLOCK_OUTPUT];
+        Map(apBo.mapping[0], 0, 0, 0, static_cast<float>(H - 1));
+        apBo.mapping[0].allRequired = true;
+        Map(apBo.mapping[1], 2, 1, 0, 0);
+    }
+    out_defs->inputTensorAccessPattern[INJECTION].allRequired = true;
+    Map(out_defs->inputTensorAccessPattern[NORM_W].mapping[0], 1, static_cast<float>(H), 0, static_cast<float>(H - 1));
+
+    out_defs->kernel.paramsNr = 3;
+    memcpy(&out_defs->kernel.scalarParams[0], &params->eps, sizeof(float));
+    out_defs->kernel.scalarParams[1] = params->hcCount;
+    out_defs->kernel.scalarParams[2] = params->hasInjection ? 1 : 0;
+
+    return CopyElf(out_defs, &_binary___qwen4_hc_combine_norm_gaudi2_o_start,
+                   &_binary___qwen4_hc_combine_norm_gaudi2_o_end);
+}
+
+// ============================================================================
+// 7. Qwen4HcGateMixGaudi2
+// ============================================================================
+
+tpc_lib_api::GlueCodeReturn Qwen4HcGateMixGaudi2::GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME])
+{
+    strcpy(kernelName, kGuid);
+    return tpc_lib_api::GLUE_SUCCESS;
+}
+
+tpc_lib_api::GlueCodeReturn Qwen4HcGateMixGaudi2::GetGcDefinitions(
+    tpc_lib_api::HabanaKernelParams* in_defs, tpc_lib_api::HabanaKernelInstantiation* out_defs)
+{
+    enum Input { XN = 0, GATE, NUM_INPUTS };
+    enum Output { BLOCK_INPUT = 0, NUM_OUTPUTS };
+
+    if (in_defs->inputTensorNr != NUM_INPUTS)
+    {
+        in_defs->inputTensorNr = NUM_INPUTS;
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_COUNT;
+    }
+    if (in_defs->outputTensorNr != NUM_OUTPUTS)
+    {
+        in_defs->outputTensorNr = NUM_OUTPUTS;
+        return tpc_lib_api::GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+    }
+    if (in_defs->nodeParams.nodeParams == nullptr || in_defs->nodeParams.nodeParamsSize < sizeof(Params))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const auto* params = static_cast<const Params*>(in_defs->nodeParams.nodeParams);
+    const uint64_t H = in_defs->outputTensors[BLOCK_INPUT].geometry.maxSizes[0];
+    const uint64_t B = in_defs->outputTensors[BLOCK_INPUT].geometry.maxSizes[1];
+    const uint64_t HC = static_cast<uint64_t>(params->hcCount);
+    if (B == 0 || H == 0 || (H % 64) != 0 || HC == 0 || HC > 64)
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const uint64_t inSz[] = {HC * H, B};
+    const uint64_t outSz[] = {H, B};
+    if (!Is(in_defs->inputTensors[XN], tpc_lib_api::DATA_BF16, 2, inSz) ||
+        !Is(in_defs->inputTensors[GATE], tpc_lib_api::DATA_BF16, 2, inSz) ||
+        !Is(in_defs->outputTensors[BLOCK_INPUT], tpc_lib_api::DATA_BF16, 2, outSz))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    out_defs->indexSpaceRank = 2;
+    out_defs->indexSpaceGeometry[0] = H / 64;
+    out_defs->indexSpaceGeometry[1] = B;
+
+    for (int i = 0; i < NUM_INPUTS; i++)
+    {
+        auto& ap = out_defs->inputTensorAccessPattern[i];
+        Map(ap.mapping[0], 0, 0, 0, static_cast<float>(HC * H - 1));
+        ap.mapping[0].allRequired = true;
+        Map(ap.mapping[1], 1, 1, 0, 0);
+    }
+    Map(out_defs->outputTensorAccessPattern[BLOCK_INPUT].mapping[0], 0, 64, 0, 63);
+    Map(out_defs->outputTensorAccessPattern[BLOCK_INPUT].mapping[1], 1, 1, 0, 0);
+
+    out_defs->kernel.paramsNr = 1;
+    out_defs->kernel.scalarParams[0] = params->hcCount;
+
+    return CopyElf(out_defs, &_binary___qwen4_hc_gate_mix_gaudi2_o_start,
+                   &_binary___qwen4_hc_gate_mix_gaudi2_o_end);
 }

@@ -32,4 +32,16 @@ struct Lfm3ShortConvDecodeParams
 {
     int hasBias;
 };
+
+struct Qwen4HcCombineNormParams
+{
+    float eps;
+    int hcCount;
+    int hasInjection;
+};
+
+struct Qwen4HcGateMixParams
+{
+    int hcCount;
+};
 }  // namespace gaudi2_fp8_params

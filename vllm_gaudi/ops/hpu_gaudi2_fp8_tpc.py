@@ -174,6 +174,12 @@ def has_lfm3_short_conv_decode() -> bool:
     return gaudi_envs.VLLM_HPU_TPC_LFM3_SHORT_CONV and ensure_gaudi2_fp8_tpc_loaded()
 
 
+def has_qwen4_hc_tpc() -> bool:
+    return (ensure_gaudi2_fp8_tpc_loaded()
+            and hasattr(torch.ops.custom_op, "qwen4_hc_combine_norm")
+            and hasattr(torch.ops.custom_op, "qwen4_hc_gate_mix"))
+
+
 def _silu_mul_f8_supported(act_fn: torch.nn.Module, x: torch.Tensor, linear: LinearBase) -> bool:
     if not isinstance(act_fn, SiluAndMul) or x.dtype != torch.bfloat16 or x.device.type != "hpu":
         return False

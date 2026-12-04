@@ -33,6 +33,12 @@ constexpr const char* kGdnGatedRmsF8Guid = "gdn_gated_rms_norm_f8_gaudi2";
 constexpr const char* kLfm3ShortConvSchema = "custom_op::lfm3_short_conv_decode";
 constexpr const char* kLfm3ShortConvGuid = "lfm3_short_conv_decode_gaudi2";
 
+constexpr const char* kQwen4HcCombineNormSchema = "custom_op::qwen4_hc_combine_norm";
+constexpr const char* kQwen4HcCombineNormGuid = "qwen4_hc_combine_norm_gaudi2";
+
+constexpr const char* kQwen4HcGateMixSchema = "custom_op::qwen4_hc_gate_mix";
+constexpr const char* kQwen4HcGateMixGuid = "qwen4_hc_gate_mix_gaudi2";
+
 constexpr int64_t kMaxRmsNormDim = 12288;
 constexpr int64_t kMaxSiluMulDim = 28672;
 constexpr int64_t kMaxGdnValueHeads = 128;
@@ -41,6 +47,8 @@ using gaudi2_fp8_params::AddRmsNormF8Params;
 using gaudi2_fp8_params::GdnGatedRmsNormF8Params;
 using gaudi2_fp8_params::GdnPrepDecodeParams;
 using gaudi2_fp8_params::Lfm3ShortConvDecodeParams;
+using gaudi2_fp8_params::Qwen4HcCombineNormParams;
+using gaudi2_fp8_params::Qwen4HcGateMixParams;
 using gaudi2_fp8_params::SiluMulF8Params;
 
 inline bool IsPosFinite(double v)
@@ -154,6 +162,36 @@ std::shared_ptr<void> FillLfm3ShortConvParams(const at::Stack& inputs, size_t& s
     return params;
 }
 
+habana::PartialOutputMetaDataVector Qwen4HcCombineNormOutputMeta(const at::Stack& inputs)
+{
+    const auto res = inputs[0].toTensor();  // [B, HC*H]
+    return {{c10::ScalarType::BFloat16, {res.size(0), res.size(1)}},
+            {c10::ScalarType::BFloat16, {res.size(0), res.size(1)}}};
+}
+
+std::shared_ptr<void> FillQwen4HcCombineNormParams(const at::Stack& inputs, size_t& size)
+{
+    HPU_PARAMS_STUB(Qwen4HcCombineNormParams);
+    params->eps = static_cast<float>(inputs[4].toDouble());
+    params->hcCount = static_cast<int>(inputs[5].toInt());
+    params->hasInjection = inputs[6].toInt() != 0 ? 1 : 0;
+    return params;
+}
+
+habana::PartialOutputMetaDataVector Qwen4HcGateMixOutputMeta(const at::Stack& inputs)
+{
+    const auto xn = inputs[0].toTensor();  // [B, HC*H]
+    const int64_t hc = inputs[2].toInt();
+    return {{c10::ScalarType::BFloat16, {xn.size(0), xn.size(1) / hc}}};
+}
+
+std::shared_ptr<void> FillQwen4HcGateMixParams(const at::Stack& inputs, size_t& size)
+{
+    HPU_PARAMS_STUB(Qwen4HcGateMixParams);
+    params->hcCount = static_cast<int>(inputs[2].toInt());
+    return params;
+}
+
 bool Register()
 {
     habana::custom_op::registerUserCustomOp(kAddRmsNormF8Schema, kAddRmsNormF8Guid, AddRmsNormF8OutputMeta,
@@ -169,6 +207,10 @@ bool Register()
                                             FillGdnGatedRmsF8Params);
     habana::custom_op::registerUserCustomOp(kLfm3ShortConvSchema, kLfm3ShortConvGuid, Lfm3ShortConvOutputMeta,
                                             FillLfm3ShortConvParams);
+    habana::custom_op::registerUserCustomOp(kQwen4HcCombineNormSchema, kQwen4HcCombineNormGuid,
+                                            Qwen4HcCombineNormOutputMeta, FillQwen4HcCombineNormParams);
+    habana::custom_op::registerUserCustomOp(kQwen4HcGateMixSchema, kQwen4HcGateMixGuid, Qwen4HcGateMixOutputMeta,
+                                            FillQwen4HcGateMixParams);
     return true;
 }
 
@@ -393,6 +435,59 @@ std::tuple<at::Tensor, at::Tensor> Lfm3ShortConvDecodeMeta(at::Tensor bcx, at::T
     auto opts = bcx.options().dtype(c10::ScalarType::BFloat16);
     return {bcx.new_empty_symint({b, d}, opts), bcx.new_empty_symint({b, state_len, d}, opts)};
 }
+
+std::tuple<at::Tensor, at::Tensor> Qwen4HcCombineNorm(at::Tensor residual, at::Tensor block_output,
+                                                      at::Tensor injection, at::Tensor norm_w, double eps,
+                                                      int64_t hc_count, int64_t has_injection)
+{
+    TORCH_CHECK(residual.dim() == 2 && block_output.dim() == 2 && injection.dim() == 2 && norm_w.dim() == 1,
+                "qwen4_hc_combine_norm expects 2D residual/block_output/injection and 1D norm_w");
+    TORCH_CHECK(residual.is_contiguous() && block_output.is_contiguous() && injection.is_contiguous() &&
+                    norm_w.is_contiguous(),
+                "qwen4_hc_combine_norm inputs must be contiguous");
+    TORCH_CHECK(residual.scalar_type() == c10::ScalarType::BFloat16 &&
+                    block_output.scalar_type() == c10::ScalarType::BFloat16 &&
+                    injection.scalar_type() == c10::ScalarType::BFloat16 &&
+                    norm_w.scalar_type() == c10::ScalarType::BFloat16,
+                "qwen4_hc_combine_norm inputs must be bfloat16");
+    const int64_t b = block_output.size(0), h = block_output.size(1);
+    TORCH_CHECK(b > 0 && h > 0 && (h % 64) == 0 && h <= 4096 && hc_count > 0 && hc_count <= 64 &&
+                    residual.size(0) == b && residual.size(1) == hc_count * h && injection.size(0) == b &&
+                    injection.size(1) == hc_count && norm_w.size(0) == hc_count * h && IsPosFinite(eps),
+                "qwen4_hc_combine_norm input shapes or eps incompatible");
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kQwen4HcCombineNormSchema);
+    auto outs = op.execute({residual, block_output, injection, norm_w, eps, hc_count, has_injection});
+    return {outs[0], outs[1]};
+}
+
+std::tuple<at::Tensor, at::Tensor> Qwen4HcCombineNormMeta(at::Tensor residual, at::Tensor, at::Tensor, at::Tensor,
+                                                          double, int64_t, int64_t)
+{
+    const auto b = residual.sym_size(0), d = residual.sym_size(1);
+    auto opts = residual.options().dtype(c10::ScalarType::BFloat16);
+    return {residual.new_empty_symint({b, d}, opts), residual.new_empty_symint({b, d}, opts)};
+}
+
+at::Tensor Qwen4HcGateMix(at::Tensor xn, at::Tensor gate, int64_t hc_count)
+{
+    TORCH_CHECK(xn.dim() == 2 && gate.dim() == 2 && xn.is_contiguous() && gate.is_contiguous(),
+                "qwen4_hc_gate_mix expects contiguous 2D xn and gate");
+    TORCH_CHECK(xn.scalar_type() == c10::ScalarType::BFloat16 && gate.scalar_type() == c10::ScalarType::BFloat16,
+                "qwen4_hc_gate_mix inputs must be bfloat16");
+    const int64_t b = xn.size(0), hc_h = xn.size(1);
+    TORCH_CHECK(b > 0 && hc_h > 0 && hc_count > 0 && hc_count <= 64 && (hc_h % hc_count) == 0 &&
+                    ((hc_h / hc_count) % 64) == 0 && gate.sizes() == xn.sizes(),
+                "qwen4_hc_gate_mix input shapes incompatible");
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kQwen4HcGateMixSchema);
+    return op.execute({xn, gate, hc_count})[0];
+}
+
+at::Tensor Qwen4HcGateMixMeta(at::Tensor xn, at::Tensor, int64_t hc_count)
+{
+    TORCH_CHECK(hc_count > 0, "qwen4_hc_gate_mix requires hc_count > 0");
+    const auto b = xn.sym_size(0), h = xn.sym_size(1) / hc_count;
+    return xn.new_empty_symint({b, h}, xn.options().dtype(c10::ScalarType::BFloat16));
+}
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(custom_op, m)
@@ -410,6 +505,9 @@ TORCH_LIBRARY_FRAGMENT(custom_op, m)
     m.def("gdn_gated_rms_norm_f8(Tensor x, Tensor z, Tensor weight, float eps, float fp8_max) -> (Tensor, Tensor)");
     m.def("lfm3_short_conv_decode(Tensor bcx, Tensor conv_state, Tensor load_idx, Tensor taps, Tensor bias, "
           "int has_bias) -> (Tensor, Tensor)");
+    m.def("qwen4_hc_combine_norm(Tensor residual, Tensor block_output, Tensor injection, Tensor norm_w, "
+          "float eps, int hc_count, int has_injection) -> (Tensor, Tensor)");
+    m.def("qwen4_hc_gate_mix(Tensor xn, Tensor gate, int hc_count) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(custom_op, HPU, m)
 {
@@ -420,6 +518,8 @@ TORCH_LIBRARY_IMPL(custom_op, HPU, m)
     m.impl("gdn_prep_decode", GdnPrepDecode);
     m.impl("gdn_gated_rms_norm_f8", GdnGatedRmsNormF8);
     m.impl("lfm3_short_conv_decode", Lfm3ShortConvDecode);
+    m.impl("qwen4_hc_combine_norm", Qwen4HcCombineNorm);
+    m.impl("qwen4_hc_gate_mix", Qwen4HcGateMix);
 }
 TORCH_LIBRARY_IMPL(custom_op, Meta, m)
 {
@@ -430,6 +530,8 @@ TORCH_LIBRARY_IMPL(custom_op, Meta, m)
     m.impl("gdn_prep_decode", GdnPrepDecodeMeta);
     m.impl("gdn_gated_rms_norm_f8", GdnGatedRmsNormF8Meta);
     m.impl("lfm3_short_conv_decode", Lfm3ShortConvDecodeMeta);
+    m.impl("qwen4_hc_combine_norm", Qwen4HcCombineNormMeta);
+    m.impl("qwen4_hc_gate_mix", Qwen4HcGateMixMeta);
 }
 
 static const bool kRegistered = Register();

@@ -43,6 +43,7 @@ Upstream references are to the vLLM pin baked into this image.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 from collections.abc import Iterable
@@ -442,6 +443,14 @@ class HpuGatedResidual(nn.Module):
             quant_config=None,
             prefix=maybe_prefix(prefix, "input_mix_weight_up"),
         )
+        from vllm_gaudi.ops.hpu_gaudi2_fp8_tpc import has_qwen4_hc_tpc
+        self._use_tpc_hc = (
+            os.environ.get("VLLM_HPU_QWEN4_TPC_HC", "1") != "0"
+            and self.hidden_size % 64 == 0
+            and self.hidden_size <= 4096
+            and self.hc_count <= 64
+            and has_qwen4_hc_tpc()
+        )
 
     # -- HC ops (same rounding boundaries as the Triton kernels) -------------
 
@@ -475,7 +484,14 @@ class HpuGatedResidual(nn.Module):
             injection = None
         lora = self._hc_silu(lora, self.hc_count)
         gate, _ = self.input_mix_weight_up(lora)
-        block_input = self._hc_gate_mix(xn, gate, self.hc_count)
+        if (self._use_tpc_hc and xn.ndim == 2 and xn.shape[0] > 0
+                and xn.dtype == torch.bfloat16 and gate.dtype == torch.bfloat16
+                and xn.device.type == "hpu"):
+            block_input = torch.ops.custom_op.qwen4_hc_gate_mix(
+                xn.contiguous(), gate.contiguous(), self.hc_count
+            )
+        else:
+            block_input = self._hc_gate_mix(xn, gate, self.hc_count)
         return block_input, injection
 
     def mix(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -505,8 +521,30 @@ class HpuGatedResidual(nn.Module):
         prev_block_output: torch.Tensor,
         prev_injection: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        combined = self.combine(hidden_states, prev_block_output, prev_injection)
-        xn = self._grouped_norm(combined)
+        if (self._use_tpc_hc and hidden_states.ndim == 2 and hidden_states.shape[0] > 0
+                and hidden_states.dtype == torch.bfloat16
+                and prev_block_output.dtype == torch.bfloat16
+                and self.hc_norm.weight.dtype == torch.bfloat16
+                and (prev_injection is None or prev_injection.dtype == torch.bfloat16)
+                and hidden_states.device.type == "hpu"):
+            has_inj = 1 if prev_injection is not None else 0
+            inj_t = (
+                prev_injection.contiguous()
+                if prev_injection is not None
+                else hidden_states.new_empty((hidden_states.shape[0], self.hc_count))
+            )
+            combined, xn = torch.ops.custom_op.qwen4_hc_combine_norm(
+                hidden_states.contiguous(),
+                prev_block_output.contiguous(),
+                inj_t,
+                self.hc_norm.weight.contiguous(),
+                float(self.hc_norm.variance_epsilon),
+                self.hc_count,
+                has_inj,
+            )
+        else:
+            combined = self.combine(hidden_states, prev_block_output, prev_injection)
+            xn = self._grouped_norm(combined)
         block_input, injection = self._mix(xn)
         return combined, block_input, injection
 
@@ -679,7 +717,7 @@ class HpuQSAIndexer(nn.Module):
         device = raw_keys.device
         num_tokens = raw_keys.shape[0]
         cr = self.compress_ratio
-        slot = self._token_slots(md, request_slots, num_tokens).clamp(0, self.num_slots - 1)
+        slot = self._token_slots(md, request_slots, num_tokens).to(torch.int32).clamp(0, self.num_slots - 1).to(torch.int64)
 
         # In-chunk members are those with logical position >= the chunk's
         # first position (prefill: ctx0; decode: the token's own position,
@@ -732,10 +770,11 @@ class HpuQSAIndexer(nn.Module):
         # produces one pooled row; earlier tokens in the same group would
         # duplicate-index the same (slot, group_row). Gate on (lp+1)%cr==0.
         group_row = torch.div(logical_positions, cr, rounding_mode="floor")
-        store_ok = token_mask & ((logical_positions + 1) % cr == 0) & (group_row < self.max_rows_per_req)
+        store_ok = token_mask & ((logical_positions + 1) % cr == 0) & (group_row >= 0) & (group_row < self.max_rows_per_req)
         rows = store_ok.nonzero(as_tuple=False).reshape(-1)
         if rows.numel():
-            flat = slot[rows] * self.max_rows_per_req + group_row[rows]
+            # Compute flat index in int32 first to avoid uninitialized upper 32-bit lanes on HPU int64 arithmetic.
+            flat = (slot[rows].to(torch.int32) * self.max_rows_per_req + group_row[rows].to(torch.int32)).to(torch.int64)
             assert flat.max().item() < self.num_slots * self.max_rows_per_req, \
                 f"QSA slot overflow: flat {flat.max().item()} >= {self.num_slots * self.max_rows_per_req} (num_slots={self.num_slots}, max_rows={self.max_rows_per_req}); increase num_slots bound"
             self.compressed_cache.view(-1,
@@ -783,7 +822,7 @@ class HpuQSAIndexer(nn.Module):
         max_visible = int(visible.max().item()) if visible.numel() else 0
         if max_visible <= 0:
             return block_indices, visible
-        slot = self._token_slots(md, request_slots, num_tokens).clamp(0, self.num_slots - 1)
+        slot = self._token_slots(md, request_slots, num_tokens).to(torch.int32).clamp(0, self.num_slots - 1).to(torch.int64)
         table = self.compressed_cache.view(-1, self.index_head_dim)
         total_rows = self.num_slots * self.max_rows_per_req
 
@@ -1223,9 +1262,13 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
 
             # Maintain indexer compressed side-cache if >2048 context is reachable.
             if self.max_model_len > self.indexer.token_topk and qlen > 0:
-                projected_qk, _ = self.indexer.index_qk_proj(hidden_states[:qlen])
-                raw_k = projected_qk[:, self.indexer.index_n_heads * self.indexer.index_head_dim:]
-                raw_k = raw_k.view(qlen, self.indexer.index_kv_heads, self.indexer.index_head_dim)[:, 0, :]
+                k_w = getattr(self.indexer, "_index_k_weight", None)
+                if k_w is not None and hidden_states.dtype == k_w.dtype:
+                    raw_k = torch.nn.functional.linear(hidden_states[:qlen], k_w)
+                else:
+                    projected_qk, _ = self.indexer.index_qk_proj(hidden_states[:qlen])
+                    raw_k = projected_qk[:, self.indexer.index_n_heads * self.indexer.index_head_dim:]
+                    raw_k = raw_k.view(qlen, self.indexer.index_kv_heads, self.indexer.index_head_dim)[:, 0, :]
                 slot_id = int(md.request_slots[0].item()) % self.num_slots
                 ratio = self.indexer.compress_ratio
                 n_full = qlen // ratio
@@ -1358,9 +1401,13 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
             kc, vc = self.kv_cache
             # Keep indexer side-cache updated only when long contexts (>2048) are reachable.
             if self.max_model_len > self.indexer.token_topk:
-                projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
-                raw_k = projected_qk[:, self.indexer.index_n_heads * self.indexer.index_head_dim:]
-                raw_k = raw_k.view(num_tokens, self.indexer.index_kv_heads, self.indexer.index_head_dim)[:, 0, :]
+                k_w = getattr(self.indexer, "_index_k_weight", None)
+                if k_w is not None and hidden_states.dtype == k_w.dtype:
+                    raw_k = torch.nn.functional.linear(hidden_states, k_w)
+                else:
+                    projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
+                    raw_k = projected_qk[:, self.indexer.index_n_heads * self.indexer.index_head_dim:]
+                    raw_k = raw_k.view(num_tokens, self.indexer.index_kv_heads, self.indexer.index_head_dim)[:, 0, :]
                 safe_slots, valid = md.decode_safe_slots(self.num_slots)
                 sl_src = md.decode_total_seq_lens if md.decode_total_seq_lens is not None else md.seq_lens_tensor
                 sl = sl_src.reshape(-1)[:num_tokens].to(torch.int32)
@@ -2150,6 +2197,38 @@ class HpuQwen4ExpDecoderLayer(nn.Module):
         return hidden_states, mlp_out, injection
 
 
+class HpuQwen4ExpGDNDecoderLayer(HpuQwen4ExpDecoderLayer):
+    """Distinct forward code object for GDN layers so Dynamo static_modules
+    guards on QSA ``self_attn`` never collide with GDN layers."""
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        prev_block_output: torch.Tensor | None,
+        prev_injection: torch.Tensor | None,
+        positions: torch.Tensor,
+        ple_md: HpuQwen4ExpForwardMetadata | None,
+        input_ids: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return super().forward(hidden_states, prev_block_output, prev_injection, positions, ple_md, input_ids)
+
+
+class HpuQwen4ExpQSADecoderLayer(HpuQwen4ExpDecoderLayer):
+    """Distinct forward code object for QSA layers so Dynamo static_modules
+    guards on GDN ``linear_attn`` never collide with QSA layers."""
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        prev_block_output: torch.Tensor | None,
+        prev_injection: torch.Tensor | None,
+        positions: torch.Tensor,
+        ple_md: HpuQwen4ExpForwardMetadata | None,
+        input_ids: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return super().forward(hidden_states, prev_block_output, prev_injection, positions, ple_md, input_ids)
+
+
 # ---------------------------------------------------------------------------
 # Model
 # ---------------------------------------------------------------------------
@@ -2272,9 +2351,11 @@ class HpuQwen4ExpModel(nn.Module):
 
         def get_layer(prefix: str) -> HpuQwen4ExpDecoderLayer:
             layer_idx = int(prefix.split(".")[-1])
-            return HpuQwen4ExpDecoderLayer(
+            lt = layer_types[layer_idx]
+            cls = HpuQwen4ExpGDNDecoderLayer if lt == "linear_attention" else HpuQwen4ExpQSADecoderLayer
+            return cls(
                 vllm_config,
-                layer_types[layer_idx],
+                lt,
                 layer_idx,
                 ple_map.get(layer_idx),
                 num_slots=self.num_slots,
@@ -2295,6 +2376,10 @@ class HpuQwen4ExpModel(nn.Module):
             prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
         )
         self._hpu_decode_group_start: int = 0
+        self._warmed_decode_keys: set[tuple[Any, ...]] = set()
+        self._skip_decode_guards: bool = (
+            os.environ.get("VLLM_HPU_QWEN4_SKIP_DECODE_GUARDS", "1") != "0"
+        )
         logger.info(
             "HpuQwen4ExpModel: slots=%d max_rows/req=%d layers=%d",
             self.num_slots,
@@ -2303,14 +2388,27 @@ class HpuQwen4ExpModel(nn.Module):
         )
 
     def process_weights_after_loading(self) -> None:
-        """Optionally quantize large non-MoE BF16 linear weights to per-channel FP8 on HPU.
+        """Post-load weight preparation for Qwen4 on HPU.
 
-        Enabled by ``VLLM_HPU_QWEN4_FP8_LINEAR=1``. Converts large BF16 linears
-        (>= ``VLLM_HPU_QWEN4_FP8_LINEAR_MIN_ELEMS``, default 8M elements: GDN
-        ``in_proj_qkvz``/``out_proj`` and QSA ``qkv_proj``/``o_proj``) to
-        contiguous [K, N] per-channel FP8, releasing BF16 weights and exposing
-        ``kFp8DynamicTokenSym`` so GDN ``out_proj`` activates ``gdn_gated_rms_norm_f8``.
+        1. Pre-slices the key-only rows of ``indexer.index_qk_proj`` (128 of 640
+           output rows) so dense decode / causal SDPA prefill skip 5x wasted
+           indexer query projection work.
+        2. When ``VLLM_HPU_QWEN4_FP8_LINEAR=1``, quantizes large BF16 linears
+           (>= ``VLLM_HPU_QWEN4_FP8_LINEAR_MIN_ELEMS``, default 8M elements: GDN
+           ``in_proj_qkvz``/``out_proj`` and QSA ``qkv_proj``/``o_proj``) to
+           contiguous [K, N] per-channel FP8, releasing BF16 weights and exposing
+           ``kFp8DynamicTokenSym`` so GDN ``out_proj`` activates ``gdn_gated_rms_norm_f8``.
         """
+        for layer in self.layers:
+            attn = getattr(layer, "self_attn", None)
+            indexer = getattr(attn, "indexer", None)
+            if indexer is not None and not hasattr(indexer, "_index_k_weight"):
+                w_qk = getattr(indexer.index_qk_proj, "weight", None)
+                if w_qk is not None and w_qk.dtype == torch.bfloat16:
+                    q_dim = indexer.index_n_heads * indexer.index_head_dim
+                    k_w = w_qk.data[q_dim:q_dim + indexer.index_head_dim, :].contiguous()
+                    indexer.register_buffer("_index_k_weight", k_w, persistent=False)
+
         if os.environ.get("VLLM_HPU_QWEN4_FP8_LINEAR", "0") != "1":
             return
         if getattr(self, "_qwen4_fp8_linears_done", False):
@@ -2388,24 +2486,23 @@ class HpuQwen4ExpModel(nn.Module):
 
         import types
         groups: list[nn.Module] = []
-        variants: dict[tuple, type] = {}
-        for off in range(0, len(tail_layers), g):
+        fwd = HpuQwen4ExpDecodeLayerGroup.forward
+        for gi, off in enumerate(range(0, len(tail_layers), g)):
             chunk = tail_layers[off:off + g]
             is_last = (off + g) >= len(tail_layers)
             grp = HpuQwen4ExpDecodeLayerGroup(
                 chunk,
                 final_mixer=self.hyper_connection_mixer if is_last else None,
             )
-            key = (tuple(l.layer_type for l in chunk), is_last)
-            if key not in variants:
-                fwd = HpuQwen4ExpDecodeLayerGroup.forward
-                code = fwd.__code__.replace(co_name=f"forward_q4g{len(variants)}")
-                variants[key] = type(
-                    f"HpuQwen4ExpDecodeLayerGroupV{len(variants)}",
-                    (HpuQwen4ExpDecodeLayerGroup, ),
-                    {"forward": types.FunctionType(code, fwd.__globals__, code.co_name, fwd.__defaults__, fwd.__closure__)},
-                )
-            grp.__class__ = variants[key]
+            # Distinct forward code object per group so Dynamo cache entries
+            # never collide under VLLM_FULL_WARMUP=1 (skip_guard_eval_unsafe).
+            code = fwd.__code__.replace(co_name=f"forward_q4g{gi}")
+            grp_cls = type(
+                f"HpuQwen4ExpDecodeLayerGroupG{gi}",
+                (HpuQwen4ExpDecodeLayerGroup, ),
+                {"forward": types.FunctionType(code, fwd.__globals__, code.co_name, fwd.__defaults__, fwd.__closure__)},
+            )
+            grp.__class__ = grp_cls
             groups.append(compile_fn(grp))
         object.__setattr__(self, "_hpu_decode_groups", tuple(groups))
         object.__setattr__(self, "_hpu_decode_group_start", start_idx)
@@ -2448,6 +2545,30 @@ class HpuQwen4ExpModel(nn.Module):
                 and ple_md is not None
                 and not ple_md.is_prompt
                 and ple_md.qsa_dense_decode_ok):
+            raw_md = ple_md.raw_attn_metadata
+            load_idx = getattr(raw_md, "load_indices_tensor", None)
+            store_idx = getattr(raw_md, "store_indices_tensor", None)
+            gdn_acc = getattr(raw_md, "gdn_num_accepted", None)
+            dec_key = (
+                num_tokens,
+                int(raw_md.block_list.shape[0]) if raw_md.block_list is not None else 0,
+                tuple(raw_md.attn_bias.shape) if raw_md.attn_bias is not None else (),
+                raw_md.block_mapping is not None,
+                raw_md.block_groups is not None,
+                getattr(raw_md, "decode_total_seq_lens_tensor", None) is not None,
+                bool(getattr(raw_md, "direct_gdn_state", False)),
+                tuple(load_idx.shape) if load_idx is not None else None,
+                tuple(store_idx.shape) if store_idx is not None else None,
+                tuple(gdn_acc.shape) if gdn_acc is not None else None,
+                tuple(positions.shape),
+                positions.dtype,
+            )
+            skip_now = self._skip_decode_guards and dec_key in self._warmed_decode_keys
+            guard_ctx = (
+                torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+                if skip_now
+                else contextlib.nullcontext()
+            )
             for layer in self.layers[:self._hpu_decode_group_start]:
                 hidden_states, block_output, injection = layer(
                     hidden_states=hidden_states,
@@ -2457,10 +2578,16 @@ class HpuQwen4ExpModel(nn.Module):
                     ple_md=ple_md,
                     input_ids=input_ids,
                 )
-            for grp in decode_groups:
-                hidden_states, block_output, injection = grp(
-                    hidden_states, block_output, injection, positions
-                )
+            # Only wrap decode_groups (each has its own distinct forward code object),
+            # never self.layers[0..1] which share HpuQwen4ExpGDNDecoderLayer.forward
+            # across PLE and non-PLE GDN layers.
+            with guard_ctx:
+                for grp in decode_groups:
+                    hidden_states, block_output, injection = grp(
+                        hidden_states, block_output, injection, positions
+                    )
+            if not skip_now:
+                self._warmed_decode_keys.add(dec_key)
             return hidden_states
 
         for layer in self.layers:
