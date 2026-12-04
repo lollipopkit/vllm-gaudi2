@@ -11,7 +11,6 @@ public:
     static constexpr const char* kGuid = "gdn_decode_f32_gaudi2";
     static constexpr int kDim = 128;         // key / value head dim
     static constexpr int kColumns = 128;     // value columns per index-space member (both 64-lane halves)
-    static constexpr int kHeadsPerKey = 3;   // value heads per key head (kernel HEADS_PER_KEY)
 
     struct Params
     {

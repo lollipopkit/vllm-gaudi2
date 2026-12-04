@@ -85,6 +85,8 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
     image_seg_ids: Optional[torch.Tensor] = None
     indexer_block_index: Optional[torch.Tensor] = None
     block_logical_idx: Optional[torch.Tensor] = None
+    decode_total_seq_lens_tensor: Optional[torch.Tensor] = None
+    qsa_dense_decode_ok: bool = False
 
     def seq_len(self):
         return self.slot_mapping.size(-1)
@@ -164,7 +166,9 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                              block_logical_idx=None,
                              mamba_spec_load_indices=None,
                              mamba_spec_store_indices=None,
-                             mamba_spec_conv_offsets=None):
+                             mamba_spec_conv_offsets=None,
+                             decode_total_seq_lens_tensor=None,
+                             qsa_dense_decode_ok=False):
         return cls(is_prompt=False,
                    block_mapping=None,
                    alibi_blocks=None,
@@ -194,4 +198,6 @@ class HPUAttentionMetadataV1(HPUAttentionMetadata):
                    block_logical_idx=block_logical_idx,
                    mamba_spec_load_indices=mamba_spec_load_indices,
                    mamba_spec_store_indices=mamba_spec_store_indices,
-                   mamba_spec_conv_offsets=mamba_spec_conv_offsets)
+                   mamba_spec_conv_offsets=mamba_spec_conv_offsets,
+                   decode_total_seq_lens_tensor=decode_total_seq_lens_tensor,
+                   qsa_dense_decode_ok=qsa_dense_decode_ok)

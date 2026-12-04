@@ -141,3 +141,187 @@ def gather_silu_fp8_moe(
     gathered_weights = gate_weights.index_select(1, gather_ids).t()  # [G, T]
     out = (expert_outputs * gathered_weights.unsqueeze(-1)).sum(0)  # [T, H] f32
     return out.to(x.dtype)
+
+
+def can_pack_tpc_swiglu_fp8_moe(layer) -> bool:
+    """Return True if layer's per-channel FP8 silu MoE weights fit the Gaudi2 TPC GEMV kernels."""
+    from vllm_gaudi.models.inkling2.hpu.tpc_ops import has_tpc_moe
+
+    if not has_tpc_moe():
+        return False
+    w13 = getattr(layer, "w13_weight", None)
+    w2 = getattr(layer, "w2_weight", None)
+    s13 = getattr(layer, "w13_weight_scale_inv", None)
+    s2 = getattr(layer, "w2_weight_scale_inv", None)
+    if w13 is None or w2 is None or s13 is None or s2 is None:
+        return False
+    if w13.dtype != torch.float8_e4m3fn or w2.dtype != torch.float8_e4m3fn:
+        return False
+    e, two_i, h = w13.shape
+    if two_i % 2 != 0:
+        return False
+    inter = two_i // 2
+    return (
+        e <= 256
+        and h % 256 == 0
+        and inter % 128 == 0
+        and (h // 4) <= 640
+        and (inter // 4) <= 384
+        and (inter // 128) <= 32
+        and s13.shape == (e, two_i)
+        and s2.shape == (e, h)
+    )
+
+
+def pack_tpc_swiglu_fp8_moe_weights(layer) -> bool:
+    """Repack per-channel FP8 MoE weights in-place for zero-copy Gaudi2 TPC SwiGLU GEMV."""
+    if not can_pack_tpc_swiglu_fp8_moe(layer):
+        return False
+    e, two_i, h = layer.w13_weight.shape
+    inter = two_i // 2
+    n_w13_blks = inter // 128
+    n_w2_blks = h // 256
+
+    # vLLM FusedMoE stores w13 as concatenated [E, 2 (gate, up), I, H].
+    # Pack to [E, n_w13_blks, H, 256] (64 quads of [g_e, g_o, u_e, u_o])
+    # and s13 to [E, n_w13_blks, 2 (g/u), 2 (e/o), 64] flattened to [E, 2*I].
+    w13_p = (
+        layer.w13_weight.data.view(e, 2, n_w13_blks, 64, 2, h)
+        .permute(0, 2, 5, 3, 1, 4)
+        .contiguous()
+        .view(e, n_w13_blks, h, 256)
+    )
+    s13_p = (
+        layer.w13_weight_scale_inv.data.float()
+        .view(e, 2, n_w13_blks, 64, 2)
+        .permute(0, 2, 1, 4, 3)
+        .contiguous()
+        .view(e, two_i)
+    )
+    layer.register_buffer("_tpc_w13_packed", w13_p, persistent=False)
+    layer.register_buffer("_tpc_s13_packed", s13_p, persistent=False)
+    # Free w13 storage before allocating w2_p to keep peak HBM low during load.
+    layer.w13_weight.data = layer.w13_weight.data.new_empty((0,))
+    layer.w13_weight_scale_inv.data = layer.w13_weight_scale_inv.data.new_empty((0,))
+    # Pack w2 [E, H, I] -> [E, n_w2_blks, I_compact, 256] matching compact [even0..63, odd0..63] act_f8.
+    w2_p = (
+        layer.w2_weight.data.view(e, n_w2_blks, 2, 64, 2, n_w13_blks, 64, 2)
+        .permute(0, 1, 5, 7, 6, 3, 2, 4)
+        .contiguous()
+        .view(e, n_w2_blks, inter, 256)
+    )
+    s2_p = (
+        layer.w2_weight_scale_inv.data.float()
+        .view(e, n_w2_blks, 2, 64, 2)
+        .permute(0, 1, 2, 4, 3)
+        .contiguous()
+        .view(e, h)
+    )
+    layer.register_buffer("_tpc_w2_packed", w2_p, persistent=False)
+    layer.register_buffer("_tpc_s2_packed", s2_p, persistent=False)
+    layer._tpc_moe_meta = (e, inter, h)
+    layer.w2_weight.data = layer.w2_weight.data.new_empty((0,))
+    layer.w2_weight_scale_inv.data = layer.w2_weight_scale_inv.data.new_empty((0,))
+    if hasattr(layer, "moe_op"):
+        layer.moe_op = None
+    return True
+
+
+def _tpc_swiglu_fp8_moe_chunk(
+    layer,
+    x_chunk: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+) -> torch.Tensor:
+    """Zero-copy indirect FP8 SwiGLU MoE via Gaudi2 TPC kernels for M <= 16."""
+    from vllm_gaudi.models.inkling2.hpu.tpc_ops import has_tpc_moe_grouped
+
+    num_experts, inter, hidden = layer._tpc_moe_meta
+    m = x_chunk.shape[0]
+    topk = topk_ids.shape[-1]
+    n_groups = inter // 128
+    fp8_max = 240.0
+
+    experts_min = int(layer.moe_config.ep_rank * layer.local_num_experts)
+    if experts_min > 0 or layer.moe_config.ep_size > 1:
+        local_mask = (topk_ids >= experts_min) & (topk_ids < experts_min + num_experts)
+        local_ids = (topk_ids - experts_min).clamp(0, num_experts - 1).to(torch.int32).contiguous()
+        local_w = (topk_weights.float() * local_mask.float()).contiguous()
+    else:
+        local_ids = topk_ids.to(torch.int32).contiguous()
+        local_w = topk_weights.float().contiguous()
+
+    x_fp8, x_sc = _dynamic_quant(x_chunk)
+    x_q_i32 = x_fp8.contiguous().view(torch.int32)
+    x_sc_1d = x_sc.reshape(-1).float().contiguous()
+
+    if m >= 2 and m * topk <= 128 and has_tpc_moe_grouped():
+        group_meta, group_count = torch.ops.custom_op.inkling2_moe_group_experts(
+            local_ids, num_experts, n_groups, hidden // 256
+        )
+        act_f8, act_sc = torch.ops.custom_op.inkling2_moe_w13_grouped_f8(
+            x_q_i32,
+            x_sc_1d,
+            layer._tpc_w13_packed,
+            layer._tpc_s13_packed,
+            local_w,
+            group_meta,
+            group_count,
+            -1.0,
+            -1.0,
+            fp8_max,
+        )
+        partial = torch.ops.custom_op.inkling2_moe_w2_grouped_f8(
+            act_f8.view(m, topk, inter).view(torch.int32),
+            act_sc.view(m, topk, n_groups),
+            layer._tpc_w2_packed,
+            layer._tpc_s2_packed,
+            group_meta,
+            group_count,
+        )
+    else:
+        act_f8, act_sc = torch.ops.custom_op.inkling2_moe_w13_situ_f8(
+            x_q_i32,
+            x_sc_1d,
+            layer._tpc_w13_packed,
+            layer._tpc_s13_packed,
+            local_ids,
+            local_w,
+            -1.0,
+            -1.0,
+            fp8_max,
+        )
+        partial = torch.ops.custom_op.inkling2_moe_w2_f8(
+            act_f8.view(m, topk, inter).view(torch.int32),
+            act_sc.view(m, topk, n_groups),
+            layer._tpc_w2_packed,
+            layer._tpc_s2_packed,
+            local_ids,
+        )
+    return partial.view(m, topk, hidden).float().sum(dim=1).to(x_chunk.dtype)
+
+
+def tpc_swiglu_fp8_moe(
+    layer,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+) -> torch.Tensor:
+    """Zero-copy indirect FP8 SwiGLU MoE for arbitrary token count (chunks M > 16)."""
+    tokens = x.shape[0]
+    topk = topk_ids.shape[-1]
+    max_chunk = max(1, 128 // topk)
+    if tokens <= max_chunk:
+        return _tpc_swiglu_fp8_moe_chunk(layer, x, topk_ids, topk_weights)
+    chunks = []
+    for start in range(0, tokens, max_chunk):
+        end = min(start + max_chunk, tokens)
+        chunks.append(
+            _tpc_swiglu_fp8_moe_chunk(
+                layer,
+                x[start:end],
+                topk_ids[start:end],
+                topk_weights[start:end],
+            )
+        )
+    return torch.cat(chunks, dim=0)

@@ -26,7 +26,6 @@
 
 #define DIM 128
 #define LANES 64
-#define HEADS_PER_KEY 3
 
 __local__ float64 slice0[DIM];  // value columns 0..63
 __local__ float64 slice1[DIM];  // value columns 64..127
@@ -35,6 +34,8 @@ void main(tensor pool, tensor qk, tensor value, tensor decay_t, tensor beta_t, t
           int row_offset, float scale)
 {
     const int key_heads = get_dim_size(qk, 1) / 2;
+    const int heads = get_dim_size(value, 1);
+    const int heads_per_key = heads / key_heads;
     const int5 is_start = get_index_space_offset();
     const int5 is_end = get_index_space_size() + is_start;
 
@@ -42,7 +43,7 @@ void main(tensor pool, tensor qk, tensor value, tensor decay_t, tensor beta_t, t
     {
         for (int h = is_start[1]; h < is_end[1]; h++)
         {
-            const int kh = h / HEADS_PER_KEY;
+            const int kh = (heads_per_key == 2) ? (h >> 1) : (h / heads_per_key);
             int5 cc = {h, b, 0, 0, 0};
             const float64 decay = v_f32_ld_g((__global__ float*)gen_addr(cc, decay_t));
             const float64 beta = v_f32_ld_g((__global__ float*)gen_addr(cc, beta_t));

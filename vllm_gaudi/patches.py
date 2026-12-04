@@ -2077,6 +2077,42 @@ def _patch_v1_dflash_candidate_heads() -> None:
     VllmConfig._get_v1_model_runner_unsupported_features = _hpu_v1_unsupported_features
 
 
+def _patch_qwen4_moe_registrations() -> None:
+    """Register Qwen4 MoE (``qwen4_moe`` / ``Qwen4MoeForConditionalGeneration``) on vLLM 0.34.x.
+
+    Maps the newly released ``qwen4_moe`` checkpoint config type onto
+    ``transformers.Qwen4ExpConfig`` and registers its architecture verifier and
+    engram/PLE metadata without modifying upstream ``vllm``.
+    """
+    from vllm.transformers_utils import config as _hf_config_mod
+    from vllm.transformers_utils import configs as _hf_configs_mod
+
+    try:
+        from transformers import CONFIG_MAPPING
+        has_native_qwen4_moe = "qwen4_moe" in CONFIG_MAPPING
+    except Exception:
+        has_native_qwen4_moe = False
+
+    if not has_native_qwen4_moe:
+        _hf_configs_mod._CLASS_TO_MODULE["Qwen4MoeConfig"] = "vllm_gaudi.models.qwen4_config"
+        _hf_config_mod._CONFIG_REGISTRY["qwen4_moe"] = "Qwen4MoeConfig"
+
+    try:
+        from vllm.model_executor.models import config as _model_cfg_mod
+        qwen4_exp_cfg = getattr(_model_cfg_mod, "Qwen4ExpForConditionalGenerationConfig", None)
+        if qwen4_exp_cfg is not None:
+            _model_cfg_mod.MODELS_CONFIG_MAP.setdefault("Qwen4MoeForConditionalGeneration", qwen4_exp_cfg)
+    except Exception:
+        pass
+
+    try:
+        from vllm.config import engram as _engram_mod
+        if hasattr(_engram_mod, "_NGRAM_LAYER_FIELDS"):
+            _engram_mod._NGRAM_LAYER_FIELDS.setdefault("Qwen4MoeForConditionalGeneration", "ple_layer_ids")
+    except Exception:
+        pass
+
+
 def apply_plugin_registrations() -> None:
     """Idempotent plugin-time registrations and lightweight upstream hooks.
 
@@ -2085,6 +2121,7 @@ def apply_plugin_registrations() -> None:
     ``load_general_plugins`` was imported.
     """
     _patch_inkling2_registrations()
+    _patch_qwen4_moe_registrations()
     _patch_logits_processor_apply_head()
     _patch_v1_dflash_candidate_heads()
 

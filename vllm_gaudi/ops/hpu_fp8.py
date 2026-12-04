@@ -1,3 +1,4 @@
+import os
 from functools import partial
 from typing import Optional
 
@@ -36,6 +37,7 @@ logger = init_logger(__name__)
 # BOTH the custom path and the Habana op on the same inputs and reduces their
 # maximum FP8-ULP over the expert-parallel group in-memory (no files).
 _HPU_MOE_GATHER = envs.VLLM_HPU_MOE_GATHER
+_HPU_TPC_MOE = os.environ.get("VLLM_HPU_TPC_MOE", "0").strip().lower() in ("1", "true", "yes")
 # Only meaningful together with the gather path.
 _HPU_MOE_GATHER_VERIFY = envs.VLLM_HPU_MOE_GATHER_VERIFY and _HPU_MOE_GATHER
 # Correctness bar for the verify path: any element exceeding this many FP8-ULP
@@ -52,10 +54,16 @@ _HPU_MOE_GATHER_VERIFY_REL_ERR = 0.05
 # of them); it loses once g approaches local_experts (the dense gather + fp32 bmm
 # path is slower than the Habana op). See envs.py for the default rationale.
 _HPU_MOE_GATHER_RATIO = envs.VLLM_HPU_MOE_GATHER_RATIO
-if _HPU_MOE_GATHER:
-    from vllm_gaudi.ops.hpu_moe_combine import gather_silu_fp8_moe  # noqa: E402
+if _HPU_MOE_GATHER or _HPU_TPC_MOE:
+    from vllm_gaudi.ops.hpu_moe_combine import (  # noqa: E402
+        gather_silu_fp8_moe,
+        pack_tpc_swiglu_fp8_moe_weights,
+        tpc_swiglu_fp8_moe,
+    )
 else:
     gather_silu_fp8_moe = None  # type: ignore[assignment]
+    pack_tpc_swiglu_fp8_moe_weights = None  # type: ignore[assignment]
+    tpc_swiglu_fp8_moe = None  # type: ignore[assignment]
 
 if _HPU_MOE_GATHER_VERIFY:
     logger.info("MoE gather combine VERIFY mode enabled: comparing custom vs stock "
@@ -341,6 +349,14 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
                 layer.w13_input_scale = torch.nn.Parameter(layer.w13_input_scale.max(), requires_grad=False)
             layer = hpu_ops.fp8_channel_moe_prepare_weights(layer)
 
+        layer._use_tpc_swiglu_moe = False
+        if (_HPU_TPC_MOE and self._moe_gather_ok and self.quant_config.activation_scheme != "static"
+                and pack_tpc_swiglu_fp8_moe_weights is not None
+                and _normalize_moe_activation(layer.activation) == "silu"
+                and layer.moe_config.dp_size == 1
+                and getattr(layer, "expert_map", None) is None):
+            layer._use_tpc_swiglu_moe = pack_tpc_swiglu_fp8_moe_weights(layer)
+
     def apply_monolithic(
         self,
         layer: FusedMoE,
@@ -409,6 +425,9 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
             topk_ids = expert_map[topk_ids].to(torch.int64)
 
         activation = _normalize_moe_activation(layer.activation)
+        if getattr(layer, "_use_tpc_swiglu_moe", False) and tpc_swiglu_fp8_moe is not None:
+            output = tpc_swiglu_fp8_moe(layer, x, global_topk_ids, topk_weights)
+            return output.view(*(output.size(0), *input_shape[1:]))
         # Use the custom gathered-expert combine only when it wins: the number of
         # distinct routed experts g = min(local_experts, tokens*K) must stay below
         # a fraction of this rank's local_experts. Beyond that (large batch / long

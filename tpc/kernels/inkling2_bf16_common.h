@@ -110,6 +110,11 @@ static inline float u32_bits_to_f32(unsigned int u)
 static inline float64 softcapped_situ_vec(float64 g, float64 u, float inv_gcap,
                                           float inv_ucap, float scale_gamma)
 {
+    if (inv_gcap <= 0.0f)
+    {
+        // Standard SwiGLU: silu(g) * u * gamma (caller passes gate_cap=up_cap=-1 -> scale_gamma=gamma).
+        return (g * v_sigmoid_f32(g)) * (u * scale_gamma);
+    }
     const float64 tg = tanh_f32(g * inv_gcap);
     const float64 sg = v_sigmoid_f32(g);
     const float64 tu = tanh_f32(u * inv_ucap);

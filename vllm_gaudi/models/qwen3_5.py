@@ -98,7 +98,7 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             and self.activation in ("silu", "swish")
             and self.head_k_dim == 128
             and self.head_v_dim == 128
-            and self.num_v_heads == 3 * self.num_k_heads
+            and self.num_v_heads % self.num_k_heads == 0
             and num_v_heads_local <= 64
         )
         if self._use_tpc_gdn_prep and self.conv_bias_f32 is None:

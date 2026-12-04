@@ -74,9 +74,11 @@ tpc_lib_api::GlueCodeReturn GdnDecodeGaudi2::GetGcDefinitions(tpc_lib_api::Haban
     const auto* params = static_cast<const Params*>(in_defs->nodeParams.nodeParams);
     const int offset = params->rowOffset;
     const uint64_t* p = in_defs->inputTensors[POOL].geometry.maxSizes;
+    const uint64_t* qk_sz = in_defs->inputTensors[QK].geometry.maxSizes;
     const uint64_t* v = in_defs->inputTensors[VALUE].geometry.maxSizes;
-    const uint64_t heads = p[2], slots = p[3], batch = v[2], keys = heads / kHeadsPerKey;
-    if (heads % kHeadsPerKey != 0 || offset < 0 || offset + batch > slots)
+    const uint64_t heads = p[2], slots = p[3], batch = v[2];
+    const uint64_t keys = qk_sz[1] / 2;
+    if (keys == 0 || qk_sz[1] % 2 != 0 || heads % keys != 0 || offset < 0 || offset + batch > slots)
         return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
     const uint64_t pool[] = {kDim, kDim, heads, slots};
     const uint64_t qk[] = {kDim, 2 * keys, batch};
@@ -95,7 +97,7 @@ tpc_lib_api::GlueCodeReturn GdnDecodeGaudi2::GetGcDefinitions(tpc_lib_api::Haban
     out_defs->indexSpaceGeometry[2] = batch;
 
     MapPool(out_defs->inputTensorAccessPattern[POOL], offset);
-    // Small per-batch tensors; key head = value head / 3.
+    // Small per-batch tensors; key head = value head / (heads / keys).
     for (int t : {QK, DECAY, BETA, KQDOT})
         out_defs->inputTensorAccessPattern[t].allRequired = true;
     MapRows(out_defs->inputTensorAccessPattern[VALUE]);

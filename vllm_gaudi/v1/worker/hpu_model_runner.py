@@ -1002,6 +1002,7 @@ def maybe_set_mamba_kv_cache_groups_ids(model, kv_cache_config: KVCacheConfig):
         "GraniteMoeHybridForCausalLM", "Qwen3_5MoeForConditionalGeneration", "Qwen3_5ForConditionalGeneration",
         "Qwen3NextForCausalLM", "NemotronHForCausalLM",
         "Inkling2ForConditionalGeneration", "Inkling2LoopForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM", "Qwen4MoeForConditionalGeneration",
     ]
     # LFM3 and its multimodal wrappers (VL, Omni): matched by the language model's type
     text_config = getattr(model.config, "text_config", model.config)
@@ -1469,7 +1470,7 @@ def trim_attn_metadata(metadata: HPUAttentionMetadataV1) -> object:
         'query_start_loc', 'query_start_loc_p', 'padding_mask_flat', 'blocks_caching_range',
         'mamba_chunks_to_block_mapping', 'seqlens_offsets_for_blocks', 'image_seg_ids', 'indexer_block_index',
         'direct_gdn_state', 'gdn_num_accepted', 'mamba_spec_load_indices', 'mamba_spec_store_indices',
-        'mamba_spec_conv_offsets'
+        'mamba_spec_conv_offsets', 'decode_total_seq_lens_tensor', 'qsa_dense_decode_ok'
     ])
     return attention_metadata
 
@@ -4415,9 +4416,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # as in the paged attention, we don't fetch just the context from cache,
         # but also kvs for the current token
         num_tokens_per_req = num_scheduled_tokens[:num_decodes]
+        total_seq_lens_per_req = (context_lens + np.asarray(num_tokens_per_req)).astype(np.int32)
         # Spec decode verify rows sit at context_len .. context_len + q - 1 and can cross into the next block.
-        num_blocks = np.ceil(
-            (context_lens + np.asarray(num_tokens_per_req)) / decode_block_size).astype(np.int32).tolist()
+        num_blocks = np.ceil(total_seq_lens_per_req / decode_block_size).astype(np.int32).tolist()
         num_tokens = max(num_tokens_per_req)
         # Spec decode to use seed buckets to get padded batch size. Mamba2
         # hybrids do so also for steps without drafts: their decode graphs
@@ -5048,6 +5049,18 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             mamba_spec_load_indices=mamba_spec_load_indices,
             mamba_spec_store_indices=mamba_spec_store_indices,
             mamba_spec_conv_offsets=mamba_spec_conv_offsets,
+            decode_total_seq_lens_tensor=(
+                async_h2d_copy(
+                    torch.from_numpy(
+                        np.pad(total_seq_lens_per_req, (0, padded_batch_size - num_decodes))
+                    ),
+                    device=self.device,
+                ) if load_indices_tensor is not None else None
+            ),
+            qsa_dense_decode_ok=(
+                (int(total_seq_lens_per_req.max()) if total_seq_lens_per_req.size else 0)
+                <= int(getattr(self.model_config.hf_text_config, "index_topk", 2048))
+            ),
         )
 
         return DecodeInputData(num_decodes=num_decodes,

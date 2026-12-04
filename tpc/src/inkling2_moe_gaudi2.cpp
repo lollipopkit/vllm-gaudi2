@@ -69,7 +69,8 @@ tpc_lib_api::GlueCodeReturn Inkling2MoeW13SituGaudi2::GetGcDefinitions(
     const uint64_t topK = in_defs->inputTensors[TOPK_IDS].geometry.maxSizes[0];
 
     if (K4 == 0 || K4 > 1024 || B == 0 || tileW != 256 || nBlks == 0 || E == 0 || topK == 0 ||
-        !IsPosFinite(params->gateCap) || !IsPosFinite(params->upCap) || !IsPosFinite(params->fp8Max))
+        !std::isfinite(params->gateCap) || params->gateCap == 0.0f ||
+        !std::isfinite(params->upCap) || params->upCap == 0.0f || !IsPosFinite(params->fp8Max))
         return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
     const uint64_t twoI = nBlks * 256;
     const uint64_t totalItems = nBlks * topK * B;
@@ -292,7 +293,8 @@ tpc_lib_api::GlueCodeReturn Inkling2MoeW13GroupedGaudi2::GetGcDefinitions(
     const uint64_t M = topK * B;
 
     if (K4 == 0 || K4 > 640 || B == 0 || tileW != 256 || nBlks == 0 || E == 0 || topK == 0 || M > 128 ||
-        !IsPosFinite(params->gateCap) || !IsPosFinite(params->upCap) || !IsPosFinite(params->fp8Max))
+        !std::isfinite(params->gateCap) || params->gateCap == 0.0f ||
+        !std::isfinite(params->upCap) || params->upCap == 0.0f || !IsPosFinite(params->fp8Max))
         return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
     const uint64_t twoI = nBlks * 256;
     const uint64_t totalItems = nBlks * M;
