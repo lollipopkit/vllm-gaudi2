@@ -19,7 +19,6 @@
 
 #define DIM 128
 #define LANES 64
-#define HEADS_PER_KEY 3
 
 __local__ float64 slice0[DIM];  // value columns 0..63
 __local__ float64 slice1[DIM];  // value columns 64..127
@@ -28,13 +27,16 @@ void main(tensor pool, tensor kq, tensor value, tensor coeff, tensor rows, tenso
 {
     const int5 is_start = get_index_space_offset();
     const int5 is_end = get_index_space_size() + is_start;
+    const int num_v_heads = get_dim_size(value, 1);
+    const int num_k_heads = get_dim_size(kq, 2);
+    const int heads_per_key = num_v_heads / num_k_heads;
     const int tokens = get_dim_size(value, 2);
 
     for (int b = is_start[2]; b < is_end[2]; b++)
     {
         for (int h = is_start[1]; h < is_end[1]; h++)
         {
-            const int kh = h / HEADS_PER_KEY;
+            const int kh = h / heads_per_key;
             int5 rc = {0, b, 0, 0, 0};
             const int load_row = s_i32_ld_g((__global__ int*)gen_addr(rc, rows));
             int5 s0c = {0, 0, h, load_row, 0};

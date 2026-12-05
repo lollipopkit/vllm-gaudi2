@@ -19,6 +19,7 @@
     X(Gaudi2SandwichRmsNormF8Gaudi2)            \
     X(Gaudi2SiluMulF8Gaudi2)                    \
     X(GdnPrepDecodeGaudi2)                      \
+    X(GdnPrepVerifyGaudi2)                      \
     X(GdnGatedRmsNormF8Gaudi2)                  \
     X(Lfm3ShortConvDecodeGaudi2)                \
     X(Qwen4HcCombineNormGaudi2)                 \

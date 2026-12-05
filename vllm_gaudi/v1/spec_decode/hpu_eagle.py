@@ -55,8 +55,12 @@ class HpuEagleProposer(EagleProposer):
             attn_metadata=common_attn_metadata,
         )
 
-        # All MTP related method names are now unified to "mtp"
-        if self.method == "mtp":
+        # All MTP related method names are now unified to "mtp".
+        # Multi-stream HC MTP models (e.g. Qwen4ExpMTP) return a
+        # (sample_hidden_states, multi_hidden) tuple where the second stream
+        # feeds subsequent draft steps.
+        mtp_returns_tuple = isinstance(ret_hidden_states, tuple)
+        if self.method == "mtp" and not mtp_returns_tuple:
             last_hidden_states = ret_hidden_states
             hidden_states = last_hidden_states
         else:
@@ -79,7 +83,7 @@ class HpuEagleProposer(EagleProposer):
             target_positions = target_positions.view(-1)
         # [batch_size]
         positions = target_positions[last_token_indices]
-        if self.method == "mtp":
+        if self.method == "mtp" and not mtp_returns_tuple:
             hidden_states = target_hidden_states.view(-1, target_hidden_states.shape[-1])
         else:
             hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
@@ -132,7 +136,7 @@ class HpuEagleProposer(EagleProposer):
                 inputs_embeds=inputs_embeds,
                 attn_metadata=attn_metadata,
             )
-            if self.method == "mtp":
+            if self.method == "mtp" and not isinstance(ret_hidden_states, tuple):
                 last_hidden_states = ret_hidden_states
                 hidden_states = ret_hidden_states
             else:

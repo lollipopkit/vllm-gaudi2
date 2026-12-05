@@ -39,6 +39,9 @@ constexpr const char* kQwen4HcCombineNormGuid = "qwen4_hc_combine_norm_gaudi2";
 constexpr const char* kQwen4HcGateMixSchema = "custom_op::qwen4_hc_gate_mix";
 constexpr const char* kQwen4HcGateMixGuid = "qwen4_hc_gate_mix_gaudi2";
 
+constexpr const char* kGdnPrepVerifySchema = "custom_op::gdn_prep_verify";
+constexpr const char* kGdnPrepVerifyGuid = "gdn_prep_verify_gaudi2";
+
 constexpr int64_t kMaxRmsNormDim = 12288;
 constexpr int64_t kMaxSiluMulDim = 28672;
 constexpr int64_t kMaxGdnValueHeads = 128;
@@ -46,6 +49,7 @@ constexpr int64_t kMaxGdnValueHeads = 128;
 using gaudi2_fp8_params::AddRmsNormF8Params;
 using gaudi2_fp8_params::GdnGatedRmsNormF8Params;
 using gaudi2_fp8_params::GdnPrepDecodeParams;
+using gaudi2_fp8_params::GdnPrepVerifyParams;
 using gaudi2_fp8_params::Lfm3ShortConvDecodeParams;
 using gaudi2_fp8_params::Qwen4HcCombineNormParams;
 using gaudi2_fp8_params::Qwen4HcGateMixParams;
@@ -192,6 +196,32 @@ std::shared_ptr<void> FillQwen4HcGateMixParams(const at::Stack& inputs, size_t& 
     return params;
 }
 
+habana::PartialOutputMetaDataVector GdnPrepVerifyOutputMeta(const at::Stack& inputs)
+{
+    const auto qkv = inputs[0].toTensor();  // [B, T, W]
+    const auto a = inputs[1].toTensor();    // [B, T, HV]
+    const int64_t b = qkv.size(0);
+    const int64_t t = qkv.size(1);
+    const int64_t hv = a.size(2);
+    const int64_t total_heads = qkv.size(2) / 128;
+    TORCH_CHECK(qkv.size(2) % 128 == 0 && total_heads > hv && ((total_heads - hv) % 2) == 0,
+                "packed_qkv width must equal (2*H + HV) * 128 with H > 0");
+    const int64_t h = (total_heads - hv) / 2;
+    return {{c10::ScalarType::Float, {b, t, h, 2, 128}},
+            {c10::ScalarType::Float, {b, t, hv, 128}},
+            {c10::ScalarType::Float, {b, t, hv}},
+            {c10::ScalarType::Float, {b, t, hv}},
+            {c10::ScalarType::Float, {b, t, h}}};
+}
+
+std::shared_ptr<void> FillGdnPrepVerifyParams(const at::Stack& inputs, size_t& size)
+{
+    HPU_PARAMS_STUB(GdnPrepVerifyParams);
+    params->scale = static_cast<float>(inputs[10].toDouble());
+    params->hasBias = inputs[11].toInt() != 0 ? 1 : 0;
+    return params;
+}
+
 bool Register()
 {
     habana::custom_op::registerUserCustomOp(kAddRmsNormF8Schema, kAddRmsNormF8Guid, AddRmsNormF8OutputMeta,
@@ -211,6 +241,8 @@ bool Register()
                                             Qwen4HcCombineNormOutputMeta, FillQwen4HcCombineNormParams);
     habana::custom_op::registerUserCustomOp(kQwen4HcGateMixSchema, kQwen4HcGateMixGuid, Qwen4HcGateMixOutputMeta,
                                             FillQwen4HcGateMixParams);
+    habana::custom_op::registerUserCustomOp(kGdnPrepVerifySchema, kGdnPrepVerifyGuid, GdnPrepVerifyOutputMeta,
+                                            FillGdnPrepVerifyParams);
     return true;
 }
 
@@ -375,6 +407,68 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> GdnPrepDe
             packed_qkv.new_empty_symint({b, h}, opts)};
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> GdnPrepVerify(
+    at::Tensor packed_qkv, at::Tensor a_in, at::Tensor b_in, at::Tensor neg_exp_A, at::Tensor dt_bias,
+    at::Tensor conv_state, at::Tensor conv_taps, at::Tensor conv_bias, at::Tensor conv_rows,
+    at::Tensor num_accepted, double scale, int64_t has_bias)
+{
+    TORCH_CHECK(packed_qkv.scalar_type() == c10::ScalarType::BFloat16 &&
+                    a_in.scalar_type() == c10::ScalarType::BFloat16 &&
+                    b_in.scalar_type() == c10::ScalarType::BFloat16 &&
+                    conv_state.scalar_type() == c10::ScalarType::BFloat16,
+                "gdn_prep_verify expects bf16 packed_qkv/a/b/conv_state");
+    TORCH_CHECK(neg_exp_A.scalar_type() == c10::ScalarType::Float &&
+                    dt_bias.scalar_type() == c10::ScalarType::Float &&
+                    conv_taps.scalar_type() == c10::ScalarType::Float &&
+                    conv_bias.scalar_type() == c10::ScalarType::Float,
+                "gdn_prep_verify expects f32 neg_exp_A/dt_bias/conv_taps/conv_bias");
+    TORCH_CHECK(conv_rows.scalar_type() == c10::ScalarType::Int &&
+                    num_accepted.scalar_type() == c10::ScalarType::Int,
+                "gdn_prep_verify expects i32 conv_rows/num_accepted");
+    TORCH_CHECK(packed_qkv.dim() == 3 && a_in.dim() == 3 && b_in.dim() == 3 && conv_state.dim() == 3 &&
+                    conv_rows.dim() == 1 && num_accepted.dim() == 1,
+                "gdn_prep_verify tensor rank mismatch");
+    TORCH_CHECK(packed_qkv.is_contiguous() && a_in.is_contiguous() && b_in.is_contiguous() &&
+                    conv_state.is_contiguous() && conv_taps.is_contiguous() && conv_bias.is_contiguous() &&
+                    neg_exp_A.is_contiguous() && dt_bias.is_contiguous() && conv_rows.is_contiguous() &&
+                    num_accepted.is_contiguous(),
+                "gdn_prep_verify requires contiguous tensors");
+    const int64_t b = packed_qkv.size(0);
+    const int64_t t = packed_qkv.size(1);
+    const int64_t w = packed_qkv.size(2);
+    const int64_t hv = a_in.size(2);
+    TORCH_CHECK(b > 0 && t > 0 && hv > 0 && hv <= 64 && w % 128 == 0 && (w / 128) > hv &&
+                    ((w / 128 - hv) % 2) == 0,
+                "gdn_prep_verify invalid batch/tokens/head dims");
+    TORCH_CHECK(a_in.size(0) == b && a_in.size(1) == t && b_in.size(0) == b && b_in.size(1) == t &&
+                    b_in.size(2) == hv && neg_exp_A.size(0) == hv && dt_bias.size(0) == hv &&
+                    conv_state.size(1) >= 2 + t && conv_state.size(2) == w &&
+                    conv_taps.dim() == 2 && conv_taps.size(0) == 4 && conv_taps.size(1) == w &&
+                    conv_bias.size(0) == w && conv_rows.size(0) == b && num_accepted.size(0) == b,
+                "gdn_prep_verify parameter shapes do not match packed_qkv/HV");
+    TORCH_CHECK(IsPosFinite(scale), "gdn_prep_verify scale must be positive finite");
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kGdnPrepVerifySchema);
+    auto outs = op.execute({packed_qkv, a_in, b_in, neg_exp_A, dt_bias, conv_state, conv_taps, conv_bias, conv_rows,
+                            num_accepted, scale, has_bias});
+    return {outs[0], outs[1], outs[2], outs[3], outs[4]};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> GdnPrepVerifyMeta(
+    at::Tensor packed_qkv, at::Tensor a_in, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+    at::Tensor, at::Tensor, double, int64_t)
+{
+    const auto b = packed_qkv.sym_size(0);
+    const auto t = packed_qkv.sym_size(1);
+    const auto hv = a_in.sym_size(2);
+    const auto h = (packed_qkv.sym_size(2) / 128 - hv) / 2;
+    auto opts = packed_qkv.options().dtype(c10::ScalarType::Float);
+    return {packed_qkv.new_empty_symint({b, t, h, 2, 128}, opts),
+            packed_qkv.new_empty_symint({b, t, hv, 128}, opts),
+            packed_qkv.new_empty_symint({b, t, hv}, opts),
+            packed_qkv.new_empty_symint({b, t, hv}, opts),
+            packed_qkv.new_empty_symint({b, t, h}, opts)};
+}
+
 std::tuple<at::Tensor, at::Tensor> GdnGatedRmsNormF8(at::Tensor x, at::Tensor z, at::Tensor weight, double eps,
                                                      double fp8_max)
 {
@@ -508,6 +602,9 @@ TORCH_LIBRARY_FRAGMENT(custom_op, m)
     m.def("qwen4_hc_combine_norm(Tensor residual, Tensor block_output, Tensor injection, Tensor norm_w, "
           "float eps, int hc_count, int has_injection) -> (Tensor, Tensor)");
     m.def("qwen4_hc_gate_mix(Tensor xn, Tensor gate, int hc_count) -> Tensor");
+    m.def("gdn_prep_verify(Tensor packed_qkv, Tensor a_in, Tensor b_in, Tensor neg_exp_A, Tensor dt_bias, "
+          "Tensor conv_state, Tensor conv_taps, Tensor conv_bias, Tensor conv_rows, Tensor num_accepted, "
+          "float scale, int has_bias) -> (Tensor, Tensor, Tensor, Tensor, Tensor)");
 }
 TORCH_LIBRARY_IMPL(custom_op, HPU, m)
 {
@@ -516,6 +613,7 @@ TORCH_LIBRARY_IMPL(custom_op, HPU, m)
     m.impl("gaudi2_sandwich_rms_norm_f8", SandwichRmsNormF8);
     m.impl("gaudi2_silu_mul_f8", SiluMulF8);
     m.impl("gdn_prep_decode", GdnPrepDecode);
+    m.impl("gdn_prep_verify", GdnPrepVerify);
     m.impl("gdn_gated_rms_norm_f8", GdnGatedRmsNormF8);
     m.impl("lfm3_short_conv_decode", Lfm3ShortConvDecode);
     m.impl("qwen4_hc_combine_norm", Qwen4HcCombineNorm);
@@ -528,6 +626,7 @@ TORCH_LIBRARY_IMPL(custom_op, Meta, m)
     m.impl("gaudi2_sandwich_rms_norm_f8", SandwichRmsNormF8Meta);
     m.impl("gaudi2_silu_mul_f8", SiluMulF8Meta);
     m.impl("gdn_prep_decode", GdnPrepDecodeMeta);
+    m.impl("gdn_prep_verify", GdnPrepVerifyMeta);
     m.impl("gdn_gated_rms_norm_f8", GdnGatedRmsNormF8Meta);
     m.impl("lfm3_short_conv_decode", Lfm3ShortConvDecodeMeta);
     m.impl("qwen4_hc_combine_norm", Qwen4HcCombineNormMeta);

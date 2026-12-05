@@ -115,3 +115,4 @@ def register_model():
                                  "vllm_gaudi.models.qwen4_exp:HpuQwen4ExpForConditionalGeneration")
     ModelRegistry.register_model("Qwen4MoeForConditionalGeneration",
                                  "vllm_gaudi.models.qwen4_exp:HpuQwen4ExpForConditionalGeneration")
+    ModelRegistry.register_model("Qwen4ExpMTP", "vllm_gaudi.models.qwen4_exp:HpuQwen4ExpMTP")

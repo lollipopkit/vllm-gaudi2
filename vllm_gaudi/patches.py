@@ -2241,9 +2241,31 @@ def apply() -> None:
         _patch_kimi_k3_hybrid_config()
         _patch_kimi_k3_arch()
         _patch_compressed_tensors_mxfp4()
+        _patch_qwen4_mtp_spec_config()
 
     _load_general_with_hpu_patches._hpu_patches_wrapper = True  # type: ignore[attr-defined]
     _plugins_mod.load_general_plugins = _load_general_with_hpu_patches
+
+
+def _patch_qwen4_mtp_spec_config():
+    """Map released Qwen4 ``qwen4_moe`` / ``qwen4_moe_text`` model types to
+    ``qwen4_exp_mtp`` in ``SpeculativeConfig.hf_config_override``.
+    """
+    try:
+        from vllm.config.speculative import SpeculativeConfig
+    except ImportError:
+        return
+    orig = SpeculativeConfig.hf_config_override
+    if getattr(orig, "_hpu_qwen4_mtp_patched", False):
+        return
+
+    def _wrapped(hf_config, *args, **kwargs):
+        if getattr(hf_config, "model_type", None) in {"qwen4_moe", "qwen4_moe_text"}:
+            hf_config.model_type = "qwen4_exp"
+        return orig(hf_config, *args, **kwargs)
+
+    _wrapped._hpu_qwen4_mtp_patched = True  # type: ignore[attr-defined]
+    SpeculativeConfig.hf_config_override = staticmethod(_wrapped)
 
 
 def patch_hf3fs_mock_client():

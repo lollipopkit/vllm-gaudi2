@@ -221,17 +221,53 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 direct_gdn_state, getattr(attn_metadata, "gdn_num_accepted", None))
 
     def _spec_verify(self, mixed_qkv, a, b, conv_state, conv_weights, ssm_state, load_rows, base_rows, num_accepted,
-                     batch, tokens):
+                     batch, tokens, return_f32: bool = False):
         """Verify 1 + k tokens per request (see ops/hpu_gdn_spec.py).
 
         A request owns rows ``base_rows + t`` (t = 0..k) of the compact pool: the SSM state after token t is
         stored in row t and read back from row ``num_accepted - 1`` (``load_rows``); the conv state lives in
         row k, where prefill and non-spec decode keep it. Padding requests (base -1) stay on the sentinel.
         """
-        g, beta = hpu_fused_gdn_gating(self.A_log, a, b, self.dt_bias)
         valid = (base_rows.view(-1, 1) >= 0).to(base_rows.dtype)  # arithmetic: HPU miscompiles int where()
         offsets = torch.arange(tokens, device=base_rows.device, dtype=base_rows.dtype) * valid
         store_rows = base_rows.view(-1, 1) + offsets
+        if (self._use_tpc_gdn_prep and hpu_gdn_tpc.STATE_KV and self.conv_taps is not None
+                and num_accepted is not None
+                and conv_state.ndim == 3 and conv_state.shape[1] == 2 + tokens and conv_state.is_contiguous()
+                and conv_state.dtype == torch.bfloat16 and ssm_state.ndim == 4 and ssm_state.is_contiguous()
+                and ssm_state.dtype == torch.float32 and tuple(ssm_state.shape[2:]) == (128, 128)
+                and mixed_qkv.dtype == torch.bfloat16 and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16
+                and hasattr(torch.ops.custom_op, "gdn_prep_verify")):
+            pool_rows = ssm_state.shape[0]
+            conv_rows = torch.remainder(store_rows[:, -1], conv_state.shape[0]).to(torch.int32).contiguous()
+            num_acc_i32 = num_accepted.reshape(-1).to(torch.int32).contiguous()
+            has_bias = 1 if self.conv_bias_f32 is not None else 0
+            bias_t = self.conv_bias_f32 if has_bias else self._conv_bias_dummy
+            kq, v_f32, decay, beta_f32, kqdot = torch.ops.custom_op.gdn_prep_verify(
+                mixed_qkv.view(batch, tokens, -1).contiguous(),
+                a.view(batch, tokens, -1).contiguous(),
+                b.view(batch, tokens, -1).contiguous(),
+                self.neg_exp_A,
+                self.dt_bias_f32,
+                conv_state,
+                self.conv_taps,
+                bias_t,
+                conv_rows,
+                num_acc_i32,
+                self.head_k_dim**-0.5,
+                has_bias,
+            )
+            kq_dot_hv = kqdot.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
+            coeff = torch.stack((decay, beta_f32, kq_dot_hv), dim=-1)
+            rows = torch.cat((
+                torch.remainder(load_rows.reshape(-1), pool_rows).reshape(-1, 1),
+                torch.remainder(store_rows, pool_rows),
+            ), dim=1).to(torch.int32)
+            out = torch.ops.custom_op.gdn_verify(ssm_state, kq, v_f32, coeff, rows)
+            if return_f32:
+                return out.reshape(batch * tokens, *out.shape[2:])
+            return out.to(mixed_qkv.dtype).reshape(1, batch * tokens, *out.shape[2:])
+        g, beta = hpu_fused_gdn_gating(self.A_log, a, b, self.dt_bias)
         conv = hpu_causal_conv1d_update_spec(mixed_qkv.view(batch, tokens, -1), conv_state, conv_weights,
                                              self.conv1d.bias, self.activation, store_rows[:, -1], num_accepted)
         query, key, value = self.rearrange_mixed_qkv(conv.reshape(batch * tokens, -1))
@@ -246,6 +282,8 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                                              torch.remainder(load_rows.reshape(-1), pool_rows),
                                              torch.remainder(store_rows, pool_rows), self.head_k_dim**-0.5,
                                              self.num_v_heads // self.num_k_heads)
+            if return_f32:
+                return out.reshape(batch * tokens, *out.shape[2:])
             return out.to(value.dtype).reshape(1, batch * tokens, *out.shape[2:])
         out = hpu_gdn_spec_verify(query.view(batch, tokens, -1, self.head_k_dim),
                                   key.view(batch, tokens, -1, self.head_k_dim),
@@ -446,8 +484,30 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             # Spec-decode verify: 1 + k tokens per request (the runner flattens [bs, 1 + k] to bs * (1 + k)).
             spec_tokens = num_tokens // num_decodes if num_decodes else 1
             if spec_tokens > 1:
-                decode_result = (self._spec_verify(mixed_qkv, a, b, conv_state, conv_weights, ssm_state, state_indices,
-                                                   store_indices, num_accepted, num_decodes, spec_tokens), )
+                use_fused_norm_f8 = (self._use_tpc_gdn_gated_norm and z.dtype == torch.bfloat16
+                                     and hpu_gdn_tpc.STATE_KV)
+                spec_out = self._spec_verify(mixed_qkv, a, b, conv_state, conv_weights, ssm_state, state_indices,
+                                             store_indices, num_accepted, num_decodes, spec_tokens,
+                                             return_f32=use_fused_norm_f8)
+                if use_fused_norm_f8:
+                    z_2d = z.reshape(num_tokens, num_v_heads_local * self.head_v_dim).contiguous()
+                    out_f8, out_sc = torch.ops.custom_op.gdn_gated_rms_norm_f8(
+                        spec_out,
+                        z_2d,
+                        self._norm_weight_f32,
+                        float(self.norm.eps),
+                        float(hpu_ops.FP8_MAX),
+                    )
+                    qa = QuantizedActivation(
+                        data=out_f8,
+                        scale=out_sc,
+                        orig_dtype=hidden_states.dtype,
+                        orig_shape=(num_tokens, num_v_heads_local * self.head_v_dim),
+                        quant_key=kFp8DynamicTokenSym,
+                    )
+                    output, _ = self.out_proj(qa)
+                    return output.view(orig_shape)
+                decode_result = (spec_out, )
             if decode_result is None and direct_gdn_state and self.conv_taps is not None:
                 group_count = self.compact_state_group_count
                 group_offset = self.compact_state_group_offset

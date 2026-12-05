@@ -44,4 +44,10 @@ struct Qwen4HcGateMixParams
 {
     int hcCount;
 };
+
+struct GdnPrepVerifyParams
+{
+    float scale;
+    int hasBias;
+};
 }  // namespace gaudi2_fp8_params

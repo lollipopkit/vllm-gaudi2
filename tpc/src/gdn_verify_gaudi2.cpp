@@ -51,12 +51,13 @@ tpc_lib_api::GlueCodeReturn GdnVerifyGaudi2::GetGcDefinitions(tpc_lib_api::Haban
         return tpc_lib_api::GLUE_INCOMPATIBLE_OUTPUT_COUNT;
     }
     const uint64_t* p = in_defs->inputTensors[POOL].geometry.maxSizes;
+    const uint64_t* kq_sz = in_defs->inputTensors[KQ].geometry.maxSizes;
     const uint64_t* v = in_defs->inputTensors[VALUE].geometry.maxSizes;
-    const uint64_t heads = p[2], slots = p[3], tokens = v[2], batch = v[3];
-    if (heads % kHeadsPerKey != 0 || tokens == 0)
+    const uint64_t heads = p[2], slots = p[3], key_heads = kq_sz[2], tokens = v[2], batch = v[3];
+    if (heads == 0 || key_heads == 0 || heads % key_heads != 0 || tokens == 0)
         return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
     const uint64_t pool[] = {kDim, kDim, heads, slots};
-    const uint64_t kq[] = {kDim, 2, heads / kHeadsPerKey, tokens, batch};
+    const uint64_t kq[] = {kDim, 2, key_heads, tokens, batch};
     const uint64_t rows4[] = {kDim, heads, tokens, batch};
     const uint64_t coeff[] = {3, heads, tokens, batch};  // decay, beta, k . q
     const uint64_t rows[] = {tokens + 1, batch};

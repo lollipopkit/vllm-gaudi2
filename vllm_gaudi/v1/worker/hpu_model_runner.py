@@ -6840,8 +6840,17 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             with HabanaMemoryProfiler() as m:  # noqa: SIM117
                 #logger.info("Loading drafter model %s...", self.vllm_config.speculative_config.draft_model_config)
                 self.drafter.load_model(self.model.model)
+                is_mtp_aux = (
+                    self.speculative_config.method == "mtp"
+                    and getattr(self.model.model, "supports_mtp_aux_hidden_states", False)
+                )
+                if is_mtp_aux:
+                    self.use_aux_hidden_state_outputs = True
                 if self.use_aux_hidden_state_outputs:
-                    if supports_eagle3(self.model.model):
+                    if is_mtp_aux:
+                        logger.info("Spec decode MTP aux hidden-state output enabled for %s",
+                                    type(self.model.model).__name__)
+                    elif supports_eagle3(self.model.model):
                         # DFlash target_layer_ids / Eagle3 layer ids from the draft config, as upstream.
                         aux_layers = (get_eagle3_aux_layers_from_config(self.speculative_config)
                                       or self.model.model.get_eagle3_default_aux_hidden_state_layers())
@@ -6948,10 +6957,23 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         it then drops every cached recipe on each insert, and each graph launch
         deserializes its recipe again.
         """
-        if (not self._mamba_spec_decode or not hasattr(self.drafter, "model") or is_fake_hpu()
+        if (not hasattr(self, "drafter") or not hasattr(self.drafter, "model") or is_fake_hpu()
                 or htorch.utils.internal.is_lazy() or self.vllm_config.model_config.enforce_eager):
             return
         drafter = self.drafter.model.model if isinstance(self.drafter.model, HpuModelAdapter) else self.drafter.model
+        if hasattr(drafter, "compile_hpu_decode_graph"):
+            compile_fn = lambda fn: torch.compile(
+                fn,
+                backend="hpu_backend",
+                options={"keep_input_mutations": True},
+                dynamic=False,
+            )
+            if drafter.compile_hpu_decode_graph(compile_fn):
+                logger.info("Compiled %s decode graph", type(drafter).__name__)
+            self._compile_methods(self.drafter.model)
+            return
+        if not self._mamba_spec_decode:
+            return
         layers = drafter.model.layers
         for name, layer in list(layers.named_children()):
             self._compile_region(layers, name, layer)

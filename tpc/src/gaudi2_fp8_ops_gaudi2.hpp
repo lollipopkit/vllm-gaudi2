@@ -98,3 +98,15 @@ public:
     tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
                                                  tpc_lib_api::HabanaKernelInstantiation* out_defs);
 };
+
+class GdnPrepVerifyGaudi2
+{
+public:
+    static constexpr const char* kGuid = "gdn_prep_verify_gaudi2";
+    static constexpr int kHeadDim = 128;
+    using Params = gaudi2_fp8_params::GdnPrepVerifyParams;
+
+    tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out_defs);
+};
