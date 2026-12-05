@@ -174,9 +174,12 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
         if attn_metadata is None:
-            return (False, None, None, None, None, None, None, 0, 0, 0, 0, None, None, False, None)
+            return (False, None, None, None, None, None, None, 0, 0, 0, 0, None, None, False, None, False)
 
         is_prompt = bool(getattr(attn_metadata, "is_prompt", False))
+        raw_load = attn_metadata.load_indices_tensor
+        raw_store = getattr(attn_metadata, "store_indices_tensor", None)
+        same_load_store = (raw_store is None or raw_store is raw_load)
         state_indices = self._resolve_state_indices(attn_metadata)
         store_indices = self._resolve_store_indices(attn_metadata)
 
@@ -218,7 +221,7 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
 
         return (is_prompt, conv_state, ssm_state, state_indices, query_start_loc, has_initial_state, padding_mask_flat,
                 num_decodes, mamba_block_size, prefill_num_seqs, prefill_seq_len, initial_state, store_indices,
-                direct_gdn_state, getattr(attn_metadata, "gdn_num_accepted", None))
+                direct_gdn_state, getattr(attn_metadata, "gdn_num_accepted", None), same_load_store)
 
     def _spec_verify(self, mixed_qkv, a, b, conv_state, conv_weights, ssm_state, load_rows, base_rows, num_accepted,
                      batch, tokens, return_f32: bool = False):
@@ -331,7 +334,7 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         # === Metadata extraction (natural graph break) ===============
         (is_prompt, conv_state, ssm_state, state_indices, query_start_loc, has_initial_state, padding_mask_flat,
          num_decodes, mamba_block_size, prefill_num_seqs, prefill_seq_len, initial_state, store_indices,
-         direct_gdn_state, num_accepted) = self._extract_metadata(num_tokens)
+         direct_gdn_state, num_accepted, same_load_store) = self._extract_metadata(num_tokens)
 
         # === Part 1: Input Projection ================================
         num_v_heads_local = self.num_v_heads // self.tp_size
@@ -508,80 +511,83 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                     output, _ = self.out_proj(qa)
                     return output.view(orig_shape)
                 decode_result = (spec_out, )
+            if (decode_result is None and self._use_tpc_gdn_prep and self.conv_taps is not None
+                    and same_load_store and state_indices is not None
+                    and conv_state.ndim == 3 and conv_state.shape[1] >= 3 and conv_state.is_contiguous()
+                    and conv_state.dtype == torch.bfloat16 and ssm_state.ndim == 4
+                    and ssm_state.is_contiguous() and ssm_state.dtype == torch.float32
+                    and tuple(ssm_state.shape[2:]) == (128, 128)
+                    and conv_state.shape[0] == ssm_state.shape[0]
+                    and mixed_qkv.dtype == torch.bfloat16 and a.dtype == torch.bfloat16
+                    and b.dtype == torch.bfloat16 and mixed_qkv.shape[1] == conv_state.shape[2]
+                    and a.shape[1] == ssm_state.shape[1] and b.shape[1] == ssm_state.shape[1]
+                    and num_tokens > 0 and state_indices.numel() >= num_tokens):
+                slots = state_indices.reshape(-1)
+                if slots.numel() > num_tokens:
+                    slots = slots[:num_tokens]
+                if slots.dtype != torch.int32:
+                    slots = slots.to(torch.int32)
+                slots = slots.contiguous()
+                conv_col_offset = conv_state.shape[1] - 3
+                has_bias = 1 if self.conv_bias_f32 is not None else 0
+                bias_t = self.conv_bias_f32 if has_bias else self._conv_bias_dummy
+                qk, v, decay, beta, kqdot = torch.ops.custom_op.gdn_prep_decode(
+                    mixed_qkv.contiguous(),
+                    a.contiguous(),
+                    b.contiguous(),
+                    self.neg_exp_A,
+                    self.dt_bias_f32,
+                    conv_state,
+                    self.conv_taps,
+                    bias_t,
+                    slots,
+                    conv_col_offset,
+                    has_bias,
+                )
+                out_f32 = torch.ops.custom_op.gdn_decode(
+                    ssm_state, qk, v, decay, beta, kqdot, slots, self.head_k_dim**-0.5
+                )
+                if self._use_tpc_gdn_gated_norm and z.dtype == torch.bfloat16:
+                    z_2d = z.reshape(num_tokens, num_v_heads_local * self.head_v_dim).contiguous()
+                    out_f8, out_sc = torch.ops.custom_op.gdn_gated_rms_norm_f8(
+                        out_f32,
+                        z_2d,
+                        self._norm_weight_f32,
+                        float(self.norm.eps),
+                        float(hpu_ops.FP8_MAX),
+                    )
+                    qa = QuantizedActivation(
+                        data=out_f8,
+                        scale=out_sc,
+                        orig_dtype=hidden_states.dtype,
+                        orig_shape=(num_tokens, num_v_heads_local * self.head_v_dim),
+                        quant_key=kFp8DynamicTokenSym,
+                    )
+                    output, _ = self.out_proj(qa)
+                    return output.view(orig_shape)
+                decode_result = (out_f32.to(hidden_states.dtype).unsqueeze(0), ssm_state)
             if decode_result is None and direct_gdn_state and self.conv_taps is not None:
                 group_count = self.compact_state_group_count
                 group_offset = self.compact_state_group_offset
-                if (self._use_tpc_gdn_prep and group_count is not None and group_count > 0
-                        and group_offset is not None and 0 <= group_offset < group_count
-                        and conv_state.ndim == 3 and conv_state.shape[1] >= 3 and conv_state.is_contiguous()
-                        and conv_state.dtype == torch.bfloat16 and ssm_state.ndim == 4
-                        and ssm_state.is_contiguous() and ssm_state.dtype == torch.float32
-                        and tuple(ssm_state.shape[2:]) == (128, 128)
-                        and conv_state.shape[0] == ssm_state.shape[0]
-                        and mixed_qkv.dtype == torch.bfloat16 and a.dtype == torch.bfloat16
-                        and b.dtype == torch.bfloat16 and mixed_qkv.shape[1] == conv_state.shape[2]
-                        and a.shape[1] == ssm_state.shape[1] and b.shape[1] == ssm_state.shape[1]):
-                    span, rem = divmod(ssm_state.shape[0] - 2, group_count)
-                    if rem == 0 and 0 < num_tokens <= span:
-                        row_offset = group_offset * span + 1
-                        conv_col_offset = conv_state.shape[1] - 3
-                        has_bias = 1 if self.conv_bias_f32 is not None else 0
-                        bias_t = self.conv_bias_f32 if has_bias else self._conv_bias_dummy
-                        qk, v, decay, beta, kqdot = torch.ops.custom_op.gdn_prep_decode(
-                            mixed_qkv.contiguous(),
-                            a.contiguous(),
-                            b.contiguous(),
-                            self.neg_exp_A,
-                            self.dt_bias_f32,
-                            conv_state,
-                            self.conv_taps,
-                            bias_t,
-                            row_offset,
-                            conv_col_offset,
-                            has_bias,
-                        )
-                        out_f32 = torch.ops.custom_op.gdn_decode(
-                            ssm_state, qk, v, decay, beta, kqdot, row_offset, self.head_k_dim**-0.5
-                        )
-                        if self._use_tpc_gdn_gated_norm and z.dtype == torch.bfloat16:
-                            z_2d = z.reshape(num_tokens, num_v_heads_local * self.head_v_dim).contiguous()
-                            out_f8, out_sc = torch.ops.custom_op.gdn_gated_rms_norm_f8(
-                                out_f32,
-                                z_2d,
-                                self._norm_weight_f32,
-                                float(self.norm.eps),
-                                float(hpu_ops.FP8_MAX),
-                            )
-                            qa = QuantizedActivation(
-                                data=out_f8,
-                                scale=out_sc,
-                                orig_dtype=hidden_states.dtype,
-                                orig_shape=(num_tokens, num_v_heads_local * self.head_v_dim),
-                                quant_key=kFp8DynamicTokenSym,
-                            )
-                            output, _ = self.out_proj(qa)
-                            return output.view(orig_shape)
-                        decode_result = (out_f32.to(hidden_states.dtype).unsqueeze(0), ssm_state)
-                if decode_result is None:
-                    # Gating, conv and recurrence in one graph on contiguous
-                    # group-major state views (no index_select/index_copy).
-                    decode_result = maybe_run_gdn_fused_decode_step(
-                        mixed_qkv,
-                        a,
-                        b,
-                        self.A_log,
-                        self.dt_bias,
-                        conv_state,
-                        self.conv_taps,
-                        self.conv1d.bias,
-                        ssm_state,
-                        direct_state_group_count=group_count,
-                        direct_state_group_offset=group_offset,
-                        scale=self.head_k_dim**-0.5,
-                        neg_exp_A=self.neg_exp_A,
-                        dt_bias_f32=self.dt_bias_f32,
-                        conv_bias_f32=self.conv_bias_f32,
-                    )
+                # Gating, conv and recurrence in one graph on contiguous
+                # group-major state views (no index_select/index_copy).
+                decode_result = maybe_run_gdn_fused_decode_step(
+                    mixed_qkv,
+                    a,
+                    b,
+                    self.A_log,
+                    self.dt_bias,
+                    conv_state,
+                    self.conv_taps,
+                    self.conv1d.bias,
+                    ssm_state,
+                    direct_state_group_count=group_count,
+                    direct_state_group_offset=group_offset,
+                    scale=self.head_k_dim**-0.5,
+                    neg_exp_A=self.neg_exp_A,
+                    dt_bias_f32=self.dt_bias_f32,
+                    conv_bias_f32=self.conv_bias_f32,
+                )
             if decode_result is None:
                 g, beta = hpu_fused_gdn_gating(self.A_log, a, b, self.dt_bias)
 

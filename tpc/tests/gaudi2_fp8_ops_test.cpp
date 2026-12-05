@@ -379,12 +379,12 @@ int TestSiluMulF8(int N, int M)
     return ok ? 0 : 1;
 }
 
-int TestGdnPrepDecode(int H, int HV, int B, int hasBias, int convColOffset, int rowOffset)
+int TestGdnPrepDecode(int H, int HV, int B, int hasBias, int convColOffset, int rowOffset, bool testSentinel = false)
 {
     const int D = 128;
     const int W = (2 * H + HV) * D;
     const int cacheLen = convColOffset + 3;
-    const int slots = rowOffset + B + 2;
+    const int slots = rowOffset + B + 3;
     std::mt19937 rng(3000 + H * 3 + HV * 5 + B * 7 + hasBias * 13 + convColOffset * 17);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
@@ -394,6 +394,7 @@ int TestGdnPrepDecode(int H, int HV, int B, int hasBias, int convColOffset, int 
     const uint64_t csSz[] = {(uint64_t)W, (uint64_t)cacheLen, (uint64_t)slots};
     const uint64_t tapsSz[] = {(uint64_t)W, 4};
     const uint64_t biasSz[] = {(uint64_t)W};
+    const uint64_t slotIdxSz[] = {(uint64_t)B};
     const uint64_t qkOutSz[] = {(uint64_t)D, (uint64_t)(2 * H), (uint64_t)B};
     const uint64_t vOutSz[] = {(uint64_t)D, (uint64_t)HV, (uint64_t)B};
     const uint64_t kqdSz[] = {(uint64_t)H, (uint64_t)B};
@@ -401,8 +402,26 @@ int TestGdnPrepDecode(int H, int HV, int B, int hasBias, int convColOffset, int 
     test::Tensor<uint16_t, 2> qkv(qkvSz), aIn(abSz), bIn(abSz);
     test::Tensor<float, 1> negExpA(hv1Sz), dtBias(hv1Sz), convBias(biasSz);
     test::Tensor<uint16_t, 3> convState(csSz);
+    test::Tensor<int32_t, 1> slotIds(slotIdxSz);
     test::Tensor<float, 2> convTaps(tapsSz), decayOut(abSz), betaOut(abSz), kqdotOut(kqdSz);
     test::Tensor<float, 3> qkOut(qkOutSz), vOut(vOutSz);
+
+    std::vector<int> effSlot(B);
+    std::vector<int> slotOwner(slots, -1);
+    for (int b = 0; b < B; b++)
+    {
+        if (testSentinel && b == B - 1)
+        {
+            slotIds.Data()[b] = -1;
+            effSlot[b] = slots - 1;
+        }
+        else
+        {
+            slotIds.Data()[b] = rowOffset + (B - 1 - b);  // permuted order
+            effSlot[b] = slotIds.Data()[b];
+        }
+        slotOwner[effSlot[b]] = b;
+    }
 
     for (size_t i = 0; i < (size_t)W * B; i++) qkv.Data()[i] = floatToBf16(nd(rng));
     for (int b = 0; b < B; b++)
@@ -429,13 +448,13 @@ int TestGdnPrepDecode(int H, int HV, int B, int hasBias, int convColOffset, int 
 
     tpc_lib_api::HabanaKernelParams in = {};
     tpc_lib_api::HabanaKernelInstantiation inst = {};
-    std::vector<tpc_lib_api::Tensor> ins(8), outs(5);
-    std::vector<tpc_lib_api::TensorAccessPattern> inAp(8), outAp(5);
+    std::vector<tpc_lib_api::Tensor> ins(9), outs(5);
+    std::vector<tpc_lib_api::TensorAccessPattern> inAp(9), outAp(5);
     std::vector<char> elf(1 << 20);
     in.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
     strcpy(in.guid.name, GdnPrepDecodeGaudi2::kGuid);
     in.inputTensors = ins.data();
-    in.inputTensorNr = 8;
+    in.inputTensorNr = 9;
     in.outputTensors = outs.data();
     in.outputTensorNr = 5;
     Describe(&ins[0], tpc_lib_api::DATA_BF16, qkv);
@@ -446,13 +465,14 @@ int TestGdnPrepDecode(int H, int HV, int B, int hasBias, int convColOffset, int 
     Describe(&ins[5], tpc_lib_api::DATA_BF16, convState);
     Describe(&ins[6], tpc_lib_api::DATA_F32, convTaps);
     Describe(&ins[7], tpc_lib_api::DATA_F32, convBias);
+    Describe(&ins[8], tpc_lib_api::DATA_I32, slotIds);
     Describe(&outs[0], tpc_lib_api::DATA_F32, qkOut);
     Describe(&outs[1], tpc_lib_api::DATA_F32, vOut);
     Describe(&outs[2], tpc_lib_api::DATA_F32, decayOut);
     Describe(&outs[3], tpc_lib_api::DATA_F32, betaOut);
     Describe(&outs[4], tpc_lib_api::DATA_F32, kqdotOut);
 
-    GdnPrepDecodeGaudi2::Params p = {rowOffset, convColOffset, hasBias};
+    GdnPrepDecodeGaudi2::Params p = {convColOffset, hasBias};
     in.nodeParams.nodeParams = &p;
     in.nodeParams.nodeParamsSize = sizeof(p);
     inst.inputTensorAccessPattern = inAp.data();
@@ -468,17 +488,17 @@ int TestGdnPrepDecode(int H, int HV, int B, int hasBias, int convColOffset, int 
     std::vector<TensorDesc2> descs = {
         qkv.GetTensorDescriptor(),      aIn.GetTensorDescriptor(),      bIn.GetTensorDescriptor(),
         negExpA.GetTensorDescriptor(),  dtBias.GetTensorDescriptor(),   convState.GetTensorDescriptor(),
-        convTaps.GetTensorDescriptor(), convBias.GetTensorDescriptor(), qkOut.GetTensorDescriptor(),
-        vOut.GetTensorDescriptor(),     decayOut.GetTensorDescriptor(), betaOut.GetTensorDescriptor(),
-        kqdotOut.GetTensorDescriptor()};
+        convTaps.GetTensorDescriptor(), convBias.GetTensorDescriptor(), slotIds.GetTensorDescriptor(),
+        qkOut.GetTensorDescriptor(),    vOut.GetTensorDescriptor(),     decayOut.GetTensorDescriptor(),
+        betaOut.GetTensorDescriptor(),  kqdotOut.GetTensorDescriptor()};
     VPEStats st;
     const unsigned cyc = tpc_tests::RunSimulation(in, inst, descs, st);
 
     // Check untouched slots/columns and exact shift on updated rows.
     for (int s = 0; s < slots; s++)
     {
-        const bool active = (s >= rowOffset && s < rowOffset + B);
-        const int b = s - rowOffset;
+        const int b = slotOwner[s];
+        const bool active = (b >= 0);
         for (int c = 0; c < cacheLen; c++)
         {
             for (int w = 0; w < W; w++)
@@ -506,7 +526,7 @@ int TestGdnPrepDecode(int H, int HV, int B, int hasBias, int convColOffset, int 
     double errDecay = 0, errBeta = 0, errQK = 0, errV = 0, refV = 0, errDot = 0;
     for (int b = 0; b < B; b++)
     {
-        const int row = rowOffset + b;
+        const int row = effSlot[b];
         for (int h = 0; h < HV; h++)
         {
             const double av = bf16ToFloat(aIn.Data()[b * HV + h]);
@@ -825,6 +845,99 @@ int TestLfm3ShortConvDecode(int D, int B, int K, int cacheLen, int hasBias)
            hasBias, cyc, rel, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
+
+int TestQwen4HcGateMixF8(int H, int HC, int B)
+{
+    const float fp8Max = 240.0f;
+    std::mt19937 rng(6000 + H * 3 + HC * 17 + B * 31);
+    std::normal_distribution<float> nd(0.0f, 1.5f);
+
+    const uint64_t inSz[] = {(uint64_t)(HC * H), (uint64_t)B};
+    const uint64_t outSz[] = {(uint64_t)H, (uint64_t)B};
+    const uint64_t scSz[] = {1, (uint64_t)B};
+
+    test::Tensor<uint16_t, 2> xn(inSz), gate(inSz), blockIn(outSz);
+    test::Tensor<uint8_t, 2> outF8(outSz);
+    test::Tensor<float, 2> outSc(scSz);
+
+    for (size_t i = 0; i < (size_t)HC * H * B; i++)
+    {
+        xn.Data()[i] = floatToBf16(nd(rng));
+        gate.Data()[i] = floatToBf16(nd(rng));
+    }
+
+    tpc_lib_api::HabanaKernelParams in = {};
+    tpc_lib_api::HabanaKernelInstantiation inst = {};
+    std::vector<tpc_lib_api::Tensor> ins(2), outs(3);
+    std::vector<tpc_lib_api::TensorAccessPattern> inAp(2), outAp(3);
+    std::vector<char> elf(1 << 20);
+    in.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+    strcpy(in.guid.name, Qwen4HcGateMixF8Gaudi2::kGuid);
+    in.inputTensors = ins.data();
+    in.inputTensorNr = 2;
+    in.outputTensors = outs.data();
+    in.outputTensorNr = 3;
+    Describe(&ins[0], tpc_lib_api::DATA_BF16, xn);
+    Describe(&ins[1], tpc_lib_api::DATA_BF16, gate);
+    Describe(&outs[0], tpc_lib_api::DATA_F8_143, outF8);
+    Describe(&outs[1], tpc_lib_api::DATA_F32, outSc);
+    Describe(&outs[2], tpc_lib_api::DATA_BF16, blockIn);
+
+    Qwen4HcGateMixF8Gaudi2::Params p = {HC, fp8Max};
+    in.nodeParams.nodeParams = &p;
+    in.nodeParams.nodeParamsSize = sizeof(p);
+    inst.inputTensorAccessPattern = inAp.data();
+    inst.outputTensorAccessPattern = outAp.data();
+    inst.kernel.kernelElf = elf.data();
+    inst.kernel.elfSize = elf.size();
+    if (InstantiateTpcKernel(&in, &inst) != tpc_lib_api::GLUE_SUCCESS)
+    {
+        printf("qwen4_hc_gate_mix_f8 instantiate failed\n");
+        return 1;
+    }
+
+    std::vector<TensorDesc2> descs = {xn.GetTensorDescriptor(), gate.GetTensorDescriptor(),
+                                      outF8.GetTensorDescriptor(), outSc.GetTensorDescriptor(),
+                                      blockIn.GetTensorDescriptor()};
+    VPEStats st;
+    const unsigned cyc = tpc_tests::RunSimulation(in, inst, descs, st);
+
+    double errBf16 = 0, errF8 = 0, refY = 0, errSc = 0;
+    for (int b = 0; b < B; b++)
+    {
+        std::vector<double> y(H);
+        double amax = 0;
+        for (int d = 0; d < H; d++)
+        {
+            double acc = 0.0;
+            for (int s = 0; s < HC; s++)
+            {
+                const size_t idx = (size_t)b * HC * H + (size_t)s * H + d;
+                acc += RefSigmoid(bf16ToFloat(gate.Data()[idx])) * bf16ToFloat(xn.Data()[idx]);
+            }
+            const double val = bf16ToFloat(floatToBf16((float)(acc / (double)HC)));
+            y[d] = val;
+            amax = std::max(amax, std::fabs(val));
+            refY = std::max(refY, std::fabs(val));
+            const double gotBf = bf16ToFloat(blockIn.Data()[(size_t)b * H + d]);
+            errBf16 = std::max(errBf16, std::fabs(gotBf - val));
+        }
+        const double refSc = (amax + 1e-8) / fp8Max;
+        const double gotSc = outSc.Data()[b];
+        errSc = std::max(errSc, std::fabs(gotSc - refSc) / refSc);
+        for (int d = 0; d < H; d++)
+        {
+            const double gotF8 = F8ToF64(outF8.Data()[(size_t)b * H + d]) * gotSc;
+            errF8 = std::max(errF8, std::fabs(gotF8 - y[d]));
+        }
+    }
+    const double rBf16 = errBf16 / std::max(refY, 1e-12);
+    const double rF8 = errF8 / std::max(refY, 1e-12);
+    const bool ok = rBf16 < 1e-2 && rF8 < 0.07 && errSc < 1e-2;
+    printf("qwen4_hc_gate_mix_f8(H=%d,HC=%d,B=%d) | cyc=%u | bf16=%.4f f8=%.4f sc=%.2e -> %s\n", H, HC, B, cyc,
+           rBf16, rF8, errSc, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
 }  // namespace
 
 int main()
@@ -858,8 +971,8 @@ int main()
     rc |= TestSiluMulF8(320, 2);
     rc |= TestSiluMulF8(28672, 1);  // max VLM capacity (56 KiB)
 
-    rc |= TestGdnPrepDecode(16, 48, 2, 0, 0, 1);
-    rc |= TestGdnPrepDecode(4, 12, 2, 1, 1, 2);
+    rc |= TestGdnPrepDecode(16, 48, 2, 0, 0, 1, false);
+    rc |= TestGdnPrepDecode(4, 12, 3, 1, 1, 2, true);   // permuted + sentinel (-1)
 
     rc |= TestGdnGatedRmsNormF8(1, 2);    // min HV
     rc |= TestGdnGatedRmsNormF8(48, 2);
@@ -869,5 +982,10 @@ int main()
     rc |= TestLfm3ShortConvDecode(2048, 3, 7, 6, 0);
     rc |= TestLfm3ShortConvDecode(256, 2, 4, 6, 1);
     rc |= TestLfm3ShortConvDecode(64, 2, 2, 1, 1);  // min K=2, min D=64
+
+    rc |= TestQwen4HcGateMixF8(64, 4, 2);    // tail-only (H=64)
+    rc |= TestQwen4HcGateMixF8(192, 4, 2);   // 128 + 64 tail
+    rc |= TestQwen4HcGateMixF8(2048, 4, 2);  // Qwen4 production shape
+    rc |= TestQwen4HcGateMixF8(4096, 4, 1);  // max VLM capacity (8 KiB)
     return rc;
 }

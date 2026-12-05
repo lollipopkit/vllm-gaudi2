@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Simulator (or device, TPC_RUNNER=1) test of gdn_decode_f32_gaudi2 against a double-precision reference.
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,28 +18,49 @@ namespace
 {
 constexpr int D = GdnDecodeGaudi2::kDim;
 
-template <int N>
-void Describe(tpc_lib_api::Tensor* t, const test::Tensor<float, N>& src)
+template <typename T, int N>
+void Describe(tpc_lib_api::Tensor* t, tpc_lib_api::TensorDataType dt, const test::Tensor<T, N>& src)
 {
     t->geometry.dims = N;
-    t->geometry.dataType = tpc_lib_api::DATA_F32;
+    t->geometry.dataType = dt;
     for (int i = 0; i < N; i++)
         t->geometry.maxSizes[i] = t->geometry.minSizes[i] = src.Size(i);
 }
 
-int Run(int heads, int batch)
+int Run(int heads, int batch, int heads_per_key, bool test_sentinel = false)
 {
-    const int keys = heads / GdnDecodeGaudi2::kHeadsPerKey;
-    const int offset = 1, slots = batch + 2;  // the batch sits inside a larger pool, as in serving
+    const int keys = heads / heads_per_key;
+    const int slots = batch + 4;  // larger pool with untouched slots and sentinel at slots - 1
     const uint64_t state_sz[] = {D, D, (uint64_t)heads, (uint64_t)slots};
     const uint64_t qk_sz[] = {D, 2 * (uint64_t)keys, (uint64_t)batch};
     const uint64_t rows_sz[] = {D, (uint64_t)heads, (uint64_t)batch};
     const uint64_t head_sz[] = {(uint64_t)heads, (uint64_t)batch};
     const uint64_t key_sz[] = {(uint64_t)keys, (uint64_t)batch};
+    const uint64_t slot_sz[] = {(uint64_t)batch};
     const float scale = 1.f / std::sqrt((float)D);
     test::Tensor<float, 4> state(state_sz);
     test::Tensor<float, 3> qk(qk_sz), value(rows_sz), out(rows_sz);
     test::Tensor<float, 2> decay(head_sz), beta(head_sz), kqdot(key_sz);
+    test::Tensor<int32_t, 1> slot_ids(slot_sz);
+
+    // Non-contiguous / permuted slot assignment (e.g. reversed order inside [1..slots-2]);
+    // optionally set the last batch item to -1 to verify clamping to sentinel (slots - 1).
+    std::vector<int> eff_slot(batch);
+    std::vector<bool> touched(slots, false);
+    for (int b = 0; b < batch; b++)
+    {
+        if (test_sentinel && b == batch - 1)
+        {
+            slot_ids.Data()[b] = -1;
+            eff_slot[b] = slots - 1;
+        }
+        else
+        {
+            slot_ids.Data()[b] = 1 + (batch - 1 - b);
+            eff_slot[b] = slot_ids.Data()[b];
+        }
+        touched[eff_slot[b]] = true;
+    }
 
     std::mt19937 rng(1234);
     std::uniform_real_distribution<float> u(-1.f, 1.f), pos(0.f, 1.f);
@@ -78,23 +100,24 @@ int Run(int heads, int batch)
 
     tpc_lib_api::HabanaKernelParams in = {};
     tpc_lib_api::HabanaKernelInstantiation inst = {};
-    std::vector<tpc_lib_api::Tensor> ins(6), outs(1);
-    std::vector<tpc_lib_api::TensorAccessPattern> in_ap(6), out_ap(1);
+    std::vector<tpc_lib_api::Tensor> ins(7), outs(1);
+    std::vector<tpc_lib_api::TensorAccessPattern> in_ap(7), out_ap(1);
     std::vector<char> elf(1 << 20);
     in.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
     strcpy(in.guid.name, GdnDecodeGaudi2::kGuid);
     in.inputTensors = ins.data();
-    in.inputTensorNr = 6;
+    in.inputTensorNr = 7;
     in.outputTensors = outs.data();
     in.outputTensorNr = 1;
-    Describe(&ins[0], state);
-    Describe(&ins[1], qk);
-    Describe(&ins[2], value);
-    Describe(&ins[3], decay);
-    Describe(&ins[4], beta);
-    Describe(&ins[5], kqdot);
-    Describe(&outs[0], out);
-    GdnDecodeGaudi2::Params params = {offset, scale};
+    Describe(&ins[0], tpc_lib_api::DATA_F32, state);
+    Describe(&ins[1], tpc_lib_api::DATA_F32, qk);
+    Describe(&ins[2], tpc_lib_api::DATA_F32, value);
+    Describe(&ins[3], tpc_lib_api::DATA_F32, decay);
+    Describe(&ins[4], tpc_lib_api::DATA_F32, beta);
+    Describe(&ins[5], tpc_lib_api::DATA_F32, kqdot);
+    Describe(&ins[6], tpc_lib_api::DATA_I32, slot_ids);
+    Describe(&outs[0], tpc_lib_api::DATA_F32, out);
+    GdnDecodeGaudi2::Params params = {scale};
     in.nodeParams.nodeParams = &params;
     in.nodeParams.nodeParamsSize = sizeof(params);
     inst.inputTensorAccessPattern = in_ap.data();
@@ -109,7 +132,7 @@ int Run(int heads, int batch)
     std::vector<TensorDesc2> descs = {state.GetTensorDescriptor(), qk.GetTensorDescriptor(),
                                       value.GetTensorDescriptor(), decay.GetTensorDescriptor(),
                                       beta.GetTensorDescriptor(), kqdot.GetTensorDescriptor(),
-                                      out.GetTensorDescriptor()};
+                                      slot_ids.GetTensorDescriptor(), out.GetTensorDescriptor()};
     const std::vector<float> initial(state.Data(), state.Data() + (size_t)D * D * heads * slots);
     VPEStats stats;
     const unsigned cycles = tpc_tests::RunSimulation(in, inst, descs, stats);
@@ -119,10 +142,10 @@ int Run(int heads, int batch)
     for (int b = 0; b < batch; b++)
         for (int h = 0; h < heads; h++)
         {
-            const float* k = k_of(b, h / GdnDecodeGaudi2::kHeadsPerKey);
-            const float* q = q_of(b, h / GdnDecodeGaudi2::kHeadsPerKey);
+            const float* k = k_of(b, h / heads_per_key);
+            const float* q = q_of(b, h / heads_per_key);
             const double dk = decay.Data()[b * heads + h], bt = beta.Data()[b * heads + h];
-            const size_t base = ((size_t)(offset + b) * heads + h) * D * D;  // KV-major: S[i][v] at base + i * D + v
+            const size_t base = ((size_t)eff_slot[b] * heads + h) * D * D;  // KV-major: S[i][v] at base + i * D + v
             for (int v = 0; v < D; v++)
             {
                 double sk = 0;
@@ -145,15 +168,19 @@ int Run(int heads, int batch)
     const double rel_s = max_err_s / max_ref_s, rel_o = max_err_o / max_ref_o;
     const bool ok = rel_s < 1e-5 && rel_o < 1e-4;
     // Slots outside the batch must be untouched.
-    for (int sl : {0, slots - 1})
+    for (int sl = 0; sl < slots; sl++)
+    {
+        if (touched[sl])
+            continue;
         for (size_t i = 0; i < (size_t)heads * D * D; i++)
             if (state.Data()[sl * heads * D * D + i] != initial[sl * heads * D * D + i])
             {
                 printf("slot %d modified\n", sl);
                 return 1;
             }
-    printf("heads=%d batch=%d cycles=%u state rel err %.2e out rel err %.2e -> %s\n", heads, batch, cycles, rel_s,
-           rel_o, ok ? "PASS" : "FAIL");
+    }
+    printf("heads=%d hpk=%d batch=%d sentinel=%d cycles=%u state rel err %.2e out rel err %.2e -> %s\n", heads,
+           heads_per_key, batch, test_sentinel ? 1 : 0, cycles, rel_s, rel_o, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 }  // namespace
@@ -162,5 +189,11 @@ int main(int argc, char** argv)
 {
     const int heads = argc > 1 ? atoi(argv[1]) : 6;
     const int batch = argc > 2 ? atoi(argv[2]) : 2;
-    return Run(heads, batch);
+    const int hpk = argc > 3 ? atoi(argv[3]) : ((heads % 3 == 0) ? 3 : 2);
+    int rc = 0;
+    rc |= Run(heads, batch, hpk, false);
+    rc |= Run(heads, batch, hpk, true);
+    if (argc == 1)
+        rc |= Run(4, 3, 2, true);  // 2:1 Qwen4 ratio with permuted slots + sentinel
+    return rc;
 }

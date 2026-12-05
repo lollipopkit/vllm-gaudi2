@@ -180,6 +180,11 @@ def has_qwen4_hc_tpc() -> bool:
             and hasattr(torch.ops.custom_op, "qwen4_hc_gate_mix"))
 
 
+def has_qwen4_hc_gate_mix_f8() -> bool:
+    return (ensure_gaudi2_fp8_tpc_loaded()
+            and hasattr(torch.ops.custom_op, "qwen4_hc_gate_mix_f8"))
+
+
 def _silu_mul_f8_supported(act_fn: torch.nn.Module, x: torch.Tensor, linear: LinearBase) -> bool:
     if not isinstance(act_fn, SiluAndMul) or x.dtype != torch.bfloat16 or x.device.type != "hpu":
         return False

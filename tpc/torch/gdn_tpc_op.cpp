@@ -16,8 +16,7 @@ constexpr const char* kVerifyGuid = "gdn_verify_f32_gaudi2";
 
 struct Params
 {
-    int rowOffset;  // GdnDecodeGaudi2::Params
-    float scale;
+    float scale;  // GdnDecodeGaudi2::Params
 };
 
 habana::PartialOutputMetaDataVector OutputMeta(const at::Stack& inputs)
@@ -28,7 +27,6 @@ habana::PartialOutputMetaDataVector OutputMeta(const at::Stack& inputs)
 std::shared_ptr<void> FillParams(const at::Stack& inputs, size_t& size)
 {
     HPU_PARAMS_STUB(Params);
-    params->rowOffset = static_cast<int>(inputs[6].toInt());
     params->scale = static_cast<float>(inputs[7].toDouble());
     return params;
 }
@@ -47,21 +45,24 @@ bool Register()
 }
 
 at::Tensor GdnDecode(at::Tensor pool, at::Tensor qk, at::Tensor value, at::Tensor decay, at::Tensor beta,
-                     at::Tensor kqdot, int64_t row_offset, double scale)
+                     at::Tensor kqdot, at::Tensor slots, double scale)
 {
     for (const auto* t : {&pool, &qk, &value, &decay, &beta, &kqdot})
         TORCH_CHECK(t->scalar_type() == c10::ScalarType::Float, "gdn_decode expects float32 tensors");
-    TORCH_CHECK(pool.dim() == 4 && pool.size(2) == 128 && pool.size(3) == 128 && pool.is_contiguous(),
+    TORCH_CHECK(slots.scalar_type() == c10::ScalarType::Int && slots.dim() == 1 && slots.is_contiguous(),
+                "slots must be contiguous 1D int32");
+    TORCH_CHECK(pool.dim() == 4 && pool.size(0) > 0 && pool.size(2) == 128 && pool.size(3) == 128 &&
+                    pool.is_contiguous(),
                 "pool must be a contiguous [slots, HV, 128, 128] tensor");
-    TORCH_CHECK(row_offset >= 0 && row_offset + value.size(0) <= pool.size(0), "batch rows outside the pool");
-    TORCH_CHECK(value.dim() == 3 && qk.dim() == 3 && qk.size(2) == 128, "value [B, HV, 128], qk [B, 2H, 128]");
+    TORCH_CHECK(value.dim() == 3 && qk.dim() == 3 && qk.size(2) == 128 && slots.size(0) == value.size(0),
+                "value [B, HV, 128], qk [B, 2H, 128], slots [B]");
     TORCH_CHECK(decay.dim() == 2 && beta.dim() == 2 && kqdot.dim() == 2, "decay, beta [B, HV]; kqdot [B, H]");
     auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kSchema);
-    return op.execute({pool, qk, value, decay, beta, kqdot, row_offset, scale})[0];
+    return op.execute({pool, qk, value, decay, beta, kqdot, slots, scale})[0];
 }
 
 // Meta kernels use the symbolic sizes: value.sizes() would specialize every compiled graph on the batch size.
-at::Tensor GdnDecodeMeta(at::Tensor, at::Tensor, at::Tensor value, at::Tensor, at::Tensor, at::Tensor, int64_t,
+at::Tensor GdnDecodeMeta(at::Tensor, at::Tensor, at::Tensor value, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
                          double)
 {
     return value.new_empty_symint(value.sym_sizes());
@@ -91,11 +92,11 @@ at::Tensor GdnVerifyMeta(at::Tensor, at::Tensor, at::Tensor value, at::Tensor, a
 
 TORCH_LIBRARY_FRAGMENT(custom_op, m)
 {
-    // KV-major f32 state pool [slots, HV, K, V], updated in place in slots row_offset .. row_offset + B - 1
-    // (the TPC kernel writes its input; the schema stays functional so graphs keep the op as is).
+    // KV-major f32 state pool [slots, HV, K, V], updated in place at pool rows slots[b] (out-of-range clamped to
+    // max_slots - 1 sentinel; the TPC kernel writes its input while the schema stays functional).
     // qk [B, 2H, K] (L2-normalized q heads, then k heads; q unscaled); value [B, HV, V]; decay, beta [B, HV];
-    // kqdot [B, H] (k . q, unscaled); the output is multiplied by scale. Returns out [B, HV, V].
-    m.def("gdn_decode(Tensor pool, Tensor qk, Tensor value, Tensor decay, Tensor beta, Tensor kqdot, int row_offset, "
+    // kqdot [B, H] (k . q, unscaled); slots [B] int32; the output is multiplied by scale. Returns out [B, HV, V].
+    m.def("gdn_decode(Tensor pool, Tensor qk, Tensor value, Tensor decay, Tensor beta, Tensor kqdot, Tensor slots, "
           "float scale) -> Tensor");
     // Spec-decode verification of T = 1 + k tokens per request on the same pool: initial state from row
     // rows[b, 0], the state after token t written to row rows[b, 1 + t]. kq [B, T, H, 2, K]; value

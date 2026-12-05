@@ -29,6 +29,8 @@ extern unsigned char _binary___qwen4_hc_combine_norm_gaudi2_o_start;
 extern unsigned char _binary___qwen4_hc_combine_norm_gaudi2_o_end;
 extern unsigned char _binary___qwen4_hc_gate_mix_gaudi2_o_start;
 extern unsigned char _binary___qwen4_hc_gate_mix_gaudi2_o_end;
+extern unsigned char _binary___qwen4_hc_gate_mix_f8_gaudi2_o_start;
+extern unsigned char _binary___qwen4_hc_gate_mix_f8_gaudi2_o_end;
 
 using inkling2_glue::CopyElf;
 using inkling2_glue::Is;
@@ -275,7 +277,7 @@ tpc_lib_api::GlueCodeReturn GdnPrepDecodeGaudi2::GetKernelName(char kernelName[t
 tpc_lib_api::GlueCodeReturn GdnPrepDecodeGaudi2::GetGcDefinitions(
     tpc_lib_api::HabanaKernelParams* in_defs, tpc_lib_api::HabanaKernelInstantiation* out_defs)
 {
-    enum Input { PACKED_QKV = 0, A_IN, B_IN, NEG_EXP_A, DT_BIAS, CONV_STATE, CONV_TAPS, CONV_BIAS, NUM_INPUTS };
+    enum Input { PACKED_QKV = 0, A_IN, B_IN, NEG_EXP_A, DT_BIAS, CONV_STATE, CONV_TAPS, CONV_BIAS, SLOTS, NUM_INPUTS };
     enum Output { QK_OUT = 0, V_OUT, DECAY_OUT, BETA_OUT, KQDOT_OUT, NUM_OUTPUTS };
 
     if (in_defs->inputTensorNr != NUM_INPUTS)
@@ -299,8 +301,7 @@ tpc_lib_api::GlueCodeReturn GdnPrepDecodeGaudi2::GetGcDefinitions(
     const uint64_t cacheLen = in_defs->inputTensors[CONV_STATE].geometry.maxSizes[1];
     const uint64_t slots = in_defs->inputTensors[CONV_STATE].geometry.maxSizes[2];
 
-    if (H == 0 || HV == 0 || HV > 64 || B == 0 || cacheLen < 3 ||
-        params->rowOffset < 0 || static_cast<uint64_t>(params->rowOffset) + B > slots ||
+    if (H == 0 || HV == 0 || HV > 64 || B == 0 || slots == 0 || cacheLen < 3 ||
         params->convColOffset < 0 || static_cast<uint64_t>(params->convColOffset) + 3 > cacheLen)
         return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
 
@@ -310,6 +311,7 @@ tpc_lib_api::GlueCodeReturn GdnPrepDecodeGaudi2::GetGcDefinitions(
     const uint64_t csSz[] = {W, cacheLen, slots};
     const uint64_t tapsSz[] = {W, 4};
     const uint64_t biasSz[] = {W};
+    const uint64_t slotIdxSz[] = {B};
     const uint64_t qkOutSz[] = {kHeadDim, 2 * H, B};
     const uint64_t vOutSz[] = {kHeadDim, HV, B};
     const uint64_t kqdSz[] = {H, B};
@@ -322,6 +324,7 @@ tpc_lib_api::GlueCodeReturn GdnPrepDecodeGaudi2::GetGcDefinitions(
         !Is(in_defs->inputTensors[CONV_STATE], tpc_lib_api::DATA_BF16, 3, csSz) ||
         !Is(in_defs->inputTensors[CONV_TAPS], tpc_lib_api::DATA_F32, 2, tapsSz) ||
         !Is(in_defs->inputTensors[CONV_BIAS], tpc_lib_api::DATA_F32, 1, biasSz) ||
+        !Is(in_defs->inputTensors[SLOTS], tpc_lib_api::DATA_I32, 1, slotIdxSz) ||
         !Is(in_defs->outputTensors[QK_OUT], tpc_lib_api::DATA_F32, 3, qkOutSz) ||
         !Is(in_defs->outputTensors[V_OUT], tpc_lib_api::DATA_F32, 3, vOutSz) ||
         !Is(in_defs->outputTensors[DECAY_OUT], tpc_lib_api::DATA_F32, 2, abSz) ||
@@ -334,8 +337,7 @@ tpc_lib_api::GlueCodeReturn GdnPrepDecodeGaudi2::GetGcDefinitions(
     out_defs->indexSpaceGeometry[1] = H + HV;
     out_defs->indexSpaceGeometry[2] = B;
 
-    // Explicit per-batch access patterns: CONV_STATE is updated in place at slots [rowOffset..rowOffset+B-1]
-    // and must map explicitly (matching GdnDecodeGaudi2::MapPool) rather than allRequired=true.
+    // CONV_STATE rows come from SLOTS at runtime; per-batch inputs map explicitly along batch dim.
     auto mapIn2 = [&](tpc_lib_api::TensorAccessPattern& p, uint64_t width) {
         Map(p.mapping[0], 0, 0, 0, static_cast<float>(width - 1));
         p.mapping[0].allRequired = true;
@@ -346,18 +348,10 @@ tpc_lib_api::GlueCodeReturn GdnPrepDecodeGaudi2::GetGcDefinitions(
     mapIn2(out_defs->inputTensorAccessPattern[B_IN], HV);
     out_defs->inputTensorAccessPattern[NEG_EXP_A].allRequired = true;
     out_defs->inputTensorAccessPattern[DT_BIAS].allRequired = true;
-    {
-        auto& apCs = out_defs->inputTensorAccessPattern[CONV_STATE];
-        Map(apCs.mapping[0], 0, 0, 0, static_cast<float>(W - 1));
-        apCs.mapping[0].allRequired = true;
-        Map(apCs.mapping[1], 1, 0, static_cast<float>(params->convColOffset),
-            static_cast<float>(params->convColOffset + 2));
-        apCs.mapping[1].allRequired = true;
-        Map(apCs.mapping[2], 2, 1, static_cast<float>(params->rowOffset),
-            static_cast<float>(params->rowOffset));
-    }
+    out_defs->inputTensorAccessPattern[CONV_STATE].allRequired = true;
     out_defs->inputTensorAccessPattern[CONV_TAPS].allRequired = true;
     out_defs->inputTensorAccessPattern[CONV_BIAS].allRequired = true;
+    out_defs->inputTensorAccessPattern[SLOTS].allRequired = true;
 
     auto mapOut3 = [&](tpc_lib_api::TensorAccessPattern& p, uint64_t d1) {
         Map(p.mapping[0], 0, 0, 0, kHeadDim - 1);
@@ -377,10 +371,9 @@ tpc_lib_api::GlueCodeReturn GdnPrepDecodeGaudi2::GetGcDefinitions(
     mapOut2(out_defs->outputTensorAccessPattern[BETA_OUT], HV);
     mapOut2(out_defs->outputTensorAccessPattern[KQDOT_OUT], H);
 
-    out_defs->kernel.paramsNr = 3;
-    out_defs->kernel.scalarParams[0] = params->rowOffset;
-    out_defs->kernel.scalarParams[1] = params->convColOffset;
-    out_defs->kernel.scalarParams[2] = params->hasBias ? 1 : 0;
+    out_defs->kernel.paramsNr = 2;
+    out_defs->kernel.scalarParams[0] = params->convColOffset;
+    out_defs->kernel.scalarParams[1] = params->hasBias ? 1 : 0;
 
     return CopyElf(out_defs, &_binary___gdn_prep_decode_gaudi2_o_start,
                    &_binary___gdn_prep_decode_gaudi2_o_end);
@@ -686,6 +679,66 @@ tpc_lib_api::GlueCodeReturn Qwen4HcGateMixGaudi2::GetGcDefinitions(
 
     return CopyElf(out_defs, &_binary___qwen4_hc_gate_mix_gaudi2_o_start,
                    &_binary___qwen4_hc_gate_mix_gaudi2_o_end);
+}
+
+tpc_lib_api::GlueCodeReturn Qwen4HcGateMixF8Gaudi2::GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME])
+{
+    strcpy(kernelName, kGuid);
+    return tpc_lib_api::GLUE_SUCCESS;
+}
+
+tpc_lib_api::GlueCodeReturn Qwen4HcGateMixF8Gaudi2::GetGcDefinitions(
+    tpc_lib_api::HabanaKernelParams* in_defs, tpc_lib_api::HabanaKernelInstantiation* out_defs)
+{
+    enum Input { XN = 0, GATE, NUM_INPUTS };
+    enum Output { OUT_F8 = 0, OUT_SC, BLOCK_INPUT, NUM_OUTPUTS };
+
+    if (in_defs->inputTensorNr != NUM_INPUTS)
+    {
+        in_defs->inputTensorNr = NUM_INPUTS;
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_COUNT;
+    }
+    if (in_defs->outputTensorNr != NUM_OUTPUTS)
+    {
+        in_defs->outputTensorNr = NUM_OUTPUTS;
+        return tpc_lib_api::GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+    }
+    if (in_defs->nodeParams.nodeParams == nullptr || in_defs->nodeParams.nodeParamsSize < sizeof(Params))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const auto* params = static_cast<const Params*>(in_defs->nodeParams.nodeParams);
+    const uint64_t H = in_defs->outputTensors[BLOCK_INPUT].geometry.maxSizes[0];
+    const uint64_t B = in_defs->outputTensors[BLOCK_INPUT].geometry.maxSizes[1];
+    const uint64_t HC = static_cast<uint64_t>(params->hcCount);
+    if (B == 0 || H == 0 || (H % 64) != 0 || H > kMaxHidden || HC == 0 || HC > 64 || !IsPosFinite(params->fp8Max))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const uint64_t inSz[] = {HC * H, B};
+    const uint64_t outSz[] = {H, B};
+    const uint64_t scSz[] = {1, B};
+    if (!Is(in_defs->inputTensors[XN], tpc_lib_api::DATA_BF16, 2, inSz) ||
+        !Is(in_defs->inputTensors[GATE], tpc_lib_api::DATA_BF16, 2, inSz) ||
+        !Is(in_defs->outputTensors[OUT_F8], tpc_lib_api::DATA_F8_143, 2, outSz) ||
+        !Is(in_defs->outputTensors[OUT_SC], tpc_lib_api::DATA_F32, 2, scSz) ||
+        !Is(in_defs->outputTensors[BLOCK_INPUT], tpc_lib_api::DATA_BF16, 2, outSz))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    out_defs->indexSpaceRank = 2;
+    out_defs->indexSpaceGeometry[0] = 1;
+    out_defs->indexSpaceGeometry[1] = B;
+
+    MapRow2D(out_defs->inputTensorAccessPattern[XN], HC * H);
+    MapRow2D(out_defs->inputTensorAccessPattern[GATE], HC * H);
+    MapRow2D(out_defs->outputTensorAccessPattern[OUT_F8], H);
+    MapRow2D(out_defs->outputTensorAccessPattern[OUT_SC], 1);
+    MapRow2D(out_defs->outputTensorAccessPattern[BLOCK_INPUT], H);
+
+    out_defs->kernel.paramsNr = 2;
+    out_defs->kernel.scalarParams[0] = params->hcCount;
+    memcpy(&out_defs->kernel.scalarParams[1], &params->fp8Max, sizeof(float));
+
+    return CopyElf(out_defs, &_binary___qwen4_hc_gate_mix_f8_gaudi2_o_start,
+                   &_binary___qwen4_hc_gate_mix_f8_gaudi2_o_end);
 }
 
 // ============================================================================

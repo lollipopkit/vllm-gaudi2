@@ -11,8 +11,8 @@
 // halves of V, so every broadcast k[i] / q[i] load serves two vectors (loads, not HBM, bound the loop), and
 // keeps its K x V state in VLM between the projection pass and the update pass: S is read from HBM once
 // and written once.
-// The state is updated in place in the cache pool (rows row_offset .. row_offset + B - 1): a separate
-// output tensor would need a second full-state copy back into the pool.
+// The state is updated in place in the cache pool at pool row slots[b] (clamped to max_slots - 1 sentinel
+// when out of range): a separate output tensor would need a second full-state copy back into the pool.
 //
 // The inputs are what the model graph already has, so no stack / broadcast / transpose node sits between the
 // L2 norm and the kernel (each is a ~2 us dependent hop per layer at batch 1): q and k unscaled, the scale
@@ -21,6 +21,7 @@
 // Tensors (TPC dim order, dim0 fastest):
 //   pool  [V=128, K=128, HV, slots] f32 (read and written)    qk    [K=128, 2H (q heads, then k heads), B] f32
 //   value [V=128, HV, B] f32     decay, beta [HV, B] f32      kqdot [H, B] f32 (unscaled k . q)
+//   slots [B] i32 (pool row per batch item; < 0 or >= max_slots clamps to max_slots - 1 sentinel)
 //   out   [V=128, HV, B] f32
 // Index space: [1, HV, B].
 
@@ -30,17 +31,22 @@
 __local__ float64 slice0[DIM];  // value columns 0..63
 __local__ float64 slice1[DIM];  // value columns 64..127
 
-void main(tensor pool, tensor qk, tensor value, tensor decay_t, tensor beta_t, tensor kqdot_t, tensor out,
-          int row_offset, float scale)
+void main(tensor pool, tensor qk, tensor value, tensor decay_t, tensor beta_t, tensor kqdot_t, tensor slots_t,
+          tensor out, float scale)
 {
     const int key_heads = get_dim_size(qk, 1) / 2;
     const int heads = get_dim_size(value, 1);
     const int heads_per_key = heads / key_heads;
+    const int max_slots = get_dim_size(pool, 3);
     const int5 is_start = get_index_space_offset();
     const int5 is_end = get_index_space_size() + is_start;
 
     for (int b = is_start[2]; b < is_end[2]; b++)
     {
+        int5 slc = {b, 0, 0, 0, 0};
+        int row = s_i32_ld_g((__global__ int*)gen_addr(slc, slots_t));
+        if (row < 0 || row >= max_slots)
+            row = max_slots - 1;
         for (int h = is_start[1]; h < is_end[1]; h++)
         {
             const int kh = (heads_per_key == 2) ? (h >> 1) : (h / heads_per_key);
@@ -52,8 +58,8 @@ void main(tensor pool, tensor qk, tensor value, tensor decay_t, tensor beta_t, t
 
             float64 ka0 = 0.0f, qa0 = 0.0f, kb0 = 0.0f, qb0 = 0.0f;  // half 0: even / odd rows
             float64 ka1 = 0.0f, qa1 = 0.0f, kb1 = 0.0f, qb1 = 0.0f;  // half 1
-            int5 s0c = {0, 0, h, row_offset + b, 0};
-            int5 s1c = {LANES, 0, h, row_offset + b, 0};
+            int5 s0c = {0, 0, h, row, 0};
+            int5 s1c = {LANES, 0, h, row, 0};
             int5 kc = {0, key_heads + kh, b, 0, 0};
             int5 qc = {0, kh, b, 0, 0};
             // Pass 1: projections of both halves; even/odd accumulators break the MAC dependency chains.

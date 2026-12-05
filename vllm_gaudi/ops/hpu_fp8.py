@@ -424,9 +424,27 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
         if expert_map is not None:
             topk_ids = expert_map[topk_ids].to(torch.int64)
 
+        prequant_f8 = kwargs.get("prequant_f8")
+        prequant_scale = kwargs.get("prequant_scale")
+        if ((prequant_f8 is None or prequant_scale is None)
+                and layer.moe_config.dp_size == 1 and not is_sequence_parallel):
+            slot = getattr(layer, "_hpu_prequant_slot", None)
+            if slot is not None and slot[0] is not None and slot[1] is not None and slot[0].shape == x.shape:
+                prequant_f8, prequant_scale = slot[0], slot[1]
+        elif prequant_f8 is not None and (layer.moe_config.dp_size > 1 or is_sequence_parallel
+                                          or prequant_f8.shape != x.shape):
+            prequant_f8, prequant_scale = None, None
+
         activation = _normalize_moe_activation(layer.activation)
         if getattr(layer, "_use_tpc_swiglu_moe", False) and tpc_swiglu_fp8_moe is not None:
-            output = tpc_swiglu_fp8_moe(layer, x, global_topk_ids, topk_weights)
+            output = tpc_swiglu_fp8_moe(
+                layer,
+                x,
+                global_topk_ids,
+                topk_weights,
+                prequant_f8=prequant_f8,
+                prequant_scale=prequant_scale,
+            )
             return output.view(*(output.size(0), *input_shape[1:]))
         # Use the custom gathered-expert combine only when it wins: the number of
         # distinct routed experts g = min(local_experts, tokens*K) must stay below
@@ -442,12 +460,26 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
             # (bypasses the Habana op's fixed per-layer stage pipeline).
             if _HPU_MOE_GATHER_VERIFY:
                 stock = layer.moe_op(x, topk_ids, topk_weights, permuted_weights=True, activation=activation)
-                custom = gather_silu_fp8_moe(layer, x, global_topk_ids, topk_weights)
+                custom = gather_silu_fp8_moe(
+                    layer,
+                    x,
+                    global_topk_ids,
+                    topk_weights,
+                    prequant_f8=prequant_f8,
+                    prequant_scale=prequant_scale,
+                )
                 _verify_moe_combine(stock, custom)
                 del stock
                 output = custom
             else:
-                output = gather_silu_fp8_moe(layer, x, global_topk_ids, topk_weights)
+                output = gather_silu_fp8_moe(
+                    layer,
+                    x,
+                    global_topk_ids,
+                    topk_weights,
+                    prequant_f8=prequant_f8,
+                    prequant_scale=prequant_scale,
+                )
         else:
             output = layer.moe_op(
                 x,

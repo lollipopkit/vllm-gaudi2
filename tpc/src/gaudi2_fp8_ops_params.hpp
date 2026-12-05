@@ -17,7 +17,6 @@ struct SiluMulF8Params
 
 struct GdnPrepDecodeParams
 {
-    int rowOffset;
     int convColOffset;
     int hasBias;
 };
@@ -43,6 +42,12 @@ struct Qwen4HcCombineNormParams
 struct Qwen4HcGateMixParams
 {
     int hcCount;
+};
+
+struct Qwen4HcGateMixF8Params
+{
+    int hcCount;
+    float fp8Max;
 };
 
 struct GdnPrepVerifyParams

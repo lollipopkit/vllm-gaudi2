@@ -53,6 +53,12 @@ QWEN3_5_HYBRID_ARCHS = frozenset({
     "Qwen3_5MoeForConditionalGeneration",
 })
 
+QWEN4_HYBRID_ARCHS = frozenset({
+    "Qwen4MoeForConditionalGeneration",
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4ExpForCausalLM",
+})
+
 
 def retain_envs(var_name):
     retain_var_list = ['GLOO_SOCKET_IFNAME', 'HCCL_SOCKET_IFNAME', 'NCCL_SOCKET_IFNAME']
@@ -69,6 +75,18 @@ def is_qwen3_5_hybrid_model(model_config: Optional[ModelConfig]) -> bool:
         architectures.add(architecture)
 
     return any(arch in QWEN3_5_HYBRID_ARCHS for arch in architectures)
+
+
+def is_qwen4_hybrid_model(model_config: Optional[ModelConfig]) -> bool:
+    if model_config is None:
+        return False
+
+    architectures = set(getattr(getattr(model_config, "hf_config", None), "architectures", []) or [])
+    architecture = getattr(model_config, "architecture", None)
+    if architecture is not None:
+        architectures.add(architecture)
+
+    return any(arch in QWEN4_HYBRID_ARCHS for arch in architectures)
 
 
 class HpuPlatform(Platform):
@@ -390,7 +408,11 @@ class HpuPlatform(Platform):
         explicit = get_config().VLLM_HPU_ASYNC_SPEC_DECODE
         model_config = getattr(vllm_config, 'model_config', None)
         if explicit is not None:
+            if explicit and is_qwen4_hybrid_model(model_config) and get_config().VLLM_CONTIGUOUS_PA:
+                return False
             return explicit
+        if is_qwen4_hybrid_model(model_config) and getattr(get_config(), 'async_spec_decode', False):
+            return not get_config().VLLM_CONTIGUOUS_PA
         return (model_config is not None and getattr(model_config.hf_config, 'model_type', None) == 'nemotron_h'
                 and not get_config().VLLM_CONTIGUOUS_PA)
 

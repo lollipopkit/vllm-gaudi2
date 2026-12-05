@@ -317,7 +317,7 @@ def test_hpu_live_ops_equivalence_and_symbolic_meta():
         o2 = torch.ops.custom_op.gaudi2_add_rms_norm_f8_bf16(a, b, w, 1e-6, fp8_max)
         o3 = torch.ops.custom_op.gaudi2_sandwich_rms_norm_f8(a, b, w, w, 1e-6, fp8_max)
         o4 = torch.ops.custom_op.gaudi2_silu_mul_f8(gu, fp8_max)
-        o5 = torch.ops.custom_op.gdn_prep_decode(qkv, ain, bin_, nea, dtb, cs_gdn, ctaps, cbias, 0, 0, 0)
+        o5 = torch.ops.custom_op.gdn_prep_decode(qkv, ain, bin_, nea, dtb, cs_gdn, ctaps, cbias, lidx_in, 0, 0)
         o6 = torch.ops.custom_op.gdn_gated_rms_norm_f8(gx, gz, gw, 1e-6, fp8_max)
         o7 = torch.ops.custom_op.lfm3_short_conv_decode(bcx_in, cs_sc, lidx_in, staps, sbias, 0)
         return o1[0], o2[3], o3[0], o4[0], o5[0], o6[0], o7[0], o7[1]

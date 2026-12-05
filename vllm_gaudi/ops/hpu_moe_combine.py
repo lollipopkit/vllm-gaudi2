@@ -46,6 +46,8 @@ def gather_silu_fp8_moe(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
+    prequant_f8: torch.Tensor | None = None,
+    prequant_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute the rank-local FP8 silu MoE partial for routed experts only.
 
@@ -66,7 +68,11 @@ def gather_silu_fp8_moe(
     # x_scale is kept as [T,1] (NOT squeezed): fp8_gemm_v2 requires the row
     # scale in 2-D form; squeezing only works at T=1 and silently mis-scales at
     # larger T.
-    x_fp8, x_scale = _dynamic_quant(x)  # x_fp8 [T,H], x_scale [T,1] f32
+    if prequant_f8 is not None and prequant_scale is not None:
+        x_fp8 = prequant_f8
+        x_scale = prequant_scale.view(tokens, 1)
+    else:
+        x_fp8, x_scale = _dynamic_quant(x)  # x_fp8 [T,H], x_scale [T,1] f32
 
     # ---- per-token expert combine weights (scatter over E) ----
     # topk_ids are GLOBAL expert ids; remap to this rank's local ids and mask
@@ -232,6 +238,8 @@ def _tpc_swiglu_fp8_moe_chunk(
     x_chunk: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
+    prequant_f8: torch.Tensor | None = None,
+    prequant_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Zero-copy indirect FP8 SwiGLU MoE via Gaudi2 TPC kernels for M <= 16."""
     from vllm_gaudi.models.inkling2.hpu.tpc_ops import has_tpc_moe_grouped
@@ -251,7 +259,10 @@ def _tpc_swiglu_fp8_moe_chunk(
         local_ids = topk_ids.to(torch.int32).contiguous()
         local_w = topk_weights.float().contiguous()
 
-    x_fp8, x_sc = _dynamic_quant(x_chunk)
+    if prequant_f8 is not None and prequant_scale is not None:
+        x_fp8, x_sc = prequant_f8, prequant_scale
+    else:
+        x_fp8, x_sc = _dynamic_quant(x_chunk)
     x_q_i32 = x_fp8.contiguous().view(torch.int32)
     x_sc_1d = x_sc.reshape(-1).float().contiguous()
 
@@ -306,13 +317,22 @@ def tpc_swiglu_fp8_moe(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
+    prequant_f8: torch.Tensor | None = None,
+    prequant_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Zero-copy indirect FP8 SwiGLU MoE for arbitrary token count (chunks M > 16)."""
     tokens = x.shape[0]
     topk = topk_ids.shape[-1]
     max_chunk = max(1, 128 // topk)
     if tokens <= max_chunk:
-        return _tpc_swiglu_fp8_moe_chunk(layer, x, topk_ids, topk_weights)
+        return _tpc_swiglu_fp8_moe_chunk(
+            layer,
+            x,
+            topk_ids,
+            topk_weights,
+            prequant_f8=prequant_f8,
+            prequant_scale=prequant_scale,
+        )
     chunks = []
     for start in range(0, tokens, max_chunk):
         end = min(start + max_chunk, tokens)
@@ -322,6 +342,8 @@ def tpc_swiglu_fp8_moe(
                 x[start:end],
                 topk_ids[start:end],
                 topk_weights[start:end],
+                prequant_f8=prequant_f8[start:end] if prequant_f8 is not None else None,
+                prequant_scale=prequant_scale[start:end] if prequant_scale is not None else None,
             )
         )
     return torch.cat(chunks, dim=0)

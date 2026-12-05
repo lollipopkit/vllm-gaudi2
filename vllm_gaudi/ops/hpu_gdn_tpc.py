@@ -52,9 +52,12 @@ def from_vk(state: torch.Tensor) -> torch.Tensor:
 
 
 def gdn_tpc_decode_direct(qk: torch.Tensor, value: torch.Tensor, log_decay: torch.Tensor, beta: torch.Tensor,
-                          pool: torch.Tensor, row_offset: int, scale: float) -> torch.Tensor:
-    """One decode step for the B requests owning pool rows row_offset .. row_offset + B - 1 (KV-major pool,
-    updated in place by the kernel; no copy back).
+                          pool: torch.Tensor, row_offset: int | torch.Tensor, scale: float) -> torch.Tensor:
+    """One decode step for B requests on the KV-major pool (updated in place by the kernel; no copy back).
+
+    ``row_offset`` may be either a ``[B]`` int32/int64 slot tensor (out-of-range values clamp to the
+    ``max_slots - 1`` sentinel in the kernel) or an integer offset for contiguous rows
+    ``row_offset .. row_offset + B - 1``.
 
     qk [B, 2H, K] f32 L2-normalized (q heads, then k heads; q unscaled); value [B, HV, V]; log_decay/beta
     [B, HV]. Returns out [B, HV, V] f32. The kernel reads these directly: a stack / broadcast here would add a
@@ -62,8 +65,12 @@ def gdn_tpc_decode_direct(qk: torch.Tensor, value: torch.Tensor, log_decay: torc
     """
     q, k = qk.chunk(2, dim=1)
     kq_dot = (k * q).sum(-1)  # [B, H]
+    if isinstance(row_offset, torch.Tensor):
+        slots = row_offset.reshape(-1).to(torch.int32).contiguous()
+    else:
+        slots = torch.arange(row_offset, row_offset + value.shape[0], dtype=torch.int32, device=pool.device)
     return torch.ops.custom_op.gdn_decode(pool, qk, value.float(), torch.exp(log_decay.float()), beta.float(), kq_dot,
-                                          row_offset, scale)
+                                          slots, scale)
 
 
 def gdn_tpc_verify(q: torch.Tensor, k: torch.Tensor, value: torch.Tensor, log_decay: torch.Tensor,

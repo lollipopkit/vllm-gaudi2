@@ -14,8 +14,7 @@ public:
 
     struct Params
     {
-        int rowOffset;  // first pool slot of this batch
-        float scale;    // q scale (applied to the output)
+        float scale;  // q scale (applied to the output)
     };
 
     tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);

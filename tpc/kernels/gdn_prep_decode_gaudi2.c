@@ -16,9 +16,10 @@
 //   b_in        [HV=48, B]         bf16
 //   neg_exp_A   [HV=48]            f32
 //   dt_bias     [HV=48]            f32
-//   conv_state  [W=10240, L, slots] bf16 (updated in place at conv_col_offset..+2, row_offset + b)
+//   conv_state  [W=10240, L, slots] bf16 (updated in place at conv_col_offset..+2, row slots[b])
 //   conv_taps   [W=10240, 4]       f32   (PyTorch [4, W])
 //   conv_bias   [W=10240]          f32   (ignored when has_bias == 0)
+//   slots       [B]                i32   (pool row per batch item; < 0 or >= max_slots clamps to max_slots - 1)
 //   qk_out      [128, 2*H=32, B]   f32   (0..H-1: Q, H..2H-1: K)
 //   v_out       [128, HV=48, B]    f32
 //   decay_out   [HV=48, B]         f32
@@ -64,20 +65,24 @@ static inline float64 conv4_bf16_vec(int col, int row, int b, int c_off, int has
 }
 
 void main(tensor packed_qkv, tensor a_in, tensor b_in, tensor neg_exp_A, tensor dt_bias,
-          tensor conv_state, tensor conv_taps, tensor conv_bias,
+          tensor conv_state, tensor conv_taps, tensor conv_bias, tensor slots_t,
           tensor qk_out, tensor v_out, tensor decay_out, tensor beta_out, tensor kqdot_out,
-          int row_offset, int conv_col_offset, int has_bias)
+          int conv_col_offset, int has_bias)
 {
     const int H = get_dim_size(kqdot_out, 0);
     const int HV = get_dim_size(decay_out, 0);
     const int qk_width = 2 * H * HEAD_DIM;
+    const int max_slots = get_dim_size(conv_state, 2);
     const int5 is_start = get_index_space_offset();
     const int5 is_end = get_index_space_size() + is_start;
     const tpc_xor_masks_t xmasks = make_xor_masks_nolut(read_lane_id_4b_b());
 
     for (int b = is_start[2]; b < is_end[2]; b++)
     {
-        const int row = row_offset + b;
+        int5 slc = {b, 0, 0, 0, 0};
+        int row = s_i32_ld_g((__global__ int*)gen_addr(slc, slots_t));
+        if (row < 0 || row >= max_slots)
+            row = max_slots - 1;
         for (int w = is_start[1]; w < is_end[1]; w++)
         {
             if (w == 0)

@@ -2387,6 +2387,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         return (self.use_async_spec_decode and scheduler_output is not None
                 and self._async_spec_prev_num_valid is not None)
 
+    def _use_compact_gdn_spec(self) -> bool:
+        return self._gdn_rows_per_req > 1 and bool(self._compact_gdn_group_ids)
+
     def _async_spec_shift(self, req_ids: list[str], target_bs: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Per request (padded to target_bs): how far its counts are ahead, on the device.
 
@@ -2395,15 +2398,21 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         that step are the positions it is ahead. Requests that did not run in
         the previous step have exact counts (delta 0). Also returns the valid
         output tokens of each request's last step and the accepted count its
-        mamba state resumes with (they differ only with prefix caching, see
-        _mamba_spec_boundary_plan), both from _mamba_num_accepted for requests
-        that did not run in the previous one. int32 tensors.
+        mamba/GDN state resumes with (they differ with prefix caching on
+        Mamba2, see _mamba_spec_boundary_plan, and at the prefill->decode
+        boundary on compact GDN where prefill writes committed state to row k),
+        both from host tracking for requests that did not run in the previous
+        step. int32 tensors.
         """
         prev_req_id_to_index = self.input_batch.prev_req_id_to_index or {}
         assert self._async_spec_prev_num_drafts is not None and self._async_spec_prev_num_valid is not None
         prev_rows = [prev_req_id_to_index.get(req_id, -1) for req_id in req_ids]
         prev_num_drafts = [int(self._async_spec_prev_num_drafts[row]) if row >= 0 else 0 for row in prev_rows]
-        host_num_valid = [self._mamba_num_accepted.get(req_id, 1) for req_id in req_ids]
+        use_compact_gdn_spec = self._use_compact_gdn_spec()
+        if use_compact_gdn_spec:
+            host_num_valid = [self._gdn_num_accepted.get(req_id, self._gdn_rows_per_req) for req_id in req_ids]
+        else:
+            host_num_valid = [self._mamba_num_accepted.get(req_id, 1) for req_id in req_ids]
         pad = target_bs - len(req_ids)
         prev_rows_t = async_h2d_copy(prev_rows + [-1] * pad, dtype=torch.long, device=self.device)
         prev_num_drafts_t = async_h2d_copy(prev_num_drafts + [0] * pad, dtype=torch.int32, device=self.device)
@@ -2412,9 +2421,18 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         prev_num_valid = self._async_spec_prev_num_valid.index_select(0, prev_rows_t.clamp(min=0))
         num_valid = torch.where(in_prev, prev_num_valid, host_num_valid_t)
         delta = torch.where(in_prev, prev_num_drafts_t + 1 - prev_num_valid, torch.zeros_like(prev_num_valid))
-        prev_resume = self._async_spec_prev_resume_valid
-        resume_valid = num_valid if prev_resume is None else torch.where(
-            in_prev, prev_resume.index_select(0, prev_rows_t.clamp(min=0)), host_num_valid_t)
+        if use_compact_gdn_spec:
+            # Prefill (and non-spec decode, prev_num_drafts == 0) writes committed GDN+PLE state to row k, not row 0.
+            gdn_prev_resume = torch.where(
+                prev_num_drafts_t == 0,
+                torch.full_like(prev_num_valid, self._gdn_rows_per_req),
+                prev_num_valid,
+            )
+            resume_valid = torch.where(in_prev, gdn_prev_resume, host_num_valid_t)
+        else:
+            prev_resume = self._async_spec_prev_resume_valid
+            resume_valid = num_valid if prev_resume is None else torch.where(
+                in_prev, prev_resume.index_select(0, prev_rows_t.clamp(min=0)), host_num_valid_t)
         return delta, num_valid, resume_valid
 
     def _async_mamba_spec_load_idxs(self,
@@ -2493,8 +2511,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         return torch.cat([rows, padding], dim=1)
 
     def _async_spec_accepted_recorder(
-            self, req_id_to_index: dict[str, int]) -> Callable[[list[list[int]], Optional[list[int]]], None]:
-        """Callback for a step's async output: records its valid-token counts in _mamba_num_accepted.
+            self,
+            req_id_to_index: dict[str, int],
+            prev_num_drafts: Optional[np.ndarray] = None,
+    ) -> Callable[[list[list[int]], Optional[list[int]]], None]:
+        """Callback for a step's async output: records its valid-token counts in _mamba_num_accepted / _gdn_num_accepted.
 
         The worker's output thread runs it once the output copy is done, which
         is before the scheduler sees that output and so before a later step
@@ -2502,7 +2523,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         Waiting for the copy on the main thread instead stalls it every step,
         and with it the overlap of async scheduling.
         """
-        accepted = self._mamba_num_accepted
+        mamba_accepted = self._mamba_num_accepted if self._mamba_spec_decode else None
+        gdn_accepted = self._gdn_num_accepted if self._use_compact_gdn_spec() else None
+        gdn_rows_per_req = self._gdn_rows_per_req
+        drafts_copy = None if prev_num_drafts is None else prev_num_drafts.tolist()
         requests = self.requests
         # _update_states drops finished and preempted requests from the mapping in place, on the main thread,
         # while the output thread can be running the callback: it iterates its own copy of the rows.
@@ -2511,8 +2535,15 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         def record(valid_rows: list[list[int]], resume: Optional[list[int]] = None) -> None:
             for req_id, row in rows:
                 if row < len(valid_rows) and req_id in requests:
-                    # With prefix caching, the count the state resumes with.
-                    accepted[req_id] = max(resume[row] if resume is not None else len(valid_rows[row]), 1)
+                    if mamba_accepted is not None:
+                        # With prefix caching, the count the state resumes with.
+                        mamba_accepted[req_id] = max(resume[row] if resume is not None else len(valid_rows[row]), 1)
+                    if gdn_accepted is not None:
+                        # Prefill (drafts == 0) leaves committed GDN+PLE state in row k (gdn_rows_per_req).
+                        if drafts_copy is not None and row < len(drafts_copy) and drafts_copy[row] == 0:
+                            gdn_accepted[req_id] = gdn_rows_per_req
+                        else:
+                            gdn_accepted[req_id] = max(len(valid_rows[row]), 1)
 
         return record
 
@@ -4490,33 +4521,17 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             index = positions.to(torch.int32)[:num_decodes]
             padded_index[:num_decodes] = index
 
-        input_mrope_positions_list: list[list[int]] = [[] for _ in range(3)]
-        if self.uses_mrope:
-            if num_tokens == 1:
-                padded_index = positions.clone()
-                index = padded_index[:num_decodes]
-            for idx, req_id in enumerate(self.input_batch.req_ids[:num_decodes]):
-                seq_data = self.requests[req_id]
-                context_len = context_lens[idx]
-                position = context_len
-                if seq_data.mrope_position_delta is not None:
-                    seq_data.mrope_position_delta = int(seq_data.mrope_position_delta)
-                    pos_for_mrope = MRotaryEmbedding \
-                        .get_next_input_positions(
-                            seq_data.mrope_position_delta,
-                            context_len=context_len,
-                            seq_len=context_len + 1)
-                else:
-                    pos_for_mrope = [[position]] * 3
-                for idx in range(3):
-                    input_mrope_positions_list[idx].extend(pos_for_mrope[idx])
-
-            positions = torch.tensor(input_mrope_positions_list, dtype=torch.int32, device='cpu')
-
-            # Pad the right side of input_mrope_positions by padded_batch_size
-            pad_size = padded_batch_size - positions.size(1)
-            if pad_size > 0:
-                positions = F.pad(positions, (0, pad_size), value=-1, mode='constant')
+        if self.uses_mrope and num_tokens == 1:
+            req_ids = self.input_batch.req_ids[:num_decodes]
+            deltas = [self.requests[rid].mrope_position_delta for rid in req_ids]
+            mrope_pos = torch.full((3, padded_batch_size), -1, dtype=torch.int32)
+            base = torch.from_numpy(np.asarray(context_lens[:num_decodes], dtype=np.int32))
+            if any(d is not None for d in deltas):
+                delta_t = torch.tensor([int(d) if d is not None else 0 for d in deltas], dtype=torch.int32)
+                mrope_pos[:, :num_decodes] = (base + delta_t).unsqueeze(0)
+            else:
+                mrope_pos[:, :num_decodes] = base.unsqueeze(0)
+            positions = mrope_pos
 
         ###################################
         # initialize token_ids with padding
@@ -4587,8 +4602,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # This step's delta, for _copy_mamba_spec_boundary_states_async (None: exact counts).
         self._async_spec_delta = None
         if async_spec_shift:
-            if self.uses_mrope or self.interleaved_sliding_window or self.model_has_chunked_attention:
-                raise NotImplementedError("Async speculative decoding supports neither M-RoPE, sliding window "
+            if self.interleaved_sliding_window or self.model_has_chunked_attention:
+                raise NotImplementedError("Async speculative decoding supports neither sliding window "
                                           "nor chunked attention.")
             delta, num_valid_prev, resume_valid_prev = self._async_spec_shift(self.input_batch.req_ids[:num_decodes],
                                                                               padded_batch_size)
@@ -4633,7 +4648,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if async_spec_shift:
             # The padded rows of a request are at position 0 (pad_sequence above),
             # so its delta would move them below 0, out of the RoPE table.
-            positions_device = (positions_device - delta_rows.view(-1, 1).to(positions_device.dtype)).clamp(min=0)
+            delta_pos = delta_rows.view(1, -1) if self.uses_mrope else delta_rows.view(-1, 1)
+            positions_device = (positions_device - delta_pos.to(positions_device.dtype)).clamp(min=0)
         last_block_usage_np = (block_offsets[:num_decodes, 0].numpy() + 1) if num_tokens == 1 else None
         block_ends: list[torch.Tensor] = []
         if pa_cache_hit:
@@ -4825,20 +4841,25 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     # Spec verify: read the state of each request's last accepted token (row a - 1) and write
                     # the state after every verify token into rows 0..k (base row 0 here).
                     zeros = [0] * len(req_indices)
-                    accepted = [
-                        self._gdn_num_accepted.get(self.input_batch.req_ids[i], self._gdn_rows_per_req)
-                        for i in req_indices
-                    ]
-                    load_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices,
-                                                                           zeros,
-                                                                           padded_batch_size,
-                                                                           gdn_rows=[a - 1 for a in accepted])
                     store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices,
                                                                             zeros,
                                                                             padded_batch_size,
                                                                             gdn_rows=zeros)
-                    gdn_num_accepted_cpu = torch.ones(padded_batch_size, dtype=torch.int32)
-                    gdn_num_accepted_cpu[:len(accepted)] = torch.tensor(accepted, dtype=torch.int32)
+                    if async_spec_shift:
+                        # Device-side rollback below derives load_indices_tensor and gdn_num_accepted from
+                        # resume_valid_prev; keep load_state_indices_cpu populated for diagnostic logging.
+                        load_state_indices_cpu = store_state_indices_cpu
+                    else:
+                        accepted = [
+                            self._gdn_num_accepted.get(self.input_batch.req_ids[i], self._gdn_rows_per_req)
+                            for i in req_indices
+                        ]
+                        load_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices,
+                                                                               zeros,
+                                                                               padded_batch_size,
+                                                                               gdn_rows=[a - 1 for a in accepted])
+                        gdn_num_accepted_cpu = torch.ones(padded_batch_size, dtype=torch.int32)
+                        gdn_num_accepted_cpu[:len(accepted)] = torch.tensor(accepted, dtype=torch.int32)
                 else:
                     if self._gdn_rows_per_req > 1 and self._compact_gdn_group_ids and not self.warmup_mode:
                         # The non-spec GDN decode reads the committed row k / last conv columns, but after a verify
@@ -4874,9 +4895,16 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         {g: load_state_indices_cpu[g, :min(4, padded_batch_size)].tolist()
                          for g in groups})
 
-                load_indices_tensor = async_h2d_copy(load_state_indices_cpu, device=self.device)
-                store_indices_tensor = (load_indices_tensor if store_state_indices_cpu is load_state_indices_cpu else
-                                        async_h2d_copy(store_state_indices_cpu, device=self.device))
+                if async_spec_shift and num_tokens > 1 and self._use_compact_gdn_spec():
+                    store_indices_tensor = async_h2d_copy(store_state_indices_cpu, device=self.device)
+                    # Pure int32 arithmetic preserves -1 padding without int32 torch.where.
+                    valid = (store_indices_tensor >= 0).to(store_indices_tensor.dtype)
+                    load_offset = (resume_valid_prev - 1).clamp(min=0).to(store_indices_tensor.dtype).view(1, -1)
+                    load_indices_tensor = store_indices_tensor + load_offset * valid
+                else:
+                    load_indices_tensor = async_h2d_copy(load_state_indices_cpu, device=self.device)
+                    store_indices_tensor = (load_indices_tensor if store_state_indices_cpu is load_state_indices_cpu else
+                                            async_h2d_copy(store_state_indices_cpu, device=self.device))
                 if mamba_state_key is not None:
                     self._decode_mamba_state_cache[mamba_state_key] = (load_indices_tensor, store_indices_tensor,
                                                                        direct_gdn_state)
@@ -4924,8 +4952,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 seq_lens_tensor = async_h2d_copy(seq_lens_cpu, device=self.device)
                 query_start_loc_p = async_h2d_copy(query_start_loc_p_cpu, dtype=torch.int32)
 
-            gdn_num_accepted = (async_h2d_copy(gdn_num_accepted_cpu, device=self.device)
-                                if gdn_num_accepted_cpu is not None else None)
+            if async_spec_shift and num_tokens > 1 and self._use_compact_gdn_spec():
+                gdn_num_accepted = resume_valid_prev
+            else:
+                gdn_num_accepted = (async_h2d_copy(gdn_num_accepted_cpu, device=self.device)
+                                    if gdn_num_accepted_cpu is not None else None)
 
             mamba_spec_load_indices = mamba_spec_store_indices = mamba_spec_conv_offsets = None
             if self._mamba_spec_decode:
@@ -5024,6 +5055,19 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         else:
             logits_indices_device = async_h2d_copy(logits_indices, device=self.device)
 
+        decode_total_seq_lens_tensor = (
+            async_h2d_copy(
+                torch.from_numpy(
+                    np.pad(total_seq_lens_per_req, (0, padded_batch_size - num_decodes))
+                ),
+                device=self.device,
+            ) if load_indices_tensor is not None else None
+        )
+        if async_spec_shift and decode_total_seq_lens_tensor is not None:
+            decode_total_seq_lens_tensor = (
+                decode_total_seq_lens_tensor - delta.to(decode_total_seq_lens_tensor.dtype)
+            ).clamp(min=0)
+
         attn_metadata = HPUAttentionMetadataV1.make_decode_metadata(
             block_list=block_list_device,
             block_usage=block_usage_device,
@@ -5049,14 +5093,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             mamba_spec_load_indices=mamba_spec_load_indices,
             mamba_spec_store_indices=mamba_spec_store_indices,
             mamba_spec_conv_offsets=mamba_spec_conv_offsets,
-            decode_total_seq_lens_tensor=(
-                async_h2d_copy(
-                    torch.from_numpy(
-                        np.pad(total_seq_lens_per_req, (0, padded_batch_size - num_decodes))
-                    ),
-                    device=self.device,
-                ) if load_indices_tensor is not None else None
-            ),
+            decode_total_seq_lens_tensor=decode_total_seq_lens_tensor,
             qsa_dense_decode_ok=(
                 (int(total_seq_lens_per_req.max()) if total_seq_lens_per_req.size else 0)
                 <= int(getattr(self.model_config.hf_text_config, "index_topk", 2048))
@@ -5392,10 +5429,16 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if logits_indices is not None:
             hidden_states = hidden_states[logits_indices]
         LoraMask.setLoraMask(lora_logits_mask)
+        skip_logits_guards = (
+            torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+            if (self._skip_model_guard_eval and not warmup_mode and not attn_metadata.is_prompt
+                and lora_logits_mask is None)
+            else contextlib.nullcontext()
+        )
         with self.profiler.record_event('internal', ('compute_logits'
                                                      f'{batch_size}_'
                                                      f'seq{seq_len}_ctx'
-                                                     f'{num_blocks}')):
+                                                     f'{num_blocks}')), skip_logits_guards:
             logits = self.model.compute_logits(hidden_states)
         return non_flattened_hidden_states, aux_hidden_states, \
             hidden_states, logits
@@ -6656,8 +6699,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 sampled_token_ids=sampled_token_ids,
                 invalid_req_indices=self.invalid_req_indices,
                 async_output_copy_stream=self.async_output_copy_stream,
-                on_output=self._async_spec_accepted_recorder(self.input_batch.prev_req_id_to_index or {})
-                if self.use_async_spec_decode and self._mamba_spec_decode else None,
+                on_output=self._async_spec_accepted_recorder(
+                    self.input_batch.prev_req_id_to_index or {},
+                    self._async_spec_prev_num_drafts,
+                ) if self.use_async_spec_decode and (self._mamba_spec_decode or self._use_compact_gdn_spec()) else None,
                 resume_valid=self._async_spec_prev_resume_valid
                 if self.use_async_spec_decode and self._mamba_spec_decode and self.use_prefix_caching else None,
             )

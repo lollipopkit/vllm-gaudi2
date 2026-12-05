@@ -99,6 +99,18 @@ public:
                                                  tpc_lib_api::HabanaKernelInstantiation* out_defs);
 };
 
+class Qwen4HcGateMixF8Gaudi2
+{
+public:
+    static constexpr const char* kGuid = "qwen4_hc_gate_mix_f8_gaudi2";
+    static constexpr int kMaxHidden = 4096;
+    using Params = gaudi2_fp8_params::Qwen4HcGateMixF8Params;
+
+    tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out_defs);
+};
+
 class GdnPrepVerifyGaudi2
 {
 public:
