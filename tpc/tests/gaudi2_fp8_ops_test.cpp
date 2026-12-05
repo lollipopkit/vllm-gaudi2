@@ -938,6 +938,112 @@ int TestQwen4HcGateMixF8(int H, int HC, int B)
            rBf16, rF8, errSc, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
+
+int TestQwen4MoeSoftmaxTopk(int E, int topK, int B, bool isBf16)
+{
+    const uint64_t lgSz[] = {(uint64_t)E, (uint64_t)B};
+    const uint64_t tkSz[] = {(uint64_t)topK, (uint64_t)B};
+    test::Tensor<uint16_t, 2> lgBf16(lgSz);
+    test::Tensor<float, 2> lgF32(lgSz);
+    test::Tensor<int32_t, 2> outIds(tkSz);
+    test::Tensor<float, 2> outWts(tkSz);
+
+    std::mt19937 rng(4242 + E + B * 17 + (isBf16 ? 1 : 0));
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    for (int b = 0; b < B; b++)
+    {
+        for (int e = 0; e < E; e++)
+        {
+            const float v = nd(rng);
+            lgBf16.Data()[(size_t)b * E + e] = floatToBf16(v);
+            lgF32.Data()[(size_t)b * E + e] = v;
+        }
+    }
+    // Inject exact tie across 64-lane chunks (lowest id must win) and extreme spread on row 0.
+    const int tie2 = (E > 64) ? 133 : 21;
+    lgBf16.Data()[7] = floatToBf16(12.0f);
+    lgBf16.Data()[tie2] = floatToBf16(12.0f);
+    lgF32.Data()[7] = 12.0f;
+    lgF32.Data()[tie2] = 12.0f;
+    if (B > 1)
+    {
+        // Row 1: large positive offset + one huge negative outlier (tests diff < -87 flush).
+        for (int e = 0; e < E; e++)
+        {
+            const float v = (e == 3) ? 120.0f : (e == 99 ? 119.5f : -50.0f);
+            lgBf16.Data()[(size_t)E + e] = floatToBf16(v);
+            lgF32.Data()[(size_t)E + e] = v;
+        }
+    }
+
+    tpc_lib_api::HabanaKernelParams in = {};
+    tpc_lib_api::HabanaKernelInstantiation inst = {};
+    std::vector<tpc_lib_api::Tensor> ins(1), outs(2);
+    std::vector<tpc_lib_api::TensorAccessPattern> iap(1), oap(2);
+    std::vector<char> elf(1 << 20);
+    in.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+    strcpy(in.guid.name, Qwen4MoeSoftmaxTopkGaudi2::kGuid);
+    in.inputTensors = ins.data();
+    in.inputTensorNr = 1;
+    in.outputTensors = outs.data();
+    in.outputTensorNr = 2;
+    if (isBf16)
+        Describe(&ins[0], tpc_lib_api::DATA_BF16, lgBf16);
+    else
+        Describe(&ins[0], tpc_lib_api::DATA_F32, lgF32);
+    Describe(&outs[0], tpc_lib_api::DATA_I32, outIds);
+    Describe(&outs[1], tpc_lib_api::DATA_F32, outWts);
+    Qwen4MoeSoftmaxTopkGaudi2::Params p = {topK};
+    in.nodeParams.nodeParams = &p;
+    in.nodeParams.nodeParamsSize = sizeof(p);
+    inst.inputTensorAccessPattern = iap.data();
+    inst.outputTensorAccessPattern = oap.data();
+    inst.kernel.kernelElf = elf.data();
+    inst.kernel.elfSize = elf.size();
+    if (InstantiateTpcKernel(&in, &inst) != tpc_lib_api::GLUE_SUCCESS)
+    {
+        printf("qwen4_moe_softmax_topk glue failed\n");
+        return 1;
+    }
+    std::vector<TensorDesc2> descs = {
+        isBf16 ? lgBf16.GetTensorDescriptor() : lgF32.GetTensorDescriptor(),
+        outIds.GetTensorDescriptor(),
+        outWts.GetTensorDescriptor(),
+    };
+    VPEStats st;
+    const unsigned cyc = tpc_tests::RunSimulation(in, inst, descs, st);
+
+    int idErr = 0;
+    double maxWtErr = 0.0;
+    for (int b = 0; b < B; b++)
+    {
+        std::vector<std::pair<double, int>> scores(E);
+        for (int e = 0; e < E; e++)
+        {
+            const double v = isBf16 ? (double)bf16ToFloat(lgBf16.Data()[(size_t)b * E + e])
+                                    : (double)lgF32.Data()[(size_t)b * E + e];
+            scores[e] = {v, e};
+        }
+        std::stable_sort(scores.begin(), scores.end(), [](const auto& a, const auto& c) {
+            return a.first != c.first ? a.first > c.first : a.second < c.second;
+        });
+        const double maxL = scores[0].first;
+        double sumExp = 0.0;
+        for (int k = 0; k < topK; k++)
+            sumExp += std::exp(scores[k].first - maxL);
+        for (int k = 0; k < topK; k++)
+        {
+            if (outIds.Data()[(size_t)b * topK + k] != scores[k].second)
+                idErr++;
+            const double refW = std::exp(scores[k].first - maxL) / sumExp;
+            maxWtErr = std::max(maxWtErr, std::fabs((double)outWts.Data()[(size_t)b * topK + k] - refW));
+        }
+    }
+    const bool ok = (idErr == 0) && (maxWtErr < 1e-4);
+    printf("qwen4_moe_softmax_topk(E=%d,K=%d,B=%d,%s) | cyc=%u | id_err=%d wt_err=%.2e -> %s\n", E, topK, B,
+           isBf16 ? "bf16" : "f32", cyc, idErr, maxWtErr, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
 }  // namespace
 
 int main()
@@ -987,5 +1093,10 @@ int main()
     rc |= TestQwen4HcGateMixF8(192, 4, 2);   // 128 + 64 tail
     rc |= TestQwen4HcGateMixF8(2048, 4, 2);  // Qwen4 production shape
     rc |= TestQwen4HcGateMixF8(4096, 4, 1);  // max VLM capacity (8 KiB)
+
+    rc |= TestQwen4MoeSoftmaxTopk(256, 8, 1, true);   // Qwen4 BF16 B=1
+    rc |= TestQwen4MoeSoftmaxTopk(256, 8, 4, true);   // Qwen4 BF16 B=4
+    rc |= TestQwen4MoeSoftmaxTopk(256, 8, 8, true);   // Qwen4 BF16 B=8
+    rc |= TestQwen4MoeSoftmaxTopk(256, 8, 4, false);  // Qwen4 F32 B=4
     return rc;
 }

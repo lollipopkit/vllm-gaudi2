@@ -50,6 +50,11 @@ struct Qwen4HcGateMixF8Params
     float fp8Max;
 };
 
+struct Qwen4MoeSoftmaxTopkParams
+{
+    int topK;
+};
+
 struct GdnPrepVerifyParams
 {
     float scale;

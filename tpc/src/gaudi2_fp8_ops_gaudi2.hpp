@@ -111,6 +111,19 @@ public:
                                                  tpc_lib_api::HabanaKernelInstantiation* out_defs);
 };
 
+class Qwen4MoeSoftmaxTopkGaudi2
+{
+public:
+    static constexpr const char* kGuid = "qwen4_moe_softmax_topk_gaudi2";
+    static constexpr int kMaxExperts = 256;
+    static constexpr int kMaxTopK = 16;
+    using Params = gaudi2_fp8_params::Qwen4MoeSoftmaxTopkParams;
+
+    tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out_defs);
+};
+
 class GdnPrepVerifyGaudi2
 {
 public:

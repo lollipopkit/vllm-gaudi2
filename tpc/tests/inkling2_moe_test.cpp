@@ -877,6 +877,362 @@ int TestGateSplitk()
     }
     return 0;
 }
+
+int TestQwen4Moe()
+{
+    // Qwen4-35B-A3B-FP8 shape: H=2048, I=512, E=256, topK=8, standard SwiGLU (gate_cap=up_cap=-1),
+    // n_w13_blks=4 != n_w2_blks=8. Exercises B=1 (situ+w2) and B=4,8 (single-pass group_experts +
+    // grouped w13/w2 with cached_b token reuse across consecutive cnt=1 groups).
+    const int H = 2048, I = 512, twoI = 2 * I, E = 256, topK = 8;
+    const int nGroups = I / 128;   // 4
+    const int nOutBlks = H / 256;  // 8
+    const float gate_cap = -1.0f, up_cap = -1.0f, fp8_max = 240.0f;
+
+    std::mt19937 rng(202604);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+
+    const uint64_t w13Sz[] = {256u, (uint64_t)H, (uint64_t)nGroups, (uint64_t)E};
+    const uint64_t s13Sz[] = {(uint64_t)twoI, (uint64_t)E};
+    const uint64_t w2Sz[] = {256u, (uint64_t)I, (uint64_t)nOutBlks, (uint64_t)E};
+    const uint64_t s2Sz[] = {(uint64_t)H, (uint64_t)E};
+    test::Tensor<uint8_t, 4> w13_packed(w13Sz), w2_packed(w2Sz);
+    test::Tensor<float, 2> s13_packed(s13Sz), s2_packed(s2Sz);
+    memset(w13_packed.Data(), 0, (size_t)E * nGroups * H * 256);
+    memset(w2_packed.Data(), 0, (size_t)E * nOutBlks * I * 256);
+    memset(s13_packed.Data(), 0, sizeof(float) * E * twoI);
+    memset(s2_packed.Data(), 0, sizeof(float) * E * H);
+
+    // Populate a representative set of experts spanning [0, E) so E=256 addressing is fully exercised.
+    std::vector<uint8_t> populated(E, 0);
+    std::vector<std::vector<uint8_t>> w13_ref(E), w2_ref(E);
+    std::vector<std::vector<float>> s13_ref(E), s2_ref(E);
+    auto ensure_expert = [&](int e) {
+        if (populated[e])
+            return;
+        populated[e] = 1;
+        w13_ref[e].resize((size_t)twoI * H);
+        s13_ref[e].resize(twoI);
+        w2_ref[e].resize((size_t)H * I);
+        s2_ref[e].resize(H);
+        for (int n = 0; n < twoI; n++)
+        {
+            s13_ref[e][n] = 0.002f + 0.003f * std::fabs(u(rng));
+            for (int k = 0; k < H; k++)
+                w13_ref[e][(size_t)n * H + k] = RandF8(rng);
+        }
+        for (int blk = 0; blk < nGroups; blk++)
+            for (int j = 0; j < 64; j++)
+            {
+                const int i_e = blk * 128 + 2 * j, i_o = i_e + 1;
+                s13_packed.Data()[e * twoI + blk * 256 + 0 + j] = s13_ref[e][2 * i_e];
+                s13_packed.Data()[e * twoI + blk * 256 + 64 + j] = s13_ref[e][2 * i_o];
+                s13_packed.Data()[e * twoI + blk * 256 + 128 + j] = s13_ref[e][2 * i_e + 1];
+                s13_packed.Data()[e * twoI + blk * 256 + 192 + j] = s13_ref[e][2 * i_o + 1];
+                for (int k = 0; k < H; k++)
+                {
+                    const size_t dst = (((size_t)e * nGroups + blk) * H + k) * 256 + 4 * j;
+                    w13_packed.Data()[dst + 0] = w13_ref[e][(size_t)(2 * i_e) * H + k];
+                    w13_packed.Data()[dst + 1] = w13_ref[e][(size_t)(2 * i_o) * H + k];
+                    w13_packed.Data()[dst + 2] = w13_ref[e][(size_t)(2 * i_e + 1) * H + k];
+                    w13_packed.Data()[dst + 3] = w13_ref[e][(size_t)(2 * i_o + 1) * H + k];
+                }
+            }
+        for (int h = 0; h < H; h++)
+        {
+            s2_ref[e][h] = 0.002f + 0.003f * std::fabs(u(rng));
+            for (int i = 0; i < I; i++)
+                w2_ref[e][(size_t)h * I + i] = RandF8(rng);
+        }
+        for (int blk = 0; blk < nOutBlks; blk++)
+            for (int j = 0; j < 64; j++)
+            {
+                const int h0 = blk * 256 + 2 * j, h1 = h0 + 1;
+                const int h2 = blk * 256 + 128 + 2 * j, h3 = h2 + 1;
+                s2_packed.Data()[e * H + blk * 256 + 0 + j] = s2_ref[e][h0];
+                s2_packed.Data()[e * H + blk * 256 + 64 + j] = s2_ref[e][h1];
+                s2_packed.Data()[e * H + blk * 256 + 128 + j] = s2_ref[e][h2];
+                s2_packed.Data()[e * H + blk * 256 + 192 + j] = s2_ref[e][h3];
+                for (int g = 0; g < nGroups; g++)
+                    for (int eo = 0; eo < 2; eo++)
+                        for (int q = 0; q < 64; q++)
+                        {
+                            const int orig_i = g * 128 + 2 * q + eo;
+                            const int pack_k = g * 128 + eo * 64 + q;
+                            const size_t dst = (((size_t)e * nOutBlks + blk) * I + pack_k) * 256 + 4 * j;
+                            w2_packed.Data()[dst + 0] = w2_ref[e][(size_t)h0 * I + orig_i];
+                            w2_packed.Data()[dst + 1] = w2_ref[e][(size_t)h1 * I + orig_i];
+                            w2_packed.Data()[dst + 2] = w2_ref[e][(size_t)h2 * I + orig_i];
+                            w2_packed.Data()[dst + 3] = w2_ref[e][(size_t)h3 * I + orig_i];
+                        }
+            }
+    };
+
+    for (int B : {1, 4, 8})
+    {
+        const int M = B * topK;
+        const uint64_t xSz[] = {(uint64_t)H, (uint64_t)B};
+        const uint64_t xI32Sz[] = {(uint64_t)(H / 4), (uint64_t)B};
+        const uint64_t xsSz[] = {(uint64_t)B};
+        const uint64_t topkSz[] = {(uint64_t)topK, (uint64_t)B};
+        const uint64_t actSz[] = {128u, (uint64_t)(nGroups * M)};
+        const uint64_t actI32Sz[] = {(uint64_t)(I / 4), (uint64_t)topK, (uint64_t)B};
+        const uint64_t actScSz[] = {(uint64_t)(nGroups * M)};
+        const uint64_t actSc3Sz[] = {(uint64_t)nGroups, (uint64_t)topK, (uint64_t)B};
+        const uint64_t outSz[] = {256u, (uint64_t)(nOutBlks * M)};
+
+        test::Tensor<uint8_t, 2> x_f8(xSz), act_f8(actSz);
+        test::Tensor<int32_t, 2> x_i32(xI32Sz), topk_ids(topkSz);
+        test::Tensor<float, 1> x_scale(xsSz), act_scale(actScSz);
+        test::Tensor<float, 2> topk_weights(topkSz);
+        test::Tensor<int32_t, 3> act_i32(actI32Sz);
+        test::Tensor<float, 3> act_scale3(actSc3Sz);
+        test::Tensor<uint16_t, 2> out_bf16(outSz);
+
+        for (int b = 0; b < B; b++)
+        {
+            x_scale.Data()[b] = 0.01f + 0.02f * std::fabs(u(rng));
+            for (int k = 0; k < H; k++)
+                x_f8.Data()[(size_t)b * H + k] = RandF8(rng);
+            for (int s = 0; s < topK; s++)
+            {
+                // Realistic Qwen4 routing: mix of shared hot experts (cnt=2..4) and distinct per-token experts.
+                int e;
+                if (B >= 4 && s == 0)
+                    e = 255;  // hot expert across all B tokens (cnt=4 at B=4, split 4+4 at B=8)
+                else if (B >= 4 && s == 1 && b < 3)
+                    e = 128;  // cnt=3
+                else if (B >= 4 && s == 2 && b < 2)
+                    e = 64;   // cnt=2
+                else
+                    e = (b * 29 + s * 7 + 3) % (E - 1);
+                topk_ids.Data()[b * topK + s] = e;
+                topk_weights.Data()[b * topK + s] = 0.05f + 0.25f * std::fabs(u(rng));
+                ensure_expert(e);
+            }
+        }
+        memcpy(x_i32.Data(), x_f8.Data(), (size_t)H * B);
+
+        unsigned cyc_grp = 0, cyc_w13 = 0, cyc_w2 = 0;
+        int G_out = M;
+        if (B == 1)
+        {
+            tpc_lib_api::HabanaKernelParams in1 = {};
+            tpc_lib_api::HabanaKernelInstantiation inst1 = {};
+            std::vector<tpc_lib_api::Tensor> ins1(6), outs1(2);
+            std::vector<tpc_lib_api::TensorAccessPattern> iap1(6), oap1(2);
+            std::vector<char> elf1(1 << 20);
+            in1.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+            strcpy(in1.guid.name, Inkling2MoeW13SituGaudi2::kGuid);
+            in1.inputTensors = ins1.data(); in1.inputTensorNr = 6;
+            in1.outputTensors = outs1.data(); in1.outputTensorNr = 2;
+            Describe(&ins1[0], tpc_lib_api::DATA_I32, x_i32);
+            Describe(&ins1[1], tpc_lib_api::DATA_F32, x_scale);
+            Describe(&ins1[2], tpc_lib_api::DATA_F8_143, w13_packed);
+            Describe(&ins1[3], tpc_lib_api::DATA_F32, s13_packed);
+            Describe(&ins1[4], tpc_lib_api::DATA_I32, topk_ids);
+            Describe(&ins1[5], tpc_lib_api::DATA_F32, topk_weights);
+            Describe(&outs1[0], tpc_lib_api::DATA_F8_143, act_f8);
+            Describe(&outs1[1], tpc_lib_api::DATA_F32, act_scale);
+            Inkling2MoeW13SituGaudi2::Params p1 = {gate_cap, up_cap, fp8_max};
+            in1.nodeParams.nodeParams = &p1; in1.nodeParams.nodeParamsSize = sizeof(p1);
+            inst1.inputTensorAccessPattern = iap1.data(); inst1.outputTensorAccessPattern = oap1.data();
+            inst1.kernel.kernelElf = elf1.data(); inst1.kernel.elfSize = elf1.size();
+            if (InstantiateTpcKernel(&in1, &inst1) != tpc_lib_api::GLUE_SUCCESS) { printf("qwen4 w13_situ glue failed\n"); return 1; }
+            std::vector<TensorDesc2> d1 = {x_i32.GetTensorDescriptor(), x_scale.GetTensorDescriptor(),
+                                           w13_packed.GetTensorDescriptor(), s13_packed.GetTensorDescriptor(),
+                                           topk_ids.GetTensorDescriptor(), topk_weights.GetTensorDescriptor(),
+                                           act_f8.GetTensorDescriptor(), act_scale.GetTensorDescriptor()};
+            VPEStats st1;
+            cyc_w13 = tpc_tests::RunSimulation(in1, inst1, d1, st1);
+
+            memcpy(act_i32.Data(), act_f8.Data(), (size_t)I * M);
+            memcpy(act_scale3.Data(), act_scale.Data(), sizeof(float) * nGroups * M);
+            tpc_lib_api::HabanaKernelParams in2 = {};
+            tpc_lib_api::HabanaKernelInstantiation inst2 = {};
+            std::vector<tpc_lib_api::Tensor> ins2(5), outs2(1);
+            std::vector<tpc_lib_api::TensorAccessPattern> iap2(5), oap2(1);
+            std::vector<char> elf2(1 << 20);
+            in2.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+            strcpy(in2.guid.name, Inkling2MoeW2Gaudi2::kGuid);
+            in2.inputTensors = ins2.data(); in2.inputTensorNr = 5;
+            in2.outputTensors = outs2.data(); in2.outputTensorNr = 1;
+            Describe(&ins2[0], tpc_lib_api::DATA_I32, act_i32);
+            Describe(&ins2[1], tpc_lib_api::DATA_F32, act_scale3);
+            Describe(&ins2[2], tpc_lib_api::DATA_F8_143, w2_packed);
+            Describe(&ins2[3], tpc_lib_api::DATA_F32, s2_packed);
+            Describe(&ins2[4], tpc_lib_api::DATA_I32, topk_ids);
+            Describe(&outs2[0], tpc_lib_api::DATA_BF16, out_bf16);
+            inst2.inputTensorAccessPattern = iap2.data(); inst2.outputTensorAccessPattern = oap2.data();
+            inst2.kernel.kernelElf = elf2.data(); inst2.kernel.elfSize = elf2.size();
+            if (InstantiateTpcKernel(&in2, &inst2) != tpc_lib_api::GLUE_SUCCESS) { printf("qwen4 w2 glue failed\n"); return 1; }
+            std::vector<TensorDesc2> d2 = {act_i32.GetTensorDescriptor(), act_scale3.GetTensorDescriptor(),
+                                           w2_packed.GetTensorDescriptor(), s2_packed.GetTensorDescriptor(),
+                                           topk_ids.GetTensorDescriptor(), out_bf16.GetTensorDescriptor()};
+            VPEStats st2;
+            cyc_w2 = tpc_tests::RunSimulation(in2, inst2, d2, st2);
+        }
+        else
+        {
+            const uint64_t metaSz[] = {128u, 8u};
+            const uint64_t cntSz[] = {2u};
+            test::Tensor<int32_t, 2> g_meta(metaSz);
+            test::Tensor<int32_t, 1> g_cnt(cntSz);
+
+            tpc_lib_api::HabanaKernelParams ing = {};
+            tpc_lib_api::HabanaKernelInstantiation instg = {};
+            std::vector<tpc_lib_api::Tensor> insg(1), outsg(2);
+            std::vector<tpc_lib_api::TensorAccessPattern> iapg(1), oapg(2);
+            std::vector<char> elfg(1 << 20);
+            ing.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+            ing.maxAvailableTpc = 24;
+            strcpy(ing.guid.name, Inkling2MoeGroupExpertsGaudi2::kGuid);
+            ing.inputTensors = insg.data(); ing.inputTensorNr = 1;
+            ing.outputTensors = outsg.data(); ing.outputTensorNr = 2;
+            Describe(&insg[0], tpc_lib_api::DATA_I32, topk_ids);
+            Describe(&outsg[0], tpc_lib_api::DATA_I32, g_meta);
+            Describe(&outsg[1], tpc_lib_api::DATA_I32, g_cnt);
+            Inkling2MoeGroupExpertsGaudi2::Params pg = {E, nGroups, nOutBlks};
+            ing.nodeParams.nodeParams = &pg; ing.nodeParams.nodeParamsSize = sizeof(pg);
+            instg.inputTensorAccessPattern = iapg.data(); instg.outputTensorAccessPattern = oapg.data();
+            instg.kernel.kernelElf = elfg.data(); instg.kernel.elfSize = elfg.size();
+            if (InstantiateTpcKernel(&ing, &instg) != tpc_lib_api::GLUE_SUCCESS) { printf("qwen4 group_experts glue failed\n"); return 1; }
+            std::vector<TensorDesc2> dg = {topk_ids.GetTensorDescriptor(), g_meta.GetTensorDescriptor(), g_cnt.GetTensorDescriptor()};
+            VPEStats stg;
+            cyc_grp = tpc_tests::RunSimulation(ing, instg, dg, stg);
+
+            G_out = g_cnt.Data()[0];
+            // Verify single-pass boundary invariants for both w13 (row 6) and w2 (row 7).
+            if (g_meta.Data()[6 * 128 + 0] != 0 || g_meta.Data()[6 * 128 + 24] != G_out * nGroups ||
+                g_meta.Data()[7 * 128 + 0] != 0 || g_meta.Data()[7 * 128 + 24] != G_out * nOutBlks)
+            {
+                printf("qwen4 group_meta boundary endpoints invalid (B=%d, G=%d)\n", B, G_out);
+                return 1;
+            }
+            for (int c = 0; c < 24; c++)
+            {
+                if (g_meta.Data()[6 * 128 + c] > g_meta.Data()[6 * 128 + c + 1] ||
+                    g_meta.Data()[7 * 128 + c] > g_meta.Data()[7 * 128 + c + 1])
+                {
+                    printf("qwen4 group_meta boundary non-monotonic at core %d (B=%d)\n", c, B);
+                    return 1;
+                }
+            }
+
+            tpc_lib_api::HabanaKernelParams inw1 = {};
+            tpc_lib_api::HabanaKernelInstantiation instw1 = {};
+            std::vector<tpc_lib_api::Tensor> insw1(7), outsw1(2);
+            std::vector<tpc_lib_api::TensorAccessPattern> iapw1(7), oapw1(2);
+            std::vector<char> elfw1(1 << 20);
+            inw1.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+            inw1.maxAvailableTpc = 24;
+            strcpy(inw1.guid.name, Inkling2MoeW13GroupedGaudi2::kGuid);
+            inw1.inputTensors = insw1.data(); inw1.inputTensorNr = 7;
+            inw1.outputTensors = outsw1.data(); inw1.outputTensorNr = 2;
+            Describe(&insw1[0], tpc_lib_api::DATA_I32, x_i32);
+            Describe(&insw1[1], tpc_lib_api::DATA_F32, x_scale);
+            Describe(&insw1[2], tpc_lib_api::DATA_F8_143, w13_packed);
+            Describe(&insw1[3], tpc_lib_api::DATA_F32, s13_packed);
+            Describe(&insw1[4], tpc_lib_api::DATA_F32, topk_weights);
+            Describe(&insw1[5], tpc_lib_api::DATA_I32, g_meta);
+            Describe(&insw1[6], tpc_lib_api::DATA_I32, g_cnt);
+            Describe(&outsw1[0], tpc_lib_api::DATA_F8_143, act_f8);
+            Describe(&outsw1[1], tpc_lib_api::DATA_F32, act_scale);
+            Inkling2MoeW13GroupedGaudi2::Params pw1 = {gate_cap, up_cap, fp8_max};
+            inw1.nodeParams.nodeParams = &pw1; inw1.nodeParams.nodeParamsSize = sizeof(pw1);
+            instw1.inputTensorAccessPattern = iapw1.data(); instw1.outputTensorAccessPattern = oapw1.data();
+            instw1.kernel.kernelElf = elfw1.data(); instw1.kernel.elfSize = elfw1.size();
+            if (InstantiateTpcKernel(&inw1, &instw1) != tpc_lib_api::GLUE_SUCCESS) { printf("qwen4 w13_grouped glue failed\n"); return 1; }
+            std::vector<TensorDesc2> dw1 = {x_i32.GetTensorDescriptor(), x_scale.GetTensorDescriptor(),
+                                            w13_packed.GetTensorDescriptor(), s13_packed.GetTensorDescriptor(),
+                                            topk_weights.GetTensorDescriptor(), g_meta.GetTensorDescriptor(),
+                                            g_cnt.GetTensorDescriptor(), act_f8.GetTensorDescriptor(),
+                                            act_scale.GetTensorDescriptor()};
+            VPEStats stw1;
+            cyc_w13 = tpc_tests::RunSimulation(inw1, instw1, dw1, stw1);
+
+            memcpy(act_i32.Data(), act_f8.Data(), (size_t)I * M);
+            memcpy(act_scale3.Data(), act_scale.Data(), sizeof(float) * nGroups * M);
+            tpc_lib_api::HabanaKernelParams inw2 = {};
+            tpc_lib_api::HabanaKernelInstantiation instw2 = {};
+            std::vector<tpc_lib_api::Tensor> insw2(6), outsw2(1);
+            std::vector<tpc_lib_api::TensorAccessPattern> iapw2(6), oapw2(1);
+            std::vector<char> elfw2(1 << 20);
+            inw2.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+            inw2.maxAvailableTpc = 24;
+            strcpy(inw2.guid.name, Inkling2MoeW2GroupedGaudi2::kGuid);
+            inw2.inputTensors = insw2.data(); inw2.inputTensorNr = 6;
+            inw2.outputTensors = outsw2.data(); inw2.outputTensorNr = 1;
+            Describe(&insw2[0], tpc_lib_api::DATA_I32, act_i32);
+            Describe(&insw2[1], tpc_lib_api::DATA_F32, act_scale3);
+            Describe(&insw2[2], tpc_lib_api::DATA_F8_143, w2_packed);
+            Describe(&insw2[3], tpc_lib_api::DATA_F32, s2_packed);
+            Describe(&insw2[4], tpc_lib_api::DATA_I32, g_meta);
+            Describe(&insw2[5], tpc_lib_api::DATA_I32, g_cnt);
+            Describe(&outsw2[0], tpc_lib_api::DATA_BF16, out_bf16);
+            instw2.inputTensorAccessPattern = iapw2.data(); instw2.outputTensorAccessPattern = oapw2.data();
+            instw2.kernel.kernelElf = elfw2.data(); instw2.kernel.elfSize = elfw2.size();
+            if (InstantiateTpcKernel(&inw2, &instw2) != tpc_lib_api::GLUE_SUCCESS) { printf("qwen4 w2_grouped glue failed\n"); return 1; }
+            std::vector<TensorDesc2> dw2 = {act_i32.GetTensorDescriptor(), act_scale3.GetTensorDescriptor(),
+                                            w2_packed.GetTensorDescriptor(), s2_packed.GetTensorDescriptor(),
+                                            g_meta.GetTensorDescriptor(), g_cnt.GetTensorDescriptor(),
+                                            out_bf16.GetTensorDescriptor()};
+            VPEStats stw2;
+            cyc_w2 = tpc_tests::RunSimulation(inw2, instw2, dw2, stw2);
+        }
+
+        double err_act = 0.0, ref_act = 0.0, err_out = 0.0, ref_out = 0.0;
+        for (int b = 0; b < B; b++)
+            for (int slot = 0; slot < topK; slot++)
+            {
+                const int e = topk_ids.Data()[b * topK + slot];
+                const double gamma = topk_weights.Data()[b * topK + slot];
+                const double xsc = x_scale.Data()[b];
+                for (int i = 0; i < I; i++)
+                {
+                    double gsum = 0.0, usum = 0.0;
+                    for (int k = 0; k < H; k++)
+                    {
+                        const double xv = F8ToF32(x_f8.Data()[(size_t)b * H + k]);
+                        gsum += xv * F8ToF32(w13_ref[e][(size_t)(2 * i) * H + k]);
+                        usum += xv * F8ToF32(w13_ref[e][(size_t)(2 * i + 1) * H + k]);
+                    }
+                    const double gv = gsum * xsc * s13_ref[e][2 * i];
+                    const double uv = usum * xsc * s13_ref[e][2 * i + 1];
+                    const double a = (gv / (1.0 + std::exp(-gv))) * uv * gamma;
+                    const int blk = i / 128, in_blk = i % 128;
+                    const int cb = blk * 128 + (in_blk & 1) * 64 + (in_blk >> 1);
+                    const double got_a = F8ToF32(act_f8.Data()[((size_t)b * topK + slot) * I + cb]) *
+                                         act_scale.Data()[((size_t)b * topK + slot) * nGroups + blk];
+                    err_act = std::max(err_act, std::fabs(got_a - a));
+                    ref_act = std::max(ref_act, std::fabs(a));
+                }
+                for (int h = 0; h < H; h++)
+                {
+                    double sum_q = 0.0;
+                    for (int i = 0; i < I; i++)
+                    {
+                        const int blk = i / 128, in_blk = i % 128;
+                        const int cb = blk * 128 + (in_blk & 1) * 64 + (in_blk >> 1);
+                        const double av = F8ToF32(act_f8.Data()[((size_t)b * topK + slot) * I + cb]) *
+                                          act_scale.Data()[((size_t)b * topK + slot) * nGroups + blk];
+                        sum_q += av * F8ToF32(w2_ref[e][(size_t)h * I + i]);
+                    }
+                    const double rq = sum_q * s2_ref[e][h];
+                    const double got_o = bf16ToFloat(out_bf16.Data()[((size_t)b * topK + slot) * H + h]);
+                    err_out = std::max(err_out, std::fabs(got_o - rq));
+                    ref_out = std::max(ref_out, std::fabs(rq));
+                }
+            }
+        const double r_act = err_act / std::max(ref_act, 1e-12);
+        const double r_out = err_out / std::max(ref_out, 1e-12);
+        const bool ok = (r_act < 0.07) && (r_out < 0.008);
+        printf("QWEN4_MOE H=%d I=%d E=%d K=%d B=%d G=%d | grp=%u w13=%u w2=%u | act=%.4f w2=%.4f -> %s\n",
+               H, I, E, topK, B, G_out, cyc_grp, cyc_w13, cyc_w2, r_act, r_out, ok ? "PASS" : "FAIL");
+        if (!ok)
+            return 1;
+    }
+    return 0;
+}
 }  // namespace
 
 int main(int argc, char** argv)
@@ -897,5 +1253,6 @@ int main(int argc, char** argv)
     rc |= Run(256, 128, 4, 8, 18);   // balanced 24-core w13+w2 path (totalItems=144)
     rc |= TestGateTopk();
     rc |= TestGateSplitk();
+    rc |= TestQwen4Moe();
     return rc;
 }

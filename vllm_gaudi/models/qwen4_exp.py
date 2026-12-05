@@ -152,16 +152,6 @@ _QWEN4EXP_HF_TO_VLLM_MAPPER = WeightsMapper(orig_to_new_prefix={
 }, )
 
 
-def _gemma_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """Gemma-style RMSNorm over the last dimension ((1 + w) affine)."""
-    input_dtype = x.dtype
-    x = x.float()
-    variance = x.square().mean(-1, keepdim=True)
-    x = x * torch.rsqrt(variance + eps)
-    x = x * (1.0 + weight.float())
-    return x.to(input_dtype)
-
-
 # ---------------------------------------------------------------------------
 # Forward metadata: translates HPUAttentionMetadataV1 into the per-request /
 # per-token tensors needed by the QSA indexer, sparse attention and PLE.
@@ -516,8 +506,7 @@ class HpuGatedResidual(nn.Module):
 
     @staticmethod
     def _hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
-        scaled = x.float() / hc_count
-        return (scaled * torch.sigmoid(scaled)).to(x.dtype)
+        return torch.nn.functional.silu(x.float() / hc_count).to(x.dtype)
 
     @staticmethod
     def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
@@ -852,11 +841,7 @@ class HpuQSAIndexer(nn.Module):
             ring_gather.to(raw_keys.dtype),
         )  # [T, cr, hd]
         pooled = member_k.mean(dim=1)  # [T, hd]
-        pooled = _gemma_rmsnorm(
-            pooled,
-            self.k_layernorm.weight,
-            self.k_layernorm.variance_epsilon,
-        )
+        pooled = self.k_layernorm(pooled)
         if self.index_kv_heads > 1:
             pooled = pooled.unsqueeze(1).expand(-1, self.index_kv_heads, -1)
         else:
@@ -1041,11 +1026,7 @@ class HpuQSAIndexer(nn.Module):
         )
         q = q.reshape(-1, self.index_n_heads, self.index_head_dim)
         raw_keys = raw_keys.reshape(-1, self.index_kv_heads, self.index_head_dim)
-        q = _gemma_rmsnorm(
-            q.reshape(-1, self.index_head_dim),
-            self.q_layernorm.weight,
-            self.q_layernorm.variance_epsilon,
-        ).reshape(-1, self.index_n_heads, self.index_head_dim)
+        q = self.q_layernorm(q.reshape(-1, self.index_head_dim)).reshape(-1, self.index_n_heads, self.index_head_dim)
         q = hpu_apply_qsa_rope(self.rotary_emb, positions_1d, q)
 
         self._pool_and_store(raw_keys, md, logical_positions, request_slots, token_mask)
@@ -1399,11 +1380,7 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
                 n_full = qlen // ratio
                 if n_full > 0:
                     pooled = raw_k[:n_full * ratio].view(n_full, ratio, self.indexer.index_head_dim).mean(dim=1)
-                    pooled = _gemma_rmsnorm(
-                        pooled,
-                        self.indexer.k_layernorm.weight,
-                        self.indexer.k_layernorm.variance_epsilon,
-                    ).unsqueeze(1)
+                    pooled = self.indexer.k_layernorm(pooled).unsqueeze(1)
                     first_idx = torch.arange(n_full, device=hidden_states.device, dtype=torch.int64) * ratio
                     first_pos = positions_1d[first_idx].to(torch.int64)
                     pooled = hpu_apply_qsa_rope(self.rotary_emb, first_pos, pooled).squeeze(1)
@@ -1486,20 +1463,11 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
             qkv_in = hidden_states
         qkv, _ = self.qkv_proj(qkv_in)
         q, k, v, gate = self._split_qkv_gate(qkv)
-        query = _gemma_rmsnorm(
-            q.view(-1, self.num_heads, self.head_dim),
-            self.q_norm.weight,
-            self.q_norm.variance_epsilon,
-        )
-        key = _gemma_rmsnorm(
-            k.view(-1, self.num_kv_heads, self.head_dim),
-            self.k_norm.weight,
-            self.k_norm.variance_epsilon,
-        )
+        query = self.q_norm(q.view(-1, self.num_heads, self.head_dim))
+        key = self.k_norm(k.view(-1, self.num_kv_heads, self.head_dim))
         # Preserve 3D M-RoPE positions for multimodal inputs; keep native int32
         # on HPU to avoid pass_CastInt64ToInt32 miscompilation on -1-padded inputs.
         rope_positions = positions.clamp_min(0)
-        positions_1d = hpu_qsa_positions_1d(rope_positions)
         query, key = self.rotary_emb(
             rope_positions,
             query.reshape(-1, self.q_size),
@@ -1539,6 +1507,7 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
             # Keep indexer side-cache updated only when long contexts (>2048) are reachable
             # and this attention receives per-request state slots (main model; MTP draft has state_indices=None).
             if self.max_model_len > self.indexer.token_topk and self.num_slots > 0 and md.state_indices is not None:
+                positions_1d = hpu_qsa_positions_1d(rope_positions)
                 k_w = getattr(self.indexer, "_index_k_weight", None)
                 if k_w is not None and hidden_states.dtype == k_w.dtype:
                     raw_k = torch.nn.functional.linear(hidden_states, k_w)
@@ -1549,6 +1518,7 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
                 sl_src = md.decode_total_seq_lens if md.decode_total_seq_lens is not None else md.seq_lens_tensor
                 ratio = self.indexer.compress_ratio
                 ring = self.indexer.raw_key_ring
+                ring_flat = ring.view(-1, self.indexer.index_head_dim)
                 cc = self.indexer.compressed_cache
                 cc_flat = cc.view(-1, self.indexer.index_head_dim)
                 if md.spec_tokens > 1:
@@ -1562,20 +1532,15 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
                         sl_b = sl_src.reshape(-1)[:B].to(torch.int32)
                         t_off = torch.arange(T, device=sl_b.device, dtype=torch.int32).unsqueeze(0)
                         lp_bt = (sl_b.unsqueeze(1) - T + t_off).clamp_min(0)
-                    pos_bt = positions_1d[:num_tokens].view(B, T).to(torch.int64)
+                    pos_bt = positions_1d[:num_tokens].view(B, T)
                     for t in range(T):
                         lp_t = lp_bt[:, t]
                         rem_t = lp_t % ratio
                         ring_idx = (req_slots * ratio + rem_t).to(torch.int64)
-                        ring.view(-1, self.indexer.index_head_dim).index_copy_(0, ring_idx, raw_k_bt[:, t].to(ring.dtype))
+                        ring_flat.index_copy_(0, ring_idx, raw_k_bt[:, t].to(ring.dtype))
                         grp_t = torch.div(lp_t, ratio, rounding_mode="floor").clamp(0, self.max_rows_per_req - 1)
-                        first_pos_t = (pos_bt[:, t] - rem_t.to(torch.int64)).clamp_min(0)
-                        pooled_t = ring.index_select(0, req_slots).mean(dim=1)
-                        pooled_t = _gemma_rmsnorm(
-                            pooled_t,
-                            self.indexer.k_layernorm.weight,
-                            self.indexer.k_layernorm.variance_epsilon,
-                        ).unsqueeze(1)
+                        first_pos_t = (pos_bt[:, t] - rem_t).clamp_min(0)
+                        pooled_t = self.indexer.k_layernorm(ring.index_select(0, req_slots).mean(dim=1)).unsqueeze(1)
                         pooled_t = hpu_apply_qsa_rope(self.rotary_emb, first_pos_t, pooled_t).squeeze(1)
                         cc_idx = (req_slots * self.max_rows_per_req + grp_t).to(torch.int64)
                         prev_cc = cc_flat.index_select(0, cc_idx)
@@ -1588,16 +1553,11 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
                     safe_slots, valid = md.decode_safe_slots(self.num_slots)
                     rem = lp % ratio
                     ring_idx = (safe_slots * ratio + rem).to(torch.int64)
-                    ring.view(-1, self.indexer.index_head_dim).index_copy_(0, ring_idx, raw_k.to(ring.dtype))
+                    ring_flat.index_copy_(0, ring_idx, raw_k.to(ring.dtype))
                     # Commit completed compress groups (rem == ratio - 1) into compressed_cache.
                     grp = torch.div(lp, ratio, rounding_mode="floor").clamp(0, self.max_rows_per_req - 1)
-                    first_pos = (positions_1d[:num_tokens].to(torch.int64) - rem.to(torch.int64)).clamp_min(0)
-                    pooled = ring.index_select(0, safe_slots).mean(dim=1)
-                    pooled = _gemma_rmsnorm(
-                        pooled,
-                        self.indexer.k_layernorm.weight,
-                        self.indexer.k_layernorm.variance_epsilon,
-                    ).unsqueeze(1)
+                    first_pos = (positions_1d[:num_tokens] - rem).clamp_min(0)
+                    pooled = self.indexer.k_layernorm(ring.index_select(0, safe_slots).mean(dim=1)).unsqueeze(1)
                     pooled = hpu_apply_qsa_rope(self.rotary_emb, first_pos, pooled).squeeze(1)
                     cc_idx = (safe_slots * self.max_rows_per_req + grp).to(torch.int64)
                     prev_cc = cc_flat.index_select(0, cc_idx)
@@ -1636,6 +1596,7 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
             output, _ = self.o_proj(attn_out)
             return output
 
+        positions_1d = hpu_qsa_positions_1d(rope_positions)
         return self._forward_sparse_or_prefill(hidden_states, positions_1d, query, key, v, gate, md)
 
 
@@ -1948,12 +1909,17 @@ class HpuQwen4ExpNGramEmbedding(nn.Module):
 
     def _lookup_ids(self, ids: torch.Tensor) -> torch.Tensor:
         rows_per_rank = self.rank_row_end - self.rank_row_start
-        local_ids = ids - self.rank_row_start
-        within = (local_ids >= 0) & (local_ids < rows_per_rank)
-        local_ids = local_ids.clamp(0, max(rows_per_rank - 1, 0))
         table = self.weight
         if table.dtype == torch.uint8:
             table = table.view(torch.float8_e4m3fn)
+        if self.tp_size == 1:
+            local_ids = ids.clamp(0, max(rows_per_rank - 1, 0))
+            raw = table.index_select(0, local_ids.reshape(-1)).reshape(*local_ids.shape, self.head_dim)
+            rows = raw.to(torch.float32) * self.weight_scale.float()
+            return rows.flatten(-2).to(torch.bfloat16)
+        local_ids = ids - self.rank_row_start
+        within = (local_ids >= 0) & (local_ids < rows_per_rank)
+        local_ids = local_ids.clamp(0, max(rows_per_rank - 1, 0))
         raw = table.index_select(0, local_ids.reshape(-1)).reshape(*local_ids.shape, self.head_dim)
         local_rows = raw.to(torch.float32) * self.weight_scale.float()
         local_rows = torch.where(within.unsqueeze(-1), local_rows, torch.zeros_like(local_rows))
@@ -2226,7 +2192,11 @@ class HpuQwen4ExpPLELayer(nn.Module):
         if W > 0:
             ngram_ctx = self.ngram_history.index_select(0, load_safe)  # [B, W]
             seq = torch.cat([ngram_ctx, ids_bt], dim=1)  # [B, W + T]
-            ctx_all = torch.stack([seq[:, t:t + W] for t in range(T)], dim=1).reshape(B * T, W)
+            ctx_all = (
+                ngram_ctx
+                if T == 1
+                else torch.stack([seq[:, t:t + W] for t in range(T)], dim=1).reshape(B * T, W)
+            )
         else:
             seq = ids_bt
             ctx_all = self.ngram_history.new_empty((B * T, 0))
@@ -2237,16 +2207,16 @@ class HpuQwen4ExpPLELayer(nn.Module):
         key, value = kv.split([self.hc_hidden_size, self.hidden_size], dim=-1)
         gated_all, conv_in_all = self._grouped_dot_gate(key, value, hidden_states)
 
-        w = self.conv1d.weight.view(self.hc_hidden_size, self.conv_kernel_size)
+        w_f32 = self.conv1d.weight.view(self.hc_hidden_size, self.conv_kernel_size).float()
         gated_bt = gated_all.view(B, T, self.hc_hidden_size)
         conv_bt = conv_in_all.view(B, T, self.hc_hidden_size)
         h_bt = hidden_states.view(B, T, self.hc_hidden_size)
         outs: list[torch.Tensor] = []
         for t in range(T):
             ci_t = conv_bt[:, t]
-            acc = ci_t.float() * w[:, self.conv_kernel_size - 1].float().unsqueeze(0)
+            acc = ci_t.float() * w_f32[:, self.conv_kernel_size - 1].unsqueeze(0)
             for k in range(self.conv_kernel_size - 1):
-                acc = acc + state_rows[:, :, k * self.short_conv_dilation].float() * w[:, k].float().unsqueeze(0)
+                acc = acc + state_rows[:, :, k * self.short_conv_dilation].float() * w_f32[:, k].unsqueeze(0)
             conv_out = torch.nn.functional.silu(acc.to(gated_all.dtype).float()).to(gated_all.dtype)
             ple_out_t = (h_bt[:, t].float() + (gated_bt[:, t] + conv_out).to(gated_all.dtype).float()).to(
                 gated_all.dtype
@@ -2691,8 +2661,8 @@ class _HPUOnlineFp8LinearMethod(QuantizeMethodBase):
         qa = as_quantized_activation(x, kFp8DynamicTokenSym)
         if qa is not None:
             out = hpu_ops.apply_prequant_fp8_linear_hpu(
-                qa.data.view(-1, qa.data.shape[-1]),
-                qa.scale.view(-1, 1),
+                qa.data.reshape(-1, qa.data.shape[-1]),
+                qa.scale.reshape(-1, 1),
                 weight=layer.weight,
                 weight_scale=layer.weight_scale,
                 bias=bias,
@@ -2701,7 +2671,7 @@ class _HPUOnlineFp8LinearMethod(QuantizeMethodBase):
             )
             return out.view(*qa.orig_shape[:-1], -1)
         out = hpu_ops.apply_fp8_linear_hpu(
-            input=x.view(-1, x.shape[-1]),
+            input=x.reshape(-1, x.shape[-1]),
             weight=layer.weight,
             weight_scale=layer.weight_scale,
             bias=bias,
@@ -2863,7 +2833,12 @@ class HpuQwen4ExpModel(nn.Module):
            (``gate_up_proj`` + ``down_proj``) to contiguous [K, N] per-channel
            FP8 and fuses ``SiluAndMul`` + dynamic FP8 quant via
            ``gaudi2_silu_mul_f8``.
-        3. When ``VLLM_HPU_QWEN4_FP8_LINEAR=1``, quantizes large BF16 linears
+        3. When ``VLLM_HPU_QWEN4_FP8_HC=1`` (default ``0`` opt-in; ``up`` for
+           up-projection only), quantizes HyperConnection (``HpuGatedResidual``)
+           low-rank linears (``input_mix_weight_down_block_inject`` /
+           ``input_mix_weight_down`` and ``input_mix_weight_up``) to contiguous
+           [K, N] per-channel FP8, halving ~0.68 GB/step of HC weight traffic.
+        4. When ``VLLM_HPU_QWEN4_FP8_LINEAR=1``, quantizes large BF16 linears
            (>= ``VLLM_HPU_QWEN4_FP8_LINEAR_MIN_ELEMS``, default 8M elements: GDN
            ``in_proj_qkvz``/``out_proj`` and QSA ``qkv_proj``/``o_proj``) to
            contiguous [K, N] per-channel FP8, releasing BF16 weights and exposing
@@ -2883,11 +2858,16 @@ class HpuQwen4ExpModel(nn.Module):
             os.environ.get("VLLM_HPU_QWEN4_FP8_SHARED_EXPERT", "1") != "0"
             and not getattr(self, "_qwen4_fp8_shared_expert_done", False)
         )
+        hc_fp8_mode = os.environ.get("VLLM_HPU_QWEN4_FP8_HC", "0").strip().lower()
+        want_hc_fp8 = (
+            hc_fp8_mode in ("1", "true", "yes", "up")
+            and not getattr(self, "_qwen4_fp8_hc_done", False)
+        )
         want_linear_fp8 = (
             os.environ.get("VLLM_HPU_QWEN4_FP8_LINEAR", "0") == "1"
             and not getattr(self, "_qwen4_fp8_linears_done", False)
         )
-        if want_shared_fp8 or want_linear_fp8:
+        if want_shared_fp8 or want_hc_fp8 or want_linear_fp8:
             import vllm_gaudi.extension.ops as hpu_ops
             try:
                 import habana_frameworks.torch.core as htcore
@@ -2960,6 +2940,45 @@ class HpuQwen4ExpModel(nn.Module):
                         )
                 else:
                     self._qwen4_fp8_shared_expert_done = True
+
+            if want_hc_fp8:
+                hc_converted = 0
+                hc_saved_bytes = 0
+                quant_down = hc_fp8_mode != "up"
+                for mod in self.modules():
+                    if not isinstance(mod, HpuGatedResidual):
+                        continue
+                    targets: list[nn.Module] = []
+                    if quant_down:
+                        down_mod = (
+                            getattr(mod, "input_mix_weight_down_block_inject", None)
+                            if mod.use_combine
+                            else getattr(mod, "input_mix_weight_down", None)
+                        )
+                        if down_mod is not None:
+                            targets.append(down_mod)
+                    up_mod = getattr(mod, "input_mix_weight_up", None)
+                    if up_mod is not None:
+                        targets.append(up_mod)
+                    for lin in targets:
+                        saved = _quantize_bf16_linear_to_fp8(lin, method, hpu_ops)
+                        if saved == 0:
+                            continue
+                        hc_saved_bytes += saved
+                        hc_converted += 1
+                        if htcore is not None and hc_converted % 16 == 0:
+                            htcore.mark_step()
+                if htcore is not None and hc_converted > 0:
+                    htcore.mark_step()
+                self._qwen4_fp8_hc_done = True
+                if hc_converted > 0:
+                    logger.info(
+                        "HpuQwen4ExpModel: quantized %d HyperConnection linears to per-channel FP8 "
+                        "(mode=%s, saved %.1f MiB HBM)",
+                        hc_converted,
+                        hc_fp8_mode,
+                        hc_saved_bytes / (1024 * 1024),
+                    )
 
             if want_linear_fp8:
                 converted = 0

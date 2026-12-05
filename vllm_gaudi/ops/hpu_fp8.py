@@ -357,6 +357,12 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
                 and getattr(layer, "expert_map", None) is None):
             layer._use_tpc_swiglu_moe = pack_tpc_swiglu_fp8_moe_weights(layer)
 
+        from vllm_gaudi.ops.hpu_gaudi2_fp8_tpc import has_qwen4_moe_softmax_topk
+        layer._use_tpc_softmax_topk = (
+            os.environ.get("VLLM_HPU_QWEN4_TPC_SOFTMAX_TOPK", "1").strip().lower() not in ("0", "false", "no")
+            and has_qwen4_moe_softmax_topk()
+        )
+
     def apply_monolithic(
         self,
         layer: FusedMoE,
@@ -367,8 +373,21 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
         is_sequence_parallel = layer.moe_config.is_sequence_parallel
         input_shape = x.shape
         x = x.view(-1, x.shape[-1])
+        use_tpc_swiglu = getattr(layer, "_use_tpc_swiglu_moe", False) and tpc_swiglu_fp8_moe is not None
+        tpc_routed = False
         if not is_plain_softmax_topk(layer):
             topk_weights, topk_ids = select_experts_from_routed(layer, x, router_logits)
+        elif (getattr(layer, "_use_tpc_softmax_topk", False)
+              and router_logits.ndim == 2
+              and router_logits.shape[0] > 0
+              and router_logits.shape[1] == 256
+              and layer.top_k == 8
+              and router_logits.dtype in (torch.bfloat16, torch.float32)
+              and router_logits.device.type == "hpu"):
+            topk_ids, topk_weights = torch.ops.custom_op.qwen4_moe_softmax_topk(
+                router_logits.contiguous(), layer.top_k
+            )
+            tpc_routed = True
         else:
             import torch.nn.functional as F
             topk_weights = F.softmax(router_logits, dim=1, dtype=torch.float32)
@@ -376,17 +395,15 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
             topk_weights /= topk_weights.sum(dim=-1, keepdim=True)
             topk_weights = topk_weights.to(x.dtype)
 
-        # The HPU mixture_of_experts kernel (including the chunked
-        # weighted_sum_reduction_bf16 reduction) compiles for int64 routing
-        # tables and bf16 (x.dtype) router weights. The grouped-topk /
-        # custom-routing helper returns int32 ids and float32 weights; the
-        # regular-topk branch above already normalized them, but the grouped
-        # path was previously left unconverted -> the bf16 reduction kernel
-        # received float32 router_weights and failed to compile
-        # (GLUE_INCOMPATIBLE_DATA_TYPE). Normalize for every routing path so the
-        # kernel graph receives dtype-consistent inputs.
-        topk_ids = topk_ids.to(torch.int64)
-        topk_weights = topk_weights.to(x.dtype)
+        # Keep native (int32, float32) from qwen4_moe_softmax_topk when feeding
+        # directly into tpc_swiglu_fp8_moe (avoids i32->i64->i32 and f32->bf16->f32
+        # round-trips). All other paths (Habana mixture_of_experts, gather combine,
+        # DP/SP/EP) normalize to int64 ids and x.dtype weights.
+        skip_routing_cast = (tpc_routed and use_tpc_swiglu and layer.moe_config.dp_size == 1
+                             and not is_sequence_parallel and getattr(layer, "expert_map", None) is None)
+        if not skip_routing_cast:
+            topk_ids = topk_ids.to(torch.int64)
+            topk_weights = topk_weights.to(x.dtype)
 
         if layer.moe_config.dp_size > 1:
             dp_metadata = get_hpu_dp_metadata()
@@ -436,7 +453,7 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
             prequant_f8, prequant_scale = None, None
 
         activation = _normalize_moe_activation(layer.activation)
-        if getattr(layer, "_use_tpc_swiglu_moe", False) and tpc_swiglu_fp8_moe is not None:
+        if use_tpc_swiglu:
             output = tpc_swiglu_fp8_moe(
                 layer,
                 x,

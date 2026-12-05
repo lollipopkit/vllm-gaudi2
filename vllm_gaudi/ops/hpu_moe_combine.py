@@ -256,8 +256,16 @@ def _tpc_swiglu_fp8_moe_chunk(
         local_ids = (topk_ids - experts_min).clamp(0, num_experts - 1).to(torch.int32).contiguous()
         local_w = (topk_weights.float() * local_mask.float()).contiguous()
     else:
-        local_ids = topk_ids.to(torch.int32).contiguous()
-        local_w = topk_weights.float().contiguous()
+        local_ids = (
+            topk_ids
+            if topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
+            else topk_ids.to(torch.int32).contiguous()
+        )
+        local_w = (
+            topk_weights
+            if topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()
+            else topk_weights.float().contiguous()
+        )
 
     if prequant_f8 is not None and prequant_scale is not None:
         x_fp8, x_sc = prequant_f8, prequant_scale

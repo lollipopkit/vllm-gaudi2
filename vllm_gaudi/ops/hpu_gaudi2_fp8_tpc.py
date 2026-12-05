@@ -28,6 +28,7 @@ import vllm_gaudi.extension.ops as hpu_ops
 logger = init_logger(__name__)
 
 _LOADED: bool | None = None
+_HAS_QWEN4_MOE_SOFTMAX_TOPK: bool | None = None
 _SILU_REGISTERED: bool = False
 # Cached as plain ints so torch.compile graphs never read os.environ inside forward().
 _MIN_ROWS: int = gaudi_envs.VLLM_HPU_GAUDI2_FP8_TPC_MIN_ROWS
@@ -180,9 +181,38 @@ def has_qwen4_hc_tpc() -> bool:
             and hasattr(torch.ops.custom_op, "qwen4_hc_gate_mix"))
 
 
+def _gc_kernel_has_guid(guid: bytes) -> bool:
+    gc_path = os.environ.get("GC_KERNEL_PATH", "").strip()
+    if not gc_path:
+        return False
+    for entry in gc_path.split(":"):
+        if not entry or not os.path.isfile(entry):
+            continue
+        if "gaudi2_tpc_proxy" not in entry and "gaudi2_tpc_kernels" not in entry:
+            continue
+        try:
+            if guid in Path(entry).read_bytes():
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def has_qwen4_hc_gate_mix_f8() -> bool:
     return (ensure_gaudi2_fp8_tpc_loaded()
             and hasattr(torch.ops.custom_op, "qwen4_hc_gate_mix_f8"))
+
+
+def has_qwen4_moe_softmax_topk() -> bool:
+    global _HAS_QWEN4_MOE_SOFTMAX_TOPK
+    if _HAS_QWEN4_MOE_SOFTMAX_TOPK is not None:
+        return _HAS_QWEN4_MOE_SOFTMAX_TOPK
+    _HAS_QWEN4_MOE_SOFTMAX_TOPK = (
+        ensure_gaudi2_fp8_tpc_loaded()
+        and hasattr(torch.ops.custom_op, "qwen4_moe_softmax_topk")
+        and _gc_kernel_has_guid(b"qwen4_moe_softmax_topk_gaudi2\x00")
+    )
+    return _HAS_QWEN4_MOE_SOFTMAX_TOPK
 
 
 def _silu_mul_f8_supported(act_fn: torch.nn.Module, x: torch.Tensor, linear: LinearBase) -> bool:

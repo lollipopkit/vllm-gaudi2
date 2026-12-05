@@ -12,7 +12,7 @@ Only vLLM's DefaultModelLoader safetensors path is covered (not the torchao / pr
 enable_multithread_load, fastsafetensors, instanttensor or .pt checkpoints).
 
 Environment:
-  VLLM_HPU_DROP_WEIGHT_PAGE_CACHE      unset/auto: active only for Kimi-K3 configs, and then only when the
+  VLLM_HPU_DROP_WEIGHT_PAGE_CACHE      unset/auto: active only for Kimi-K3 and Qwen4 configs, and then only when the
                                        safetensors shards together are larger than 25% of MemTotal (small
                                        checkpoints keep the upstream iterator, including its auto-prefetch);
                                        1 forces it on for any model, 0 keeps the upstream loader
@@ -45,6 +45,20 @@ _AUTO_MIN_FRACTION = 0.25  # auto mode: active when the shards are larger than t
 # Kept on the upstream iterator: "torchao" (carries leftover tensors from one shard to the next) and "prefetch"
 # (its background thread warms the cache of all shards at once, which is the opposite of this module).
 _PER_SHARD_STRATEGIES = (None, "lazy", "eager")
+_QWEN4_ARCHITECTURES = frozenset({
+    "Qwen4MoeForConditionalGeneration",
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4ExpForCausalLM",
+})
+
+
+def _is_qwen4_config(model_config) -> bool:
+    archs = (
+        getattr(model_config, "architectures", None)
+        or getattr(getattr(model_config, "hf_config", None), "architectures", None)
+        or ()
+    )
+    return any(a in _QWEN4_ARCHITECTURES for a in archs)
 
 
 def drop_mode() -> str:
@@ -293,8 +307,8 @@ def wrap_safetensors_iterator(original: Callable[..., Iterator[tuple[str, torch.
 def drop_weight_page_cache_during_load(model_config=None):
     """Use the page-cache-dropping iterator in vLLM's default loader for the duration of the block.
 
-    In auto mode this is done for Kimi-K3 configs only (then further gated by the checkpoint size); any other model
-    keeps the upstream loader unless the env var is 1.
+    In auto mode this is done for Kimi-K3 and Qwen4 configs only (then further gated by the checkpoint size); any
+    other model keeps the upstream loader unless the env var is 1.
 
     DONTNEED skips pages that are still mapped, so the shards seen are advised once more when the block ends, i.e.
     after the loader's post-processing released its mappings and CPU tensors."""
@@ -302,8 +316,11 @@ def drop_weight_page_cache_during_load(model_config=None):
     if mode == "auto":
         from vllm_gaudi.patches import _is_kimi_k3_config
 
-        if not _is_kimi_k3_config(model_config):
-            logger.info("Weight page cache: disabled (auto mode is limited to Kimi-K3; set %s=1 to force)", _ENV_DROP)
+        if not (_is_kimi_k3_config(model_config) or _is_qwen4_config(model_config)):
+            logger.info(
+                "Weight page cache: disabled (auto mode is limited to Kimi-K3/Qwen4; set %s=1 to force)",
+                _ENV_DROP,
+            )
             mode = "off"
     if mode == "off":
         yield

@@ -42,6 +42,9 @@ constexpr const char* kQwen4HcGateMixGuid = "qwen4_hc_gate_mix_gaudi2";
 constexpr const char* kQwen4HcGateMixF8Schema = "custom_op::qwen4_hc_gate_mix_f8";
 constexpr const char* kQwen4HcGateMixF8Guid = "qwen4_hc_gate_mix_f8_gaudi2";
 
+constexpr const char* kQwen4MoeSoftmaxTopkSchema = "custom_op::qwen4_moe_softmax_topk";
+constexpr const char* kQwen4MoeSoftmaxTopkGuid = "qwen4_moe_softmax_topk_gaudi2";
+
 constexpr const char* kGdnPrepVerifySchema = "custom_op::gdn_prep_verify";
 constexpr const char* kGdnPrepVerifyGuid = "gdn_prep_verify_gaudi2";
 
@@ -57,6 +60,7 @@ using gaudi2_fp8_params::Lfm3ShortConvDecodeParams;
 using gaudi2_fp8_params::Qwen4HcCombineNormParams;
 using gaudi2_fp8_params::Qwen4HcGateMixF8Params;
 using gaudi2_fp8_params::Qwen4HcGateMixParams;
+using gaudi2_fp8_params::Qwen4MoeSoftmaxTopkParams;
 using gaudi2_fp8_params::SiluMulF8Params;
 
 inline bool IsPosFinite(double v)
@@ -217,6 +221,21 @@ std::shared_ptr<void> FillQwen4HcGateMixF8Params(const at::Stack& inputs, size_t
     return params;
 }
 
+habana::PartialOutputMetaDataVector Qwen4MoeSoftmaxTopkOutputMeta(const at::Stack& inputs)
+{
+    const auto logits = inputs[0].toTensor();  // [B, E]
+    const int64_t k = inputs[1].toInt();
+    return {{c10::ScalarType::Int, {logits.size(0), k}},
+            {c10::ScalarType::Float, {logits.size(0), k}}};
+}
+
+std::shared_ptr<void> FillQwen4MoeSoftmaxTopkParams(const at::Stack& inputs, size_t& size)
+{
+    HPU_PARAMS_STUB(Qwen4MoeSoftmaxTopkParams);
+    params->topK = static_cast<int>(inputs[1].toInt());
+    return params;
+}
+
 habana::PartialOutputMetaDataVector GdnPrepVerifyOutputMeta(const at::Stack& inputs)
 {
     const auto qkv = inputs[0].toTensor();  // [B, T, W]
@@ -264,6 +283,8 @@ bool Register()
                                             FillQwen4HcGateMixParams);
     habana::custom_op::registerUserCustomOp(kQwen4HcGateMixF8Schema, kQwen4HcGateMixF8Guid, Qwen4HcGateMixF8OutputMeta,
                                             FillQwen4HcGateMixF8Params);
+    habana::custom_op::registerUserCustomOp(kQwen4MoeSoftmaxTopkSchema, kQwen4MoeSoftmaxTopkGuid,
+                                            Qwen4MoeSoftmaxTopkOutputMeta, FillQwen4MoeSoftmaxTopkParams);
     habana::custom_op::registerUserCustomOp(kGdnPrepVerifySchema, kGdnPrepVerifyGuid, GdnPrepVerifyOutputMeta,
                                             FillGdnPrepVerifyParams);
     return true;
@@ -634,6 +655,28 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> Qwen4HcGateMixF8Meta(at::Tensor x
             xn.new_empty_symint({b, 1}, xn.options().dtype(c10::ScalarType::Float)),
             xn.new_empty_symint({b, h}, xn.options().dtype(c10::ScalarType::BFloat16))};
 }
+
+std::tuple<at::Tensor, at::Tensor> Qwen4MoeSoftmaxTopk(at::Tensor logits, int64_t top_k)
+{
+    TORCH_CHECK(logits.dim() == 2 && logits.is_contiguous(),
+                "qwen4_moe_softmax_topk expects contiguous 2D logits [B, E]");
+    TORCH_CHECK(logits.scalar_type() == c10::ScalarType::BFloat16 || logits.scalar_type() == c10::ScalarType::Float,
+                "qwen4_moe_softmax_topk logits must be bfloat16 or float32");
+    const int64_t b = logits.size(0), e = logits.size(1);
+    TORCH_CHECK(b > 0 && e > 0 && (e % 64) == 0 && e <= 256 && top_k > 0 && top_k <= 16 && top_k <= e,
+                "qwen4_moe_softmax_topk expects B > 0, E in {64, 128, 192, 256}, 1 <= top_k <= min(16, E)");
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kQwen4MoeSoftmaxTopkSchema);
+    auto outs = op.execute({logits, top_k});
+    return {outs[0], outs[1]};
+}
+
+std::tuple<at::Tensor, at::Tensor> Qwen4MoeSoftmaxTopkMeta(at::Tensor logits, int64_t top_k)
+{
+    TORCH_CHECK(top_k > 0 && top_k <= 16, "qwen4_moe_softmax_topk requires 1 <= top_k <= 16");
+    const auto b = logits.sym_size(0);
+    return {logits.new_empty_symint({b, top_k}, logits.options().dtype(c10::ScalarType::Int)),
+            logits.new_empty_symint({b, top_k}, logits.options().dtype(c10::ScalarType::Float))};
+}
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(custom_op, m)
@@ -655,6 +698,7 @@ TORCH_LIBRARY_FRAGMENT(custom_op, m)
           "float eps, int hc_count, int has_injection) -> (Tensor, Tensor)");
     m.def("qwen4_hc_gate_mix(Tensor xn, Tensor gate, int hc_count) -> Tensor");
     m.def("qwen4_hc_gate_mix_f8(Tensor xn, Tensor gate, int hc_count, float fp8_max) -> (Tensor, Tensor, Tensor)");
+    m.def("qwen4_moe_softmax_topk(Tensor logits, int top_k) -> (Tensor, Tensor)");
     m.def("gdn_prep_verify(Tensor packed_qkv, Tensor a_in, Tensor b_in, Tensor neg_exp_A, Tensor dt_bias, "
           "Tensor conv_state, Tensor conv_taps, Tensor conv_bias, Tensor conv_rows, Tensor num_accepted, "
           "float scale, int has_bias) -> (Tensor, Tensor, Tensor, Tensor, Tensor)");
@@ -672,6 +716,7 @@ TORCH_LIBRARY_IMPL(custom_op, HPU, m)
     m.impl("qwen4_hc_combine_norm", Qwen4HcCombineNorm);
     m.impl("qwen4_hc_gate_mix", Qwen4HcGateMix);
     m.impl("qwen4_hc_gate_mix_f8", Qwen4HcGateMixF8);
+    m.impl("qwen4_moe_softmax_topk", Qwen4MoeSoftmaxTopk);
 }
 TORCH_LIBRARY_IMPL(custom_op, Meta, m)
 {
@@ -686,6 +731,7 @@ TORCH_LIBRARY_IMPL(custom_op, Meta, m)
     m.impl("qwen4_hc_combine_norm", Qwen4HcCombineNormMeta);
     m.impl("qwen4_hc_gate_mix", Qwen4HcGateMixMeta);
     m.impl("qwen4_hc_gate_mix_f8", Qwen4HcGateMixF8Meta);
+    m.impl("qwen4_moe_softmax_topk", Qwen4MoeSoftmaxTopkMeta);
 }
 
 static const bool kRegistered = Register();

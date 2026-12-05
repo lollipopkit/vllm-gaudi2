@@ -25,6 +25,7 @@
     X(Qwen4HcCombineNormGaudi2)                 \
     X(Qwen4HcGateMixGaudi2)                     \
     X(Qwen4HcGateMixF8Gaudi2)                   \
+    X(Qwen4MoeSoftmaxTopkGaudi2)                \
     X(Inkling2MoeW13SituGaudi2)                 \
     X(Inkling2MoeW2Gaudi2)                      \
     X(Inkling2AttnResNormBf16Gaudi2)            \

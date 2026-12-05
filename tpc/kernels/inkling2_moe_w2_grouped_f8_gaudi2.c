@@ -79,20 +79,29 @@ void main(tensor act_i32, tensor act_scale, tensor w2_tiled, tensor s2_packed,
                 }
                 int5 asc = {0, slot, b, 0, 0};
                 prefetch(gen_addr(asc, act_scale));
-                const int I4_4 = I4 & ~3;
+                const int I4_8 = I4 & ~7;
                 int5 ac0 = {0, slot, b, 0, 0}, ac1 = {1, slot, b, 0, 0};
                 int5 ac2 = {2, slot, b, 0, 0}, ac3 = {3, slot, b, 0, 0};
-                for (int i = 0; i < I4_4; i += 4)
+                int5 ac4 = {4, slot, b, 0, 0}, ac5 = {5, slot, b, 0, 0};
+                int5 ac6 = {6, slot, b, 0, 0}, ac7 = {7, slot, b, 0, 0};
+                for (int i = 0; i < I4_8; i += 8)
                 {
                     const unsigned int v0 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(ac0, act_i32));
                     const unsigned int v1 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(ac1, act_i32));
                     const unsigned int v2 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(ac2, act_i32));
                     const unsigned int v3 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(ac3, act_i32));
-                    ac0[0] += 4; ac1[0] += 4; ac2[0] += 4; ac3[0] += 4;
+                    const unsigned int v4 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(ac4, act_i32));
+                    const unsigned int v5 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(ac5, act_i32));
+                    const unsigned int v6 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(ac6, act_i32));
+                    const unsigned int v7 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(ac7, act_i32));
+                    ac0[0] += 8; ac1[0] += 8; ac2[0] += 8; ac3[0] += 8;
+                    ac4[0] += 8; ac5[0] += 8; ac6[0] += 8; ac7[0] += 8;
                     act_slm[i + 0][j] = v0; act_slm[i + 1][j] = v1;
                     act_slm[i + 2][j] = v2; act_slm[i + 3][j] = v3;
+                    act_slm[i + 4][j] = v4; act_slm[i + 5][j] = v5;
+                    act_slm[i + 6][j] = v6; act_slm[i + 7][j] = v7;
                 }
-                for (int i = I4_4; i < I4; i++)
+                for (int i = I4_8; i < I4; i++)
                 {
                     ac0[0] = i;
                     act_slm[i][j] = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(ac0, act_i32));

@@ -125,81 +125,89 @@ void main(tensor topk_ids, tensor group_meta, tensor group_count,
         total_w += w_lut[c];
     }
 
-    // Single boundary pass when n_w2_blks == n_w13_blks (Inkling 2 Mini: 9 == 9).
+    // Single-pass exact boundary partitioning for both n_w13_blks and n_w2_blks:
+    // the group index g where cw_g <= c * total_w / num_cores < cw_{g+1} is independent of n_blks,
+    // so both w13 and w2 boundaries share one O(G + num_cores) integer walk with zero float/div ops.
     const int same_blks = (n_w2_blks == n_w13_blks) ? 1 : 0;
-    const int n_passes = same_blks ? 1 : 2;
-    const int blks_arr[2] = {n_w13_blks, n_w2_blks};
-    const float inv_nc = (num_cores == 24) ? 0.0416666679f : (1.0f / (float)num_cores);
+    const int total_tiles0 = num_groups * n_w13_blks;
+    const int total_tiles1 = num_groups * n_w2_blks;
+    b_out[0][0] = 0;
+    b_out[1][0] = 0;
 
+    int g = 0, cw = 0;
+    int w = (num_groups > 0) ? w_lut[sorted_cnt[0]] : 1;
+    int target_w = 0;
+    int prev_b0 = 0, prev_b1 = 0;
     #pragma clang loop unroll(disable)
-    for (int pass = 0; pass < n_passes; pass++)
+    for (int c = 1; c < num_cores; c++)
     {
-        const int n_blks = blks_arr[pass];
-        const int total_wt = total_w * n_blks;
-        const int total_tiles = num_groups * n_blks;
-        b_out[pass][0] = 0;
-
-        int q_s = (int)((float)total_wt * inv_nc);
-        int r_s = total_wt - q_s * num_cores;
+        target_w += total_w;
         #pragma clang loop unroll(disable)
-        while (r_s < 0)
+        while (g < num_groups && (cw + w) * num_cores <= target_w)
         {
-            q_s--;
-            r_s += num_cores;
+            cw += w;
+            g++;
+            if (g < num_groups)
+                w = w_lut[sorted_cnt[g]];
         }
-        #pragma clang loop unroll(disable)
-        while (r_s >= num_cores)
+        int b0, b1;
+        if (g >= num_groups)
         {
-            q_s++;
-            r_s -= num_cores;
+            b0 = total_tiles0;
+            b1 = total_tiles1;
         }
-
-        int g = 0, cw = 0;
-        int w = (num_groups > 0) ? w_lut[sorted_cnt[0]] : 1;
-        int target = 0, rem_c = 0, prev_b = 0;
-        #pragma clang loop unroll(disable)
-        for (int c = 1; c < num_cores; c++)
+        else
         {
-            target += q_s;
-            rem_c += r_s;
-            if (rem_c >= num_cores)
-            {
-                rem_c -= num_cores;
-                target++;
-            }
+            const int rem_nc = target_w - cw * num_cores;
+            const int w_nc = w * num_cores;
+            const int half_w_nc = w_nc >> 1;
+
+            int rem0 = rem_nc * n_w13_blks + half_w_nc;
+            int blk0 = 0;
             #pragma clang loop unroll(disable)
-            while (g < num_groups && (cw + w) * n_blks <= target)
+            while (rem0 >= w_nc && blk0 < n_w13_blks)
             {
-                cw += w;
-                g++;
-                if (g < num_groups)
-                    w = w_lut[sorted_cnt[g]];
+                rem0 -= w_nc;
+                blk0++;
             }
-            int b_val;
-            if (g >= num_groups)
-                b_val = total_tiles;
+            b0 = g * n_w13_blks + blk0;
+
+            if (same_blks)
+            {
+                b1 = b0;
+            }
             else
             {
-                int rem = target - cw * n_blks;
-                int blk = 0;
-                const int half_w = w >> 1;
+                int rem1 = rem_nc * n_w2_blks + half_w_nc;
+                int blk1 = 0;
                 #pragma clang loop unroll(disable)
-                while (rem + half_w >= w && blk < n_blks)
+                while (rem1 >= w_nc && blk1 < n_w2_blks)
                 {
-                    rem -= w;
-                    blk++;
+                    rem1 -= w_nc;
+                    blk1++;
                 }
-                b_val = g * n_blks + blk;
+                b1 = g * n_w2_blks + blk1;
             }
-            if (b_val < prev_b)
-                b_val = prev_b;
-            if (b_val > total_tiles)
-                b_val = total_tiles;
-            b_out[pass][c] = b_val;
-            prev_b = b_val;
         }
-        b_out[pass][num_cores] = total_tiles;
+        if (b0 < prev_b0)
+            b0 = prev_b0;
+        if (b0 > total_tiles0)
+            b0 = total_tiles0;
+        b_out[0][c] = b0;
+        prev_b0 = b0;
+
+        if (!same_blks)
+        {
+            if (b1 < prev_b1)
+                b1 = prev_b1;
+            if (b1 > total_tiles1)
+                b1 = total_tiles1;
+            b_out[1][c] = b1;
+            prev_b1 = b1;
+        }
     }
+    b_out[0][num_cores] = total_tiles0;
+    b_out[1][num_cores] = total_tiles1;
 
     const int64 lane = (int64)read_lane_id_4b_b();
     const int n_chunks = (num_groups > 64) ? 2 : 1;

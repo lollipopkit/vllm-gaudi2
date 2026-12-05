@@ -19,7 +19,8 @@ set(TPC_KERNEL_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/kernels/inkling2_qkvr_prep_decode_common.h
     ${CMAKE_CURRENT_SOURCE_DIR}/kernels/inkling2_moe_sum_sconv_res_decode_common.h
     ${CMAKE_CURRENT_SOURCE_DIR}/kernels/gaudi2_fp8_common.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/kernels/gaudi2_rms_norm_f8_common.h)
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernels/gaudi2_rms_norm_f8_common.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_moe_softmax_topk_common.h)
 
 # TPC-C source -> TPC ELF -> x86 object exposing _binary___<name>_o_{start,end} for the glue code.
 function(add_tpc_kernel name)
@@ -51,6 +52,8 @@ add_tpc_kernel(lfm3_short_conv_decode_gaudi2)
 add_tpc_kernel(qwen4_hc_combine_norm_gaudi2)
 add_tpc_kernel(qwen4_hc_gate_mix_gaudi2)
 add_tpc_kernel(qwen4_hc_gate_mix_f8_gaudi2)
+add_tpc_kernel(qwen4_moe_softmax_topk_gaudi2)
+add_tpc_kernel(qwen4_moe_softmax_topk_f32_gaudi2)
 add_tpc_kernel(inkling2_moe_w13_situ_f8_gaudi2)
 add_tpc_kernel(inkling2_moe_w2_f8_gaudi2)
 add_tpc_kernel(inkling2_moe_group_experts_gaudi2)

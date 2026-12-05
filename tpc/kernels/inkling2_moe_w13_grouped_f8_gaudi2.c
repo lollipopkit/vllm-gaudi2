@@ -82,6 +82,7 @@ void main(tensor x_i32, tensor x_scale, tensor w13_tiled, tensor s13_packed,
 
     unsigned int x_slm[MAX_GRP_K4][4];
     int cached_g = -1;
+    int cached_b[4] = {-1, -1, -1, -1};
     int g_e = 0, g_cnt = 0;
     int g_rs[4];
     float g_xsc[4], g_gamma[4];
@@ -104,34 +105,49 @@ void main(tensor x_i32, tensor x_scale, tensor w13_tiled, tensor s13_packed,
                 const int b = rs / topK;
                 const int slot = rs % topK;
                 g_rs[j] = rs;
-                int5 sc = {b, 0, 0, 0, 0};
-                g_xsc[j] = s_f32_ld_g((__global__ float*)gen_addr(sc, x_scale));
                 int5 wc = {slot, b, 0, 0, 0};
                 g_gamma[j] = s_f32_ld_g((__global__ float*)gen_addr(wc, topk_weights));
 
-                int5 pf = {0, b, 0, 0, 0};
-                for (int k4 = 0; k4 < K4; k4 += 16)
+                // Reuse SLM-resident x_i32 and x_scale across consecutive groups from the same token b.
+                if (b != cached_b[j])
                 {
-                    pf[0] = k4;
-                    prefetch(gen_addr(pf, x_i32));
-                }
-                const int K4_4 = K4 & ~3;
-                int5 xc0 = {0, b, 0, 0, 0}, xc1 = {1, b, 0, 0, 0};
-                int5 xc2 = {2, b, 0, 0, 0}, xc3 = {3, b, 0, 0, 0};
-                for (int k4 = 0; k4 < K4_4; k4 += 4)
-                {
-                    const unsigned int v0 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(xc0, x_i32));
-                    const unsigned int v1 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(xc1, x_i32));
-                    const unsigned int v2 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(xc2, x_i32));
-                    const unsigned int v3 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(xc3, x_i32));
-                    xc0[0] += 4; xc1[0] += 4; xc2[0] += 4; xc3[0] += 4;
-                    x_slm[k4 + 0][j] = v0; x_slm[k4 + 1][j] = v1;
-                    x_slm[k4 + 2][j] = v2; x_slm[k4 + 3][j] = v3;
-                }
-                for (int k4 = K4_4; k4 < K4; k4++)
-                {
-                    xc0[0] = k4;
-                    x_slm[k4][j] = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(xc0, x_i32));
+                    int5 sc = {b, 0, 0, 0, 0};
+                    g_xsc[j] = s_f32_ld_g((__global__ float*)gen_addr(sc, x_scale));
+
+                    int5 pf = {0, b, 0, 0, 0};
+                    for (int k4 = 0; k4 < K4; k4 += 16)
+                    {
+                        pf[0] = k4;
+                        prefetch(gen_addr(pf, x_i32));
+                    }
+                    const int K4_8 = K4 & ~7;
+                    int5 xc0 = {0, b, 0, 0, 0}, xc1 = {1, b, 0, 0, 0};
+                    int5 xc2 = {2, b, 0, 0, 0}, xc3 = {3, b, 0, 0, 0};
+                    int5 xc4 = {4, b, 0, 0, 0}, xc5 = {5, b, 0, 0, 0};
+                    int5 xc6 = {6, b, 0, 0, 0}, xc7 = {7, b, 0, 0, 0};
+                    for (int k4 = 0; k4 < K4_8; k4 += 8)
+                    {
+                        const unsigned int v0 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(xc0, x_i32));
+                        const unsigned int v1 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(xc1, x_i32));
+                        const unsigned int v2 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(xc2, x_i32));
+                        const unsigned int v3 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(xc3, x_i32));
+                        const unsigned int v4 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(xc4, x_i32));
+                        const unsigned int v5 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(xc5, x_i32));
+                        const unsigned int v6 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(xc6, x_i32));
+                        const unsigned int v7 = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(xc7, x_i32));
+                        xc0[0] += 8; xc1[0] += 8; xc2[0] += 8; xc3[0] += 8;
+                        xc4[0] += 8; xc5[0] += 8; xc6[0] += 8; xc7[0] += 8;
+                        x_slm[k4 + 0][j] = v0; x_slm[k4 + 1][j] = v1;
+                        x_slm[k4 + 2][j] = v2; x_slm[k4 + 3][j] = v3;
+                        x_slm[k4 + 4][j] = v4; x_slm[k4 + 5][j] = v5;
+                        x_slm[k4 + 6][j] = v6; x_slm[k4 + 7][j] = v7;
+                    }
+                    for (int k4 = K4_8; k4 < K4; k4++)
+                    {
+                        xc0[0] = k4;
+                        x_slm[k4][j] = (unsigned int)s_i32_ld_g((__global__ int*)gen_addr(xc0, x_i32));
+                    }
+                    cached_b[j] = b;
                 }
             }
             cached_g = g;
