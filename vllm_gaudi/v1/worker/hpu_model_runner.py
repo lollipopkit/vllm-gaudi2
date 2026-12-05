@@ -45,7 +45,7 @@ from vllm_gaudi.v1.sample.hpu_penalties import HpuSampler
 from vllm_gaudi.v1.worker.hpu_dp_utils import set_hpu_dp_metadata
 from vllm_gaudi.v1.worker.gdn_state_layout import compact_gdn_state_index, has_direct_gdn_state
 from vllm_gaudi.v1.worker.hpu_weight_page_cache import drop_weight_page_cache_during_load
-from vllm_gaudi.v1.worker.kv_block_layout import attn_pad_ids, contiguous_dummy_decode_layout, pad_slot_cycle
+from vllm_gaudi.v1.worker.kv_block_layout import attn_pad_ids, contiguous_dummy_decode_layout
 
 from vllm.v1.attention.backend import AttentionBackend, AttentionType
 from vllm.model_executor.layers.attention import Attention
@@ -867,6 +867,172 @@ def pad_paged_blocks(arrays: tuple[np.ndarray, ...], pad_values: tuple[int, ...]
             padded[:len(arr)] = arr
         out.append(padded)
     return out
+
+
+def _shift_pa_buffers_from_base_impl(
+    block_ends_base: torch.Tensor,
+    block_groups_base: torch.Tensor,
+    last_block_usage: torch.Tensor,
+    row_shifts: torch.Tensor,
+    block_size: int,
+    usage_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute shifted PA block_usage and block_groups from cached block_ends_base (pure int32)."""
+    row_net = last_block_usage - row_shifts
+    safe_groups = block_groups_base.clamp(min=0, max=row_net.shape[0] - 1)
+    shifted = block_ends_base + row_net.index_select(0, safe_groups)
+    is_valid = block_groups_base >= 0
+    valid_i32 = is_valid.to(torch.int32)
+    block_usage = (valid_i32 * (shifted.clamp(min=1, max=block_size) - 1) + 1).to(usage_dtype)
+    keep_i32 = (is_valid & (shifted > 0)).to(torch.int32)
+    block_groups = keep_i32 * (block_groups_base + 1) - 1
+    return block_usage, block_groups
+
+
+def _shift_pa_buffers_impl(
+    block_usage: torch.Tensor,
+    block_groups: torch.Tensor,
+    block_ends: torch.Tensor,
+    row_shifts: torch.Tensor,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Shift PA block_usage and block_groups by row_shifts (pure int32, zero int32 torch.where)."""
+    safe_groups = block_groups.clamp(min=0, max=row_shifts.shape[0] - 1)
+    shifted = block_ends - row_shifts.index_select(0, safe_groups)
+    is_valid = block_groups >= 0
+    valid_i32 = is_valid.to(torch.int32)
+    new_usage = (valid_i32 * (shifted.clamp(min=1, max=block_size) - 1) + 1).to(block_usage.dtype)
+    keep_i32 = (is_valid & (shifted > 0)).to(torch.int32)
+    new_groups = (keep_i32 * (block_groups.to(torch.int32) + 1) - 1).to(block_groups.dtype)
+    return new_usage, new_groups
+
+
+def _async_spec_shift_impl(
+    meta_i32: torch.Tensor,
+    prev_num_valid_src: torch.Tensor,
+    prev_resume_src: Optional[torch.Tensor],
+    use_compact_gdn_spec: bool,
+    gdn_rows_per_req: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Derive per-request async spec delta, num_valid, and resume_valid using pure int32 arithmetic."""
+    prev_rows = meta_i32[0]
+    prev_num_drafts = meta_i32[1]
+    host_num_valid = meta_i32[2]
+    in_prev = (prev_rows >= 0).to(torch.int32)
+    safe_rows = prev_rows.clamp(min=0, max=prev_num_valid_src.shape[0] - 1)
+    prev_nv = prev_num_valid_src.index_select(0, safe_rows)
+    num_valid = in_prev * prev_nv + (1 - in_prev) * host_num_valid
+    delta = in_prev * (prev_num_drafts + 1 - prev_nv)
+    if use_compact_gdn_spec:
+        is_zero_drafts = (prev_num_drafts == 0).to(torch.int32)
+        gdn_prev_resume = is_zero_drafts * gdn_rows_per_req + (1 - is_zero_drafts) * prev_nv
+        resume_valid = in_prev * gdn_prev_resume + (1 - in_prev) * host_num_valid
+    elif prev_resume_src is not None:
+        safe_res_rows = prev_rows.clamp(min=0, max=prev_resume_src.shape[0] - 1)
+        prev_rv = prev_resume_src.index_select(0, safe_res_rows)
+        resume_valid = in_prev * prev_rv + (1 - in_prev) * host_num_valid
+    else:
+        resume_valid = num_valid
+    return delta, num_valid, resume_valid
+
+
+def _scatter_async_spec_tokens_impl(
+    host_token_ids: torch.Tensor,
+    prev_rows: torch.Tensor,
+    num_tokens_per_req: torch.Tensor,
+    prev_token_ids: torch.Tensor,
+    prev_num_valid_src: torch.Tensor,
+    drafts: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """Static-shape scatter of previous verified token + drafts into [B, T] decode input ids."""
+    batch_size, num_tokens = host_token_ids.shape
+    in_prev = (prev_rows >= 0).to(host_token_ids.dtype)
+    safe_rows = prev_rows.clamp(min=0, max=prev_token_ids.shape[0] - 1)
+    last_col = (prev_num_valid_src - 1).clamp(min=0, max=prev_token_ids.shape[1] - 1).to(torch.long).view(-1, 1)
+    last_valid = prev_token_ids.gather(1, last_col).view(-1).to(host_token_ids.dtype)
+    col0 = (in_prev * last_valid.index_select(0, safe_rows) + (1 - in_prev) * host_token_ids[:, 0]).unsqueeze(1)
+    if num_tokens == 1:
+        return col0
+    if drafts is None or drafts.shape[0] == 0:
+        return torch.cat([col0, host_token_ids[:, 1:]], dim=1).reshape(batch_size * num_tokens, 1)
+    safe_draft_rows = prev_rows.clamp(min=0, max=drafts.shape[0] - 1)
+    draft_cols = drafts.index_select(0, safe_draft_rows)[:, :num_tokens - 1].to(host_token_ids.dtype)
+    k_idx = torch.arange(1, num_tokens, dtype=torch.int32, device=host_token_ids.device).view(1, -1)
+    use_draft = ((prev_rows >= 0).view(-1, 1) & (k_idx < num_tokens_per_req.view(-1, 1))).to(host_token_ids.dtype)
+    rest = use_draft * draft_cols + (1 - use_draft) * host_token_ids[:, 1:]
+    return torch.cat([col0, rest], dim=1).reshape(batch_size * num_tokens, 1)
+
+
+def _fused_async_spec_gdn_prep_impl(
+    meta_i32: torch.Tensor,
+    prev_num_valid_src: torch.Tensor,
+    prev_token_ids: torch.Tensor,
+    drafts: torch.Tensor,
+    host_token_ids: torch.Tensor,
+    positions_in: torch.Tensor,
+    slot_variants: torch.Tensor,
+    store_indices: torch.Tensor,
+    target_logits_indices_plus1: torch.Tensor,
+    gdn_rows_per_req: int,
+    uses_mrope: bool,
+    slot_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+           torch.Tensor, torch.Tensor]:
+    """Fused static-shape device prep for compact-GDN async speculative decode (pure int32)."""
+    batch_size, num_tokens = host_token_ids.shape
+    prev_rows = meta_i32[0]
+    prev_num_drafts = meta_i32[1]
+    host_num_valid = meta_i32[2]
+    num_tokens_per_req = meta_i32[3]
+    total_seq_lens = meta_i32[4]
+
+    in_prev = (prev_rows >= 0).to(torch.int32)
+    safe_rows = prev_rows.clamp(min=0, max=prev_num_valid_src.shape[0] - 1)
+    prev_nv = prev_num_valid_src.index_select(0, safe_rows)
+    delta = in_prev * (prev_num_drafts + 1 - prev_nv)
+    is_zero_drafts = (prev_num_drafts == 0).to(torch.int32)
+    gdn_prev_resume = is_zero_drafts * gdn_rows_per_req + (1 - is_zero_drafts) * prev_nv
+    resume_valid = in_prev * gdn_prev_resume + (1 - in_prev) * host_num_valid
+
+    delta_rows = delta.view(-1, 1).expand(-1, num_tokens).reshape(-1)
+    delta_pos = delta_rows.view(1, -1) if uses_mrope else delta_rows.view(-1, 1)
+    positions_out = (positions_in - delta_pos.to(positions_in.dtype)).clamp(min=0)
+
+    num_variants = slot_variants.shape[0]
+    slot_idx = delta_rows.clamp(min=0, max=num_variants - 1).to(torch.long).view(1, -1)
+    slot_mapping_out = slot_variants.gather(0, slot_idx).view(batch_size * num_tokens, 1).to(slot_dtype)
+
+    safe_tok_rows = prev_rows.clamp(min=0, max=prev_token_ids.shape[0] - 1)
+    last_col = (prev_num_valid_src - 1).clamp(min=0, max=prev_token_ids.shape[1] - 1).to(torch.long).view(-1, 1)
+    last_valid = prev_token_ids.gather(1, last_col).view(-1).to(host_token_ids.dtype)
+    in_prev_tok = in_prev.to(host_token_ids.dtype)
+    col0 = (in_prev_tok * last_valid.index_select(0, safe_tok_rows) +
+            (1 - in_prev_tok) * host_token_ids[:, 0]).unsqueeze(1)
+    safe_draft_rows = prev_rows.clamp(min=0, max=drafts.shape[0] - 1)
+    draft_cols = drafts.index_select(0, safe_draft_rows)[:, :num_tokens - 1].to(host_token_ids.dtype)
+    k_idx = torch.arange(1, num_tokens, dtype=torch.int32, device=host_token_ids.device).view(1, -1)
+    use_draft = ((prev_rows >= 0).view(-1, 1) & (k_idx < num_tokens_per_req.view(-1, 1))).to(host_token_ids.dtype)
+    rest = use_draft * draft_cols + (1 - use_draft) * host_token_ids[:, 1:]
+    token_ids_out = torch.cat([col0, rest], dim=1).reshape(batch_size * num_tokens, 1)
+    draft_token_ids = token_ids_out.index_select(0, target_logits_indices_plus1)
+
+    valid_store = (store_indices >= 0).to(store_indices.dtype)
+    load_offset = (resume_valid - 1).clamp(min=0).to(store_indices.dtype).view(1, -1)
+    load_indices_out = store_indices + load_offset * valid_store
+
+    decode_total_seq_lens_out = (total_seq_lens - delta.to(total_seq_lens.dtype)).clamp(min=0)
+
+    return (
+        delta,
+        delta_rows,
+        resume_valid,
+        positions_out,
+        slot_mapping_out,
+        token_ids_out,
+        draft_token_ids,
+        load_indices_out,
+        decode_total_seq_lens_out,
+    )
 
 
 def ensure_multi_token_decodes_last(b: InputBatch, scheduled_tokens: Mapping[str, int]) -> None:
@@ -2001,14 +2167,23 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.warmup_mode: bool = False
         self.batch_changed: bool = False
         self._decode_token_ids_hpu_cache: dict[int, torch.Tensor] = {}
-        self._decode_mamba_seq_cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
-        self._decode_mamba_state_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor, bool]] = {}
+        self._decode_mamba_seq_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._decode_mamba_state_cache: dict[tuple, Any] = {}
         self._decode_pa_cache_key: Optional[tuple] = None
         self._decode_pa_cache: Optional[dict[str, Any]] = None
         self._cached_sampling_metadata: dict[tuple, SamplingMetadata] = {}
+        self._spec_decode_inputs_cache: dict[tuple, tuple] = {}
+        self._async_spec_prep_graphs: dict[tuple, Callable] = {}
+        self._shift_pa_graphs: dict[tuple, Callable] = {}
+        self._async_spec_shift_graphs: dict[tuple, Callable] = {}
+        self._scatter_async_spec_graphs: dict[tuple, Callable] = {}
         # WA for chunked attention support
         self.model_has_chunked_attention = False
         self.is_causal = False
+
+    def _can_compile_prep_graph(self) -> bool:
+        return (not is_fake_hpu() and not htorch.utils.internal.is_lazy()
+                and not self.vllm_config.model_config.enforce_eager)
 
     def _get_decode_token_ids_hpu_buf(self, padded_batch_size: int) -> torch.Tensor:
         buf = self._decode_token_ids_hpu_cache.get(padded_batch_size)
@@ -2408,32 +2583,53 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         assert self._async_spec_prev_num_drafts is not None and self._async_spec_prev_num_valid is not None
         prev_rows = [prev_req_id_to_index.get(req_id, -1) for req_id in req_ids]
         prev_num_drafts = [int(self._async_spec_prev_num_drafts[row]) if row >= 0 else 0 for row in prev_rows]
-        use_compact_gdn_spec = self._use_compact_gdn_spec()
+        use_compact_gdn_spec = bool(getattr(self, "_use_compact_gdn_spec", lambda: False)())
+        gdn_rows_per_req = int(getattr(self, "_gdn_rows_per_req", 1))
         if use_compact_gdn_spec:
-            host_num_valid = [self._gdn_num_accepted.get(req_id, self._gdn_rows_per_req) for req_id in req_ids]
+            host_num_valid = [self._gdn_num_accepted.get(req_id, gdn_rows_per_req) for req_id in req_ids]
         else:
             host_num_valid = [self._mamba_num_accepted.get(req_id, 1) for req_id in req_ids]
         pad = target_bs - len(req_ids)
-        prev_rows_t = async_h2d_copy(prev_rows + [-1] * pad, dtype=torch.long, device=self.device)
-        prev_num_drafts_t = async_h2d_copy(prev_num_drafts + [0] * pad, dtype=torch.int32, device=self.device)
-        host_num_valid_t = async_h2d_copy(host_num_valid + [1] * pad, dtype=torch.int32, device=self.device)
-        in_prev = prev_rows_t >= 0
-        prev_num_valid = self._async_spec_prev_num_valid.index_select(0, prev_rows_t.clamp(min=0))
-        num_valid = torch.where(in_prev, prev_num_valid, host_num_valid_t)
-        delta = torch.where(in_prev, prev_num_drafts_t + 1 - prev_num_valid, torch.zeros_like(prev_num_valid))
-        if use_compact_gdn_spec:
-            # Prefill (and non-spec decode, prev_num_drafts == 0) writes committed GDN+PLE state to row k, not row 0.
-            gdn_prev_resume = torch.where(
-                prev_num_drafts_t == 0,
-                torch.full_like(prev_num_valid, self._gdn_rows_per_req),
-                prev_num_valid,
-            )
-            resume_valid = torch.where(in_prev, gdn_prev_resume, host_num_valid_t)
-        else:
-            prev_resume = self._async_spec_prev_resume_valid
-            resume_valid = num_valid if prev_resume is None else torch.where(
-                in_prev, prev_resume.index_select(0, prev_rows_t.clamp(min=0)), host_num_valid_t)
-        return delta, num_valid, resume_valid
+        meta_cpu = torch.tensor(
+            [
+                prev_rows + [-1] * pad,
+                prev_num_drafts + [0] * pad,
+                host_num_valid + [1] * pad,
+            ],
+            dtype=torch.int32,
+        )
+        meta_t = async_h2d_copy(meta_cpu, device=self.device)
+        prev_nv_src = self._async_spec_prev_num_valid
+        prev_resume = None if use_compact_gdn_spec else self._async_spec_prev_resume_valid
+        can_compile = bool(getattr(self, "_can_compile_prep_graph", lambda: False)()) and prev_nv_src.device.type == "hpu"
+        if not can_compile:
+            return _async_spec_shift_impl(meta_t, prev_nv_src, prev_resume, use_compact_gdn_spec, gdn_rows_per_req)
+        graphs = self._async_spec_shift_graphs
+        key = (
+            target_bs,
+            tuple(prev_nv_src.shape),
+            None if prev_resume is None else tuple(prev_resume.shape),
+            use_compact_gdn_spec,
+            gdn_rows_per_req,
+        )
+        fn = graphs.get(key)
+        if fn is None:
+            if prev_resume is None:
+                fn = torch.compile(
+                    lambda m, pnv, _c=use_compact_gdn_spec, _g=gdn_rows_per_req: _async_spec_shift_impl(
+                        m, pnv, None, _c, _g),
+                    backend="hpu_backend",
+                    dynamic=False,
+                )
+            else:
+                fn = torch.compile(
+                    lambda m, pnv, pr, _c=use_compact_gdn_spec, _g=gdn_rows_per_req: _async_spec_shift_impl(
+                        m, pnv, pr, _c, _g),
+                    backend="hpu_backend",
+                    dynamic=False,
+                )
+            graphs[key] = fn
+        return fn(meta_t, prev_nv_src) if prev_resume is None else fn(meta_t, prev_nv_src, prev_resume)
 
     def _async_mamba_spec_load_idxs(self,
                                     req_indices,
@@ -2462,8 +2658,15 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         load = candidates.gather(2, offsets.to(torch.long).view(1, -1, 1).expand(candidates.shape[0], -1, 1))
         return load.squeeze(2), offsets.to(torch.int32)
 
-    def _shifted_slot_mapping(self, slot_mapping: torch.Tensor, positions: torch.Tensor, real_tokens: torch.Tensor,
-                              block_table: torch.Tensor, num_reqs: int, shift: int, block_size: int) -> torch.Tensor:
+    def _shifted_slot_mapping(self,
+                              slot_mapping: torch.Tensor,
+                              positions: torch.Tensor,
+                              real_tokens: torch.Tensor,
+                              block_table: torch.Tensor,
+                              num_reqs: int,
+                              shift: int,
+                              block_size: int,
+                              defrag_active: bool = True) -> torch.Tensor:
         """slot_mapping [batch, num_tokens] with every real token moved shift positions back.
 
         The first num_reqs rows are decode requests in block_table row order;
@@ -2472,7 +2675,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         shifted = (positions - shift).clamp(min=0)
         blocks = torch.full_like(shifted, self._PAD_BLOCK_ID)
         blocks[:num_reqs] = torch.gather(input=block_table, dim=1, index=(shifted[:num_reqs] // block_size))
-        blocks.apply_(self._resolve_block)
+        if defrag_active:
+            blocks.apply_(self._resolve_block)
         variant = slot_mapping.clone()
         variant[real_tokens] = (blocks * block_size + shifted % block_size)[real_tokens].to(variant.dtype)
         return variant
@@ -2490,12 +2694,92 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         NaN, and the block-to-batch matmul would spread that to every row.
         Padding blocks keep their values.
         """
-        shifted = block_ends - row_shifts.index_select(0, block_groups.clamp(min=0))
-        block_usage = torch.where(block_groups >= 0,
-                                  shifted.clamp(min=1, max=block_size).to(block_usage.dtype), block_usage)
-        # int32: Gaudi falls back to the CPU for some int64 ops.
-        block_groups = torch.where(shifted > 0, block_groups.to(torch.int32), -1).to(block_groups.dtype)
-        return block_usage, block_groups
+        return _shift_pa_buffers_impl(block_usage, block_groups, block_ends, row_shifts, block_size)
+
+    def _shift_paged_attn_buffers_compiled(self, block_usage: torch.Tensor, block_groups: torch.Tensor,
+                                           block_ends: torch.Tensor, row_shifts: torch.Tensor,
+                                           block_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self._can_compile_prep_graph() or block_groups.device.type != "hpu":
+            return _shift_pa_buffers_impl(block_usage, block_groups, block_ends, row_shifts, block_size)
+        key = ("ends", tuple(block_groups.shape), tuple(row_shifts.shape), block_size, block_usage.dtype,
+               block_groups.dtype)
+        fn = self._shift_pa_graphs.get(key)
+        if fn is None:
+            fn = torch.compile(
+                lambda bu, bg, be, rs, _bs=block_size: _shift_pa_buffers_impl(bu, bg, be, rs, _bs),
+                backend="hpu_backend",
+                dynamic=False,
+            )
+            self._shift_pa_graphs[key] = fn
+        return fn(block_usage, block_groups, block_ends, row_shifts)
+
+    def _shift_pa_buffers_from_base(self, block_ends_base: torch.Tensor, block_groups_base: torch.Tensor,
+                                    last_block_usage: torch.Tensor, row_shifts: torch.Tensor,
+                                    block_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+        usage_dtype = self.model_config.dtype
+        if not self._can_compile_prep_graph() or block_groups_base.device.type != "hpu":
+            return _shift_pa_buffers_from_base_impl(block_ends_base, block_groups_base, last_block_usage, row_shifts,
+                                                    block_size, usage_dtype)
+        key = ("base", tuple(block_groups_base.shape), tuple(last_block_usage.shape), block_size, usage_dtype)
+        fn = self._shift_pa_graphs.get(key)
+        if fn is None:
+            fn = torch.compile(
+                lambda beb, bgb, lbu, rs, _bs=block_size, _dt=usage_dtype: _shift_pa_buffers_from_base_impl(
+                    beb, bgb, lbu, rs, _bs, _dt),
+                backend="hpu_backend",
+                dynamic=False,
+            )
+            self._shift_pa_graphs[key] = fn
+        return fn(block_ends_base, block_groups_base, last_block_usage, row_shifts)
+
+    def _run_fused_async_spec_gdn_prep(
+        self,
+        meta_t: torch.Tensor,
+        prev_nv_src: torch.Tensor,
+        prev_token_ids: torch.Tensor,
+        drafts: torch.Tensor,
+        host_token_ids: torch.Tensor,
+        positions_in: torch.Tensor,
+        slot_variants: torch.Tensor,
+        store_indices: torch.Tensor,
+        target_logits_indices_plus1: torch.Tensor,
+        slot_dtype: torch.dtype,
+    ):
+        gdn_rows_per_req = self._gdn_rows_per_req
+        uses_mrope = bool(self.uses_mrope)
+        if not self._can_compile_prep_graph() or host_token_ids.device.type != "hpu":
+            return _fused_async_spec_gdn_prep_impl(meta_t, prev_nv_src, prev_token_ids, drafts, host_token_ids,
+                                                   positions_in, slot_variants, store_indices,
+                                                   target_logits_indices_plus1, gdn_rows_per_req, uses_mrope,
+                                                   slot_dtype)
+        key = (
+            tuple(host_token_ids.shape),
+            host_token_ids.dtype,
+            tuple(prev_nv_src.shape),
+            tuple(prev_token_ids.shape),
+            tuple(drafts.shape),
+            drafts.dtype,
+            tuple(positions_in.shape),
+            positions_in.dtype,
+            tuple(slot_variants.shape),
+            tuple(store_indices.shape),
+            store_indices.dtype,
+            tuple(target_logits_indices_plus1.shape),
+            gdn_rows_per_req,
+            uses_mrope,
+            slot_dtype,
+        )
+        fn = self._async_spec_prep_graphs.get(key)
+        if fn is None:
+            fn = torch.compile(
+                lambda m, pnv, pt, dr, ht, pos, sv, si, tli, _g=gdn_rows_per_req, _mr=uses_mrope, _sd=slot_dtype:
+                _fused_async_spec_gdn_prep_impl(m, pnv, pt, dr, ht, pos, sv, si, tli, _g, _mr, _sd),
+                backend="hpu_backend",
+                dynamic=False,
+            )
+            self._async_spec_prep_graphs[key] = fn
+        return fn(meta_t, prev_nv_src, prev_token_ids, drafts, host_token_ids, positions_in, slot_variants,
+                  store_indices, target_logits_indices_plus1)
 
     @staticmethod
     def _as_spec_rows(token_ids: torch.Tensor, num_rows: int, width: int) -> torch.Tensor:
@@ -2572,35 +2856,57 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         token ids.
         """
         prev_req_id_to_index = self.input_batch.prev_req_id_to_index or {}
-        num_spec = self.speculative_config.num_speculative_tokens
-        drafts = self._async_spec_draft_token_ids
-        first_dst, first_src, draft_dst, draft_src = [], [], [], []
-        for i, req_id in enumerate(req_ids):
-            prev_row = prev_req_id_to_index.get(req_id)
-            if prev_row is None:
-                continue
-            first_dst.append(i * num_tokens)
-            first_src.append(prev_row)
-            if drafts is not None:
-                for k in range(num_tokens_per_req[i] - 1):
-                    draft_dst.append(i * num_tokens + 1 + k)
-                    draft_src.append(prev_row * num_spec + k)
-        if not first_dst:
+        prev_rows = [prev_req_id_to_index.get(req_id, -1) for req_id in req_ids]
+        if not any(r >= 0 for r in prev_rows):
             return
         prev_token_ids = self.input_batch.prev_sampled_token_ids
         assert prev_token_ids is not None and self._async_spec_prev_num_valid is not None
-        last_valid = prev_token_ids.gather(1, (self._async_spec_prev_num_valid - 1).clamp(min=0).to(torch.long).view(
-            -1, 1)).view(-1)
-        flat = token_ids.view(-1)
-        flat.index_copy_(
-            0, async_h2d_copy(first_dst, dtype=torch.long, device=self.device),
-            last_valid.index_select(0, async_h2d_copy(first_src, dtype=torch.long, device=self.device)).to(flat.dtype))
-        if draft_dst:
-            assert drafts is not None
-            flat.index_copy_(
-                0, async_h2d_copy(draft_dst, dtype=torch.long, device=self.device),
-                drafts.reshape(-1).index_select(0, async_h2d_copy(draft_src, dtype=torch.long,
-                                                                  device=self.device)).to(flat.dtype))
+        batch_size = token_ids.numel() // num_tokens
+        pad = batch_size - len(prev_rows)
+        nt_pad = batch_size - len(num_tokens_per_req)
+        nt_list = (list(num_tokens_per_req[:batch_size]) if nt_pad <= 0
+                   else list(num_tokens_per_req) + [0] * nt_pad)
+        scatter_meta = async_h2d_copy(
+            torch.tensor([prev_rows + [-1] * pad, nt_list], dtype=torch.int32),
+            device=self.device,
+        )
+        host_2d = token_ids.view(batch_size, num_tokens)
+        drafts = self._async_spec_draft_token_ids
+        if drafts is not None and (drafts.shape[0] == 0 or drafts.shape[1] < num_tokens - 1):
+            drafts = None
+        can_compile = bool(getattr(self, "_can_compile_prep_graph", lambda: False)()) and token_ids.device.type == "hpu"
+        if not can_compile:
+            out = _scatter_async_spec_tokens_impl(host_2d, scatter_meta[0], scatter_meta[1], prev_token_ids,
+                                                  self._async_spec_prev_num_valid, drafts)
+            token_ids.copy_(out.view(token_ids.shape))
+            return
+        graphs = self._scatter_async_spec_graphs
+        key = (
+            batch_size,
+            num_tokens,
+            host_2d.dtype,
+            tuple(prev_token_ids.shape),
+            tuple(self._async_spec_prev_num_valid.shape),
+            None if drafts is None else (tuple(drafts.shape), drafts.dtype),
+        )
+        fn = graphs.get(key)
+        if fn is None:
+            if drafts is None:
+                fn = torch.compile(
+                    lambda h2d, sm, pt, pnv: _scatter_async_spec_tokens_impl(h2d, sm[0], sm[1], pt, pnv, None),
+                    backend="hpu_backend",
+                    dynamic=False,
+                )
+            else:
+                fn = torch.compile(
+                    lambda h2d, sm, pt, pnv, dr: _scatter_async_spec_tokens_impl(h2d, sm[0], sm[1], pt, pnv, dr),
+                    backend="hpu_backend",
+                    dynamic=False,
+                )
+            graphs[key] = fn
+        out = (fn(host_2d, scatter_meta, prev_token_ids, self._async_spec_prev_num_valid) if drafts is None
+               else fn(host_2d, scatter_meta, prev_token_ids, self._async_spec_prev_num_valid, drafts))
+        token_ids.copy_(out.view(token_ids.shape))
 
     def create_lora_mask(self, input_tokens: torch.Tensor, lora_ids: list[int], is_prompt: bool):
         '''
@@ -3712,7 +4018,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                       force_non_contiguous=False,
                                       block_bucket_size=None,
                                       return_usage_recipe=False,
-                                      with_block_ends=False):
+                                      with_block_ends=False,
+                                      return_block_ends_base=False):
         """Build paged attention buffers for decode.
 
         block_bucket_size: fixed padded block count for the non-contiguous layout (the DFlash drafter picks
@@ -3727,6 +4034,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 to the end of that block (the usage of every block is that,
                 clamped to [0, block_size]). Lets the device shift a row's last
                 position (async speculative decoding).
+            return_block_ends_base: Also return the step-invariant (len(bt) - 1 - b) * block_size
+                per block for caching on device under async speculative decoding.
         """
         block_size = self.attn_block_size if block_size is None else block_size
         if isinstance(slot_mapping, np.ndarray):
@@ -3735,10 +4044,23 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             last_block_usage = [slot[0] % block_size + 1 for slot in slot_mapping]
         # numpy instead of Python lists: at c32 the padded lists hold thousands of entries per step
         block_list, block_groups, block_usage = flat_paged_blocks(block_tables, last_block_usage, block_size)
-        block_ends = (np.asarray(
-            [(len(bt) - 1 - b) * block_size + int(lbu) for bt, lbu in zip(block_tables, last_block_usage) if bt
-             for b in range(len(bt))],
-            dtype=np.int32) if with_block_ends else None)
+        if with_block_ends or return_block_ends_base:
+            lengths_i32 = np.fromiter(map(len, block_tables), np.int32, len(block_tables))
+            total_blks = int(lengths_i32.sum())
+            if total_blks > 0:
+                row_ends = np.cumsum(lengths_i32, dtype=np.int32)
+                block_ends_base_flat = (row_ends[block_groups] - 1 - np.arange(total_blks, dtype=np.int32)) * block_size
+                if with_block_ends:
+                    lbu_arr = np.asarray(last_block_usage[:len(block_tables)], np.int32)
+                    block_ends = block_ends_base_flat + lbu_arr[block_groups]
+                else:
+                    block_ends = None
+            else:
+                block_ends_base_flat = np.empty(0, dtype=np.int32)
+                block_ends = np.empty(0, dtype=np.int32) if with_block_ends else None
+        else:
+            block_ends_base_flat = None
+            block_ends = None
 
         block_bucket_size: int
         use_contiguous = self.use_contiguous_pa and not force_non_contiguous
@@ -3795,13 +4117,23 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 target = None
 
         if with_block_ends:
-            assert not return_usage_recipe
+            assert not return_usage_recipe and not return_block_ends_base
             assert block_ends is not None
             block_list, block_groups, block_usage, block_ends = pad_paged_blocks(
                 (block_list, block_groups, block_usage, block_ends), (self._PAD_BLOCK_ID, -1, 1, 1),
                 block_bucket_size, use_contiguous)
             return (torch.from_numpy(block_list), torch.from_numpy(block_groups),
                     torch.from_numpy(block_usage).to(self.model_config.dtype), torch.from_numpy(block_ends))
+        if return_block_ends_base:
+            assert return_usage_recipe and block_ends_base_flat is not None
+            block_list, block_groups, block_usage, block_ends_base = pad_paged_blocks(
+                (block_list, block_groups, block_usage, block_ends_base_flat), (self._PAD_BLOCK_ID, -1, 1, 0),
+                block_bucket_size, use_contiguous)
+            usage_recipe = (block_usage_flat, last_flat_indices, used, block_usage, use_contiguous, keep, target,
+                            total)
+            return (torch.from_numpy(block_list), torch.from_numpy(block_groups),
+                    torch.from_numpy(block_usage).to(self.model_config.dtype), usage_recipe,
+                    torch.from_numpy(block_ends_base))
         block_list, block_groups, block_usage = pad_paged_blocks((block_list, block_groups, block_usage),
                                                                  (self._PAD_BLOCK_ID, -1, 1), block_bucket_size,
                                                                  use_contiguous)
@@ -4470,10 +4802,21 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         defrag_active = bool(defrag is not None and defrag.enabled and defrag.fwd_mapping_table)
         decode_req_ids_tuple = (tuple(self.input_batch.req_ids[:num_decodes])
                                 if scheduler_output is not None and not self.warmup_mode else None)
-        can_use_pa_cache = (num_tokens == 1 and scheduler_output is not None and not self.batch_changed
+        can_use_pa_cache = (scheduler_output is not None and not self.batch_changed
                             and not self.warmup_mode and not defrag_active and self.dsa_index_topk is None
-                            and not self.model_has_chunked_attention and not self.use_async_spec_decode)
-        pa_cache_key = (decode_req_ids_tuple, padded_batch_size, tuple(num_blocks)) if can_use_pa_cache else None
+                            and not self.model_has_chunked_attention)
+        if num_tokens == 1:
+            row_num_blocks_key = tuple(num_blocks)
+        else:
+            row_num_blocks_list: list[int] = []
+            for i in range(num_decodes):
+                cl = int(context_lens[i])
+                nt_i = num_tokens_per_req[i]
+                for j in range(num_tokens):
+                    row_num_blocks_list.append((cl + j) // decode_block_size + 1 if j < nt_i else 1)
+            row_num_blocks_key = tuple(row_num_blocks_list)
+        pa_cache_key = ((decode_req_ids_tuple, padded_batch_size, num_tokens, row_num_blocks_key)
+                        if can_use_pa_cache else None)
         pa_cache_hit = bool(pa_cache_key is not None and self._decode_pa_cache_key == pa_cache_key
                             and self._decode_pa_cache is not None)
 
@@ -4581,8 +4924,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         slot_mapping = slot_mapping[:padded_batch_size]
         # decode_block_size is attn_block_size, so the pad row (kernel-block units, see attn_pad_ids) is exactly
         # decode_block_size slots starting at _PAD_SLOT_ID: cycling over it keeps padding tokens in the pad row.
-        dummy_slots = pad_slot_cycle(self._PAD_SLOT_ID, decode_block_size)
-        slot_mapping[num_decodes:].apply_(lambda _, ds=dummy_slots: next(ds))
+        num_pad_rows = padded_batch_size - num_decodes
+        n_pad_fill = num_pad_rows * num_tokens
+        if num_pad_rows > 0:
+            slot_mapping[num_decodes:] = (
+                self._PAD_SLOT_ID + torch.arange(n_pad_fill, dtype=slot_mapping.dtype) % decode_block_size
+            ).view(num_pad_rows, num_tokens)
         if num_tokens > 1:
             # Padded tokens of requests with fewer drafts than the others got
             # position 0 from pad_sequence; writing their KV there would clobber
@@ -4590,9 +4937,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             pad_tokens = torch.arange(num_tokens)[None, :] >= torch.tensor(num_tokens_per_req[:num_decodes])[:, None]
             num_pad_tokens = int(pad_tokens.sum())
             if num_pad_tokens:
-                slot_mapping[:num_decodes][pad_tokens] = torch.tensor(
-                    [next(dummy_slots) for _ in range(num_pad_tokens)], dtype=slot_mapping.dtype)
+                slot_mapping[:num_decodes][pad_tokens] = (
+                    self._PAD_SLOT_ID +
+                    torch.arange(n_pad_fill, n_pad_fill + num_pad_tokens, dtype=slot_mapping.dtype) % decode_block_size
+                )
 
+        use_spec_decode = (scheduler_output is not None and len(scheduler_output.scheduled_spec_decode_tokens) > 0)
         # Async scheduling with speculative decoding: the positions above count
         # all drafts of the previous step as accepted, while delta of them (per
         # request, on the device, see _async_spec_shift) were rejected. The
@@ -4601,26 +4951,48 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         async_spec_shift = self._async_spec_shift_active(scheduler_output)
         # This step's delta, for _copy_mamba_spec_boundary_states_async (None: exact counts).
         self._async_spec_delta = None
+        use_fused_async_gdn_prep = (
+            async_spec_shift and num_tokens > 1 and use_spec_decode
+            and self.num_mamba_like_layers > 0 and self._use_compact_gdn_spec()
+            and not self.use_prefix_caching and not self._mamba_spec_decode
+            and not self.use_async_spec and token_ids is not None
+            and self._async_spec_prev_num_valid is not None
+            and self._async_spec_prev_num_valid.shape[0] > 0
+            and self.input_batch.prev_sampled_token_ids is not None
+            and self.input_batch.prev_sampled_token_ids.shape[0] > 0
+            and self.input_batch.prev_sampled_token_ids.shape[1] > 0
+            and self._async_spec_draft_token_ids is not None
+            and self._async_spec_draft_token_ids.shape[0] > 0
+            and self._async_spec_draft_token_ids.shape[1] >= num_tokens - 1
+        )
         if async_spec_shift:
             if self.interleaved_sliding_window or self.model_has_chunked_attention:
                 raise NotImplementedError("Async speculative decoding supports neither sliding window "
                                           "nor chunked attention.")
-            delta, num_valid_prev, resume_valid_prev = self._async_spec_shift(self.input_batch.req_ids[:num_decodes],
-                                                                              padded_batch_size)
-            self._async_spec_delta = delta
-            delta_rows = delta.view(-1, 1).expand(-1, num_tokens).reshape(-1)
             real_tokens = torch.zeros((padded_batch_size, num_tokens), dtype=torch.bool)
             real_tokens[:num_decodes] = (torch.arange(num_tokens)[None, :]
                                          < torch.tensor(num_tokens_per_req[:num_decodes])[:, None])
             slot_variants = [slot_mapping] + [
-                self._shifted_slot_mapping(slot_mapping, padded_index, real_tokens, block_table_cpu_tensor, num_decodes,
-                                           shift, decode_block_size)
+                self._shifted_slot_mapping(slot_mapping,
+                                           padded_index,
+                                           real_tokens,
+                                           block_table_cpu_tensor,
+                                           num_decodes,
+                                           shift,
+                                           decode_block_size,
+                                           defrag_active=defrag_active)
                 for shift in range(1, self.speculative_config.num_speculative_tokens + 1)
             ]
+            if not use_fused_async_gdn_prep:
+                delta, num_valid_prev, resume_valid_prev = self._async_spec_shift(self.input_batch.req_ids[:num_decodes],
+                                                                                  padded_batch_size)
+                self._async_spec_delta = delta
+                delta_rows = delta.view(-1, 1).expand(-1, num_tokens).reshape(-1)
 
         #####################################
         # NOTE(Chendi): Since we can't actually do num_tokens = 2,
         # convert to [batch_size * num_tokens, 1]
+        host_token_ids_2d = token_ids
         if num_tokens > 1:
             if token_ids is not None:
                 token_ids = token_ids.view(-1, 1)
@@ -4629,8 +5001,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             positions = padded_index.view(1, -1).expand(3, -1) if self.uses_mrope else padded_index.view(-1, 1)
             slot_mapping = slot_mapping.view(-1, 1)
 
-        use_spec_decode = (scheduler_output is not None and len(scheduler_output.scheduled_spec_decode_tokens) > 0)
-        if num_tokens == 1 and not use_spec_decode:
+        if (num_tokens == 1 and not use_spec_decode) or use_spec_decode:
             logits_indices = None
         else:
             logits_indices = torch.zeros(padded_batch_size, dtype=torch.int32, device='cpu')
@@ -4644,22 +5015,123 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             query_start_loc_np[1:num_decodes + 1] = np.array(query_start_loc_list)
             logits_indices[:num_decodes] = query_start_loc_cpu[1:num_decodes + 1] - 1
 
-        positions_device = async_h2d_copy(positions, device=self.device)
-        if async_spec_shift:
-            # The padded rows of a request are at position 0 (pad_sequence above),
-            # so its delta would move them below 0, out of the RoPE table.
-            delta_pos = delta_rows.view(1, -1) if self.uses_mrope else delta_rows.view(-1, 1)
-            positions_device = (positions_device - delta_pos.to(positions_device.dtype)).clamp(min=0)
-        last_block_usage_np = (block_offsets[:num_decodes, 0].numpy() + 1) if num_tokens == 1 else None
+        spec_static = None
+        if use_fused_async_gdn_prep:
+            assert self._async_spec_prev_num_drafts is not None and self._async_spec_prev_num_valid is not None
+            assert self.input_batch.prev_sampled_token_ids is not None and self._async_spec_draft_token_ids is not None
+            assert host_token_ids_2d is not None
+            assert self._PAD_SLOT_ID + decode_block_size < 2**31
+
+            gdn_store_key = ((decode_req_ids_tuple, padded_batch_size, "gdn_spec_store")
+                             if scheduler_output is not None and not self.warmup_mode and not defrag_active else None)
+            store_indices_tensor = (self._decode_mamba_state_cache.get(gdn_store_key)
+                                    if gdn_store_key is not None and not self.batch_changed else None)
+            if store_indices_tensor is None:
+                req_indices_gdn = list(range(num_decodes))
+                zeros_gdn = [0] * num_decodes
+                store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices_gdn,
+                                                                        zeros_gdn,
+                                                                        padded_batch_size,
+                                                                        gdn_rows=zeros_gdn)
+                store_indices_tensor = async_h2d_copy(store_state_indices_cpu, device=self.device)
+                if gdn_store_key is not None:
+                    self._decode_mamba_state_cache[gdn_store_key] = store_indices_tensor
+
+            spec_static = self._get_spec_decode_static_buffers(scheduler_output, padded_batch_size, num_tokens)
+            (_, _, _, _, _, _, target_logits_indices_plus1_device, _) = spec_static
+
+            prev_req_id_to_index = self.input_batch.prev_req_id_to_index or {}
+            req_ids_dec = self.input_batch.req_ids[:num_decodes]
+            prev_rows = [prev_req_id_to_index.get(rid, -1) for rid in req_ids_dec]
+            prev_num_drafts = [int(self._async_spec_prev_num_drafts[r]) if r >= 0 else 0 for r in prev_rows]
+            host_num_valid = [self._gdn_num_accepted.get(rid, self._gdn_rows_per_req) for rid in req_ids_dec]
+            pad_b = padded_batch_size - num_decodes
+            total_seq_lens_list = total_seq_lens_per_req.tolist() + [0] * pad_b
+            meta_t = async_h2d_copy(
+                torch.tensor(
+                    [
+                        prev_rows + [-1] * pad_b,
+                        prev_num_drafts + [0] * pad_b,
+                        host_num_valid + [1] * pad_b,
+                        num_tokens_per_req,
+                        total_seq_lens_list,
+                    ],
+                    dtype=torch.int32,
+                ),
+                device=self.device,
+            )
+            positions_in_device = async_h2d_copy(positions, device=self.device)
+            slot_variants_device = async_h2d_copy(
+                torch.stack(slot_variants).view(len(slot_variants), -1).to(torch.int32),
+                device=self.device,
+            )
+            host_token_ids_device = async_h2d_copy(host_token_ids_2d, device=self.device)
+            (
+                delta,
+                delta_rows,
+                resume_valid_prev,
+                positions_device,
+                slot_mapping_device,
+                token_ids_device,
+                fused_draft_token_ids,
+                load_indices_tensor,
+                decode_total_seq_lens_tensor,
+            ) = self._run_fused_async_spec_gdn_prep(
+                meta_t,
+                self._async_spec_prev_num_valid,
+                self.input_batch.prev_sampled_token_ids,
+                self._async_spec_draft_token_ids,
+                host_token_ids_device,
+                positions_in_device,
+                slot_variants_device,
+                store_indices_tensor,
+                target_logits_indices_plus1_device,
+                slot_mapping_dtype(),
+            )
+            self._async_spec_delta = delta
+        else:
+            positions_device = async_h2d_copy(positions, device=self.device)
+            if async_spec_shift:
+                # The padded rows of a request are at position 0 (pad_sequence above),
+                # so its delta would move them below 0, out of the RoPE table.
+                delta_pos = delta_rows.view(1, -1) if self.uses_mrope else delta_rows.view(-1, 1)
+                positions_device = (positions_device - delta_pos.to(positions_device.dtype)).clamp(min=0)
+
+        if num_tokens == 1:
+            last_block_usage_np = (block_offsets[:num_decodes, 0].numpy() + 1).astype(np.int32, copy=False)
+        else:
+            last_block_usage_np = (slot_mapping[:num_decodes * num_tokens, 0].numpy() % decode_block_size + 1).astype(
+                np.int32, copy=False)
+
+        can_save_pa_cache = (scheduler_output is not None and not self.warmup_mode
+                             and not defrag_active and self.dsa_index_topk is None
+                             and not self.model_has_chunked_attention)
+        last_block_usage_device = None
+        if async_spec_shift and (pa_cache_hit or (can_save_pa_cache and self.use_async_spec_decode)):
+            total_rows = padded_batch_size * num_tokens
+            if last_block_usage_np.size == total_rows:
+                lbu_pad_np = last_block_usage_np
+            else:
+                lbu_pad_np = np.zeros(total_rows, dtype=np.int32)
+                lbu_pad_np[:last_block_usage_np.size] = last_block_usage_np
+            last_block_usage_device = async_h2d_copy(torch.from_numpy(lbu_pad_np), device=self.device)
+
         block_ends: list[torch.Tensor] = []
         if pa_cache_hit:
             pa_cache = self._decode_pa_cache
-            assert pa_cache is not None and last_block_usage_np is not None
+            assert pa_cache is not None
             block_list_device = pa_cache['block_list_device']
-            block_groups_device = pa_cache['block_groups_device']
+            block_groups_base_device = pa_cache['block_groups_device']
             block_logical_idx_device = pa_cache.get('block_logical_idx_device')
-            block_usage = self._update_paged_attn_usage(pa_cache['usage_recipe'], last_block_usage_np)
-            block_usage_device = async_h2d_copy(block_usage, device=self.device)
+            if async_spec_shift:
+                assert last_block_usage_device is not None
+                block_usage_device, block_groups_device = self._shift_pa_buffers_from_base(
+                    pa_cache['block_ends_base_device'], block_groups_base_device, last_block_usage_device,
+                    delta_rows, decode_block_size)
+            else:
+                block_groups_device = block_groups_base_device
+                block_usage = self._update_paged_attn_usage(pa_cache['usage_recipe'], last_block_usage_np)
+                block_usage_device = async_h2d_copy(block_usage, device=self.device)
             if self.interleaved_sliding_window:
                 window_block_list_device = pa_cache['window_block_list_device']
                 window_block_groups_device = pa_cache['window_block_groups_device']
@@ -4675,13 +5147,21 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             indexer_block_index = None
         else:
             block_tables_list = self._resolve_all_blocks(block_tables_list)
-            slot_mapping_arg = last_block_usage_np if last_block_usage_np is not None else slot_mapping.tolist()
-            can_save_pa_cache = (num_tokens == 1 and scheduler_output is not None and not self.warmup_mode
-                                 and not defrag_active and self.dsa_index_topk is None
-                                 and not self.model_has_chunked_attention and not self.use_async_spec_decode)
+            slot_mapping_arg = last_block_usage_np
 
             # CONTEXT_LENS [batch_size]
-            if can_save_pa_cache:
+            block_ends_base_cpu = None
+            if can_save_pa_cache and self.use_async_spec_decode:
+                block_list, block_groups, block_usage, usage_recipe, block_ends_base_cpu = \
+                    self.get_habana_paged_attn_buffers(
+                        block_tables_list,
+                        slot_mapping_arg,
+                        padded_batch_size * num_tokens,
+                        block_size=decode_block_size,
+                        return_usage_recipe=True,
+                        return_block_ends_base=True,
+                    )
+            elif can_save_pa_cache:
                 block_list, block_groups, block_usage, usage_recipe = \
                     self.get_habana_paged_attn_buffers(
                         block_tables_list,
@@ -4756,12 +5236,21 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         block_size=decode_block_size)
 
             block_list_device = async_h2d_copy(block_list, device=self.device)
-            block_usage_device = async_h2d_copy(block_usage, device=self.device)
-            block_groups_device = async_h2d_copy(block_groups, device=self.device)
-            if async_spec_shift:
-                block_usage_device, block_groups_device = self._shift_paged_attn_buffers(
-                    block_usage_device, block_groups_device, async_h2d_copy(block_ends[0], device=self.device),
-                    delta_rows, decode_block_size)
+            block_groups_base_device = async_h2d_copy(block_groups, device=self.device)
+            block_ends_base_device = (async_h2d_copy(block_ends_base_cpu, device=self.device)
+                                      if block_ends_base_cpu is not None else None)
+            if async_spec_shift and block_ends_base_device is not None:
+                assert last_block_usage_device is not None
+                block_usage_device, block_groups_device = self._shift_pa_buffers_from_base(
+                    block_ends_base_device, block_groups_base_device, last_block_usage_device, delta_rows,
+                    decode_block_size)
+            else:
+                block_usage_device = async_h2d_copy(block_usage, device=self.device)
+                block_groups_device = block_groups_base_device
+                if async_spec_shift:
+                    block_usage_device, block_groups_device = self._shift_paged_attn_buffers_compiled(
+                        block_usage_device, block_groups_device, async_h2d_copy(block_ends[0], device=self.device),
+                        delta_rows, decode_block_size)
             if self._needs_logical_block_order:
                 bt_lens = np.fromiter(map(len, block_tables_list), np.int32, len(block_tables_list))
                 bt_total = int(bt_lens.sum())
@@ -4787,10 +5276,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 chunked_block_groups, device=self.device) if self.model_has_chunked_attention else None
 
             if can_save_pa_cache:
-                self._decode_pa_cache_key = (decode_req_ids_tuple, padded_batch_size, tuple(num_blocks))
+                self._decode_pa_cache_key = (decode_req_ids_tuple, padded_batch_size, num_tokens, row_num_blocks_key)
                 self._decode_pa_cache = {
                     'block_list_device': block_list_device,
-                    'block_groups_device': block_groups_device,
+                    'block_groups_device': block_groups_base_device,
+                    'block_ends_base_device': block_ends_base_device,
                     'block_logical_idx_device': block_logical_idx_device,
                     'usage_recipe': usage_recipe,
                     'window_block_list_device': window_block_list_device,
@@ -4798,7 +5288,29 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     'window_usage_recipe': window_usage_recipe,
                 }
 
-        if self.num_mamba_like_layers > 0:
+        if use_fused_async_gdn_prep:
+            direct_gdn_state = False
+            gdn_num_accepted = resume_valid_prev
+            mamba_spec_load_indices = mamba_spec_store_indices = mamba_spec_conv_offsets = None
+            seq_key = (num_decodes, padded_batch_size, num_tokens, tuple(num_tokens_per_req[:num_decodes]), False)
+            cached_seq = self._decode_mamba_seq_cache.get(seq_key)
+            if cached_seq is None:
+                seq_lens_req_cpu = torch.tensor(num_tokens_per_req,
+                                                dtype=torch.int32,
+                                                device='cpu',
+                                                pin_memory=self.pin_memory)
+                query_start_loc_p_cpu = torch.zeros(len(seq_lens_req_cpu) + 1,
+                                                    dtype=torch.int32,
+                                                    device='cpu',
+                                                    pin_memory=self.pin_memory)
+                query_start_loc_p_cpu[1:] = torch.cumsum(seq_lens_req_cpu, dim=0)
+                seq_lens_cpu = torch.ones(padded_batch_size * num_tokens, dtype=torch.int32)
+                seq_lens_tensor = async_h2d_copy(seq_lens_cpu, device=self.device)
+                query_start_loc_p = async_h2d_copy(query_start_loc_p_cpu, dtype=torch.int32)
+                self._decode_mamba_seq_cache[seq_key] = (seq_lens_tensor, query_start_loc_p)
+            else:
+                seq_lens_tensor, query_start_loc_p = cached_seq
+        elif self.num_mamba_like_layers > 0:
             gdn_num_accepted_cpu = None
             req_indices = list(range(num_decodes))
             spec_window_cols = None
@@ -4928,29 +5440,36 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 else:
                     seq_lens_tensor, query_start_loc_p = cached_seq
             else:
-                seq_lens_req_cpu = torch.tensor(num_tokens_per_req,
-                                                dtype=torch.int32,
-                                                device='cpu',
-                                                pin_memory=self.pin_memory)
-                query_start_loc_p_cpu = torch.zeros(len(seq_lens_req_cpu) + 1,
+                seq_key = (num_decodes, padded_batch_size, num_tokens, tuple(num_tokens_per_req[:num_decodes]),
+                           self._mamba_spec_decode)
+                cached_seq = self._decode_mamba_seq_cache.get(seq_key)
+                if cached_seq is None:
+                    seq_lens_req_cpu = torch.tensor(num_tokens_per_req,
                                                     dtype=torch.int32,
                                                     device='cpu',
                                                     pin_memory=self.pin_memory)
-                query_start_loc_p_cpu[1:] = torch.cumsum(seq_lens_req_cpu.clone().to(dtype=torch.int32), dim=0)
-                if self._mamba_spec_decode:
-                    # Attention infers the batch of flattened queries from
-                    # seq_lens_tensor, and with spec decode every token is its own
-                    # decode row (1 for a real token, 0 for padding).
-                    seq_lens_cpu = (torch.arange(num_tokens)[None, :]
-                                    < torch.tensor(num_tokens_per_req)[:, None]).to(torch.int32).flatten()
-                    if self.pin_memory:
-                        seq_lens_cpu = seq_lens_cpu.pin_memory()
+                    query_start_loc_p_cpu = torch.zeros(len(seq_lens_req_cpu) + 1,
+                                                        dtype=torch.int32,
+                                                        device='cpu',
+                                                        pin_memory=self.pin_memory)
+                    query_start_loc_p_cpu[1:] = torch.cumsum(seq_lens_req_cpu.clone().to(dtype=torch.int32), dim=0)
+                    if self._mamba_spec_decode:
+                        # Attention infers the batch of flattened queries from
+                        # seq_lens_tensor, and with spec decode every token is its own
+                        # decode row (1 for a real token, 0 for padding).
+                        seq_lens_cpu = (torch.arange(num_tokens)[None, :]
+                                        < torch.tensor(num_tokens_per_req)[:, None]).to(torch.int32).flatten()
+                        if self.pin_memory:
+                            seq_lens_cpu = seq_lens_cpu.pin_memory()
+                    else:
+                        # Spec verify: attention runs on the [bs * (1 + k), 1] virtual batch and takes its batch size
+                        # from seq_lens_tensor; the GDN verify path does not use it.
+                        seq_lens_cpu = torch.ones(padded_batch_size * num_tokens, dtype=torch.int32)
+                    seq_lens_tensor = async_h2d_copy(seq_lens_cpu, device=self.device)
+                    query_start_loc_p = async_h2d_copy(query_start_loc_p_cpu, dtype=torch.int32)
+                    self._decode_mamba_seq_cache[seq_key] = (seq_lens_tensor, query_start_loc_p)
                 else:
-                    # Spec verify: attention runs on the [bs * (1 + k), 1] virtual batch and takes its batch size
-                    # from seq_lens_tensor; the GDN verify path does not use it.
-                    seq_lens_cpu = torch.ones(padded_batch_size * num_tokens, dtype=torch.int32)
-                seq_lens_tensor = async_h2d_copy(seq_lens_cpu, device=self.device)
-                query_start_loc_p = async_h2d_copy(query_start_loc_p_cpu, dtype=torch.int32)
+                    seq_lens_tensor, query_start_loc_p = cached_seq
 
             if async_spec_shift and num_tokens > 1 and self._use_compact_gdn_spec():
                 gdn_num_accepted = resume_valid_prev
@@ -4979,94 +5498,122 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             gdn_num_accepted = None
             mamba_spec_load_indices = mamba_spec_store_indices = mamba_spec_conv_offsets = None
 
-        # CPU<>HPU sync *should not* happen here.
-        slot_mapping_device = async_h2d_copy(slot_mapping.to(slot_mapping_dtype()), device=self.device)
-        if async_spec_shift:
-            # Gaudi has no int64 gather; slots fit in int32.
-            slot_variants_cpu = torch.stack(slot_variants)
-            assert int(slot_variants_cpu.max()) < 2**31
-            slot_variants_device = async_h2d_copy(slot_variants_cpu.to(torch.int32), device=self.device)
-            slot_mapping_device = slot_variants_device.view(len(slot_variants), -1).gather(
-                0,
-                delta_rows.to(torch.long).view(1, -1)).view(slot_mapping_device.shape).to(slot_mapping_device.dtype)
-
-        if can_fast_async_tokens:
-            token_ids_device = self._get_decode_token_ids_hpu_buf(padded_batch_size)
-            token_ids_device[:num_decodes].copy_(self.input_batch.prev_sampled_token_ids[:num_decodes].view(-1, 1))
+        if use_fused_async_gdn_prep:
+            assert spec_static is not None
+            (num_draft_tokens_list, cu_num_draft_tokens, cu_num_sampled_tokens, logits_indices_cpu,
+             logits_indices_device, target_logits_indices_device, _, bonus_logits_indices_device) = spec_static
+            spec_decode_metadata = SpecDecodeMetadata(
+                draft_token_ids=fused_draft_token_ids,
+                num_draft_tokens=num_draft_tokens_list,
+                cu_num_draft_tokens=cu_num_draft_tokens,
+                cu_num_sampled_tokens=cu_num_sampled_tokens,
+                target_logits_indices=target_logits_indices_device,
+                bonus_logits_indices=bonus_logits_indices_device,
+                logits_indices=logits_indices_cpu,
+            )
         else:
-            assert token_ids is not None
-            if self.use_async_spec:
-                token_ids.clamp_(min=0)  # draft placeholders (-1) not covered by a proposal
-            token_ids_device = async_h2d_copy(token_ids, device=self.device)
-            # when DP also enabled, some DP ranks will exeucte dummy run with empty
-            # SchedulerOutput, in this case we need skip the prepare_input_ids
-            if self.use_async_spec and self._async_spec_drafts is not None and num_tokens > 1:
-                # Async spec: the bonus tokens are exact on the host; the drafts (placeholders there) come from the
-                # drafter that ran at the start of this step.
-                token_ids_device.view(padded_batch_size, num_tokens)[:num_decodes, 1:] = \
-                    self._async_spec_drafts[:num_decodes, :num_tokens - 1].to(token_ids_device.dtype)
-            elif self.use_async_spec_decode and scheduler_output is not None:
-                if num_tokens > 1:
-                    token_ids_device = token_ids_device.view(-1, 1)
-                self._scatter_async_spec_input_ids(token_ids_device, self.input_batch.req_ids[:num_decodes], num_tokens,
-                                                   num_tokens_per_req)
-            elif self.use_async_scheduling and not self.use_async_spec and scheduler_output is not None:
-                # _prepare_input_ids only writes the rows of requests that were in
-                # the previous step, so seed the decode rows with the host-side
-                # input ids first. Otherwise a decode request that was not in the
-                # previous step reads a stale token from input_ids_hpu.
+            # CPU<>HPU sync *should not* happen here.
+            if async_spec_shift:
+                # Gaudi has no int64 gather; slots fit in int32.
+                assert self._PAD_SLOT_ID + decode_block_size < 2**31
+                slot_variants_cpu = torch.stack(slot_variants)
+                slot_variants_device = async_h2d_copy(slot_variants_cpu.to(torch.int32), device=self.device)
+                slot_mapping_device = slot_variants_device.view(len(slot_variants), -1).gather(
+                    0,
+                    delta_rows.clamp(min=0, max=len(slot_variants) - 1).to(torch.long).view(1, -1)).view(
+                        slot_mapping.shape).to(slot_mapping_dtype())
+            else:
+                slot_mapping_device = async_h2d_copy(slot_mapping.to(slot_mapping_dtype()), device=self.device)
+
+            if can_fast_async_tokens:
+                token_ids_device = self._get_decode_token_ids_hpu_buf(padded_batch_size)
+                token_ids_device[:num_decodes].copy_(self.input_batch.prev_sampled_token_ids[:num_decodes].view(-1, 1))
+            else:
+                assert token_ids is not None
+                if self.use_async_spec:
+                    token_ids.clamp_(min=0)  # draft placeholders (-1) not covered by a proposal
+                token_ids_device = async_h2d_copy(token_ids, device=self.device)
+                # when DP also enabled, some DP ranks will exeucte dummy run with empty
+                # SchedulerOutput, in this case we need skip the prepare_input_ids
+                if self.use_async_spec and self._async_spec_drafts is not None and num_tokens > 1:
+                    # Async spec: the bonus tokens are exact on the host; the drafts (placeholders there) come from the
+                    # drafter that ran at the start of this step.
+                    token_ids_device.view(padded_batch_size, num_tokens)[:num_decodes, 1:] = \
+                        self._async_spec_drafts[:num_decodes, :num_tokens - 1].to(token_ids_device.dtype)
+                elif self.use_async_spec_decode and scheduler_output is not None:
+                    if num_tokens > 1:
+                        token_ids_device = token_ids_device.view(-1, 1)
+                    self._scatter_async_spec_input_ids(token_ids_device, self.input_batch.req_ids[:num_decodes],
+                                                       num_tokens, num_tokens_per_req)
+                elif self.use_async_scheduling and not self.use_async_spec and scheduler_output is not None:
+                    # _prepare_input_ids only writes the rows of requests that were in
+                    # the previous step, so seed the decode rows with the host-side
+                    # input ids first. Otherwise a decode request that was not in the
+                    # previous step reads a stale token from input_ids_hpu.
+                    if num_tokens == 1:
+                        self.input_ids_hpu[:num_decodes].copy_(token_ids_device[:num_decodes].view(-1))
+                    else:
+                        self.input_ids_hpu[:total_num_scheduled_tokens].copy_(
+                            async_h2d_copy(self.input_ids_cpu[:total_num_scheduled_tokens], device=self.device))
+                    copied_direct = self._prepare_input_ids(scheduler_output,
+                                                            dest_token_ids=token_ids_device if num_tokens == 1 else None)
+                    if num_tokens == 1:
+                        if not copied_direct:
+                            token_ids_device[:num_decodes] = self.input_ids_hpu[:num_decodes].view(-1, 1)
+                    else:
+                        token_ids_split_tensors = torch.split(self.input_ids_hpu[:total_num_scheduled_tokens],
+                                                              num_tokens_per_req[:num_decodes])
+                        # token_ids was already reshaped to [padded_batch*num_tokens, 1]
+                        # (via view(-1,1) in the CPU prepare path above) before the
+                        # async_h2d_copy, so token_ids_device has the same flat shape.
+                        # Index [:num_decodes*num_tokens] to write all rows for the
+                        # decode region (not just the first num_decodes rows).
+                        token_ids_device[:num_decodes * num_tokens] = \
+                            pad_sequence(list(token_ids_split_tensors),
+                                            batch_first=True,
+                                            padding_value=0)[:num_decodes].view(-1, 1)
+
+                    #####################################
+                    # NOTE(Chendi): Since we can't actually do num_tokens = 2,
+                    # convert to [batch_size * num_tokens, 1]
+                    if num_tokens > 1:
+                        token_ids_device = token_ids_device.view(-1, 1)
+
+            # call prepare_spec_decode_inputs to get the logits indices and
+            if use_spec_decode and scheduler_output is not None:
+                (num_draft_tokens_list, cu_num_draft_tokens, cu_num_sampled_tokens, logits_indices_cpu,
+                 logits_indices_device, target_logits_indices_device, target_logits_indices_plus1_device,
+                 bonus_logits_indices_device) = self._get_spec_decode_static_buffers(
+                     scheduler_output, padded_batch_size, num_tokens)
+                draft_token_ids = token_ids_device.index_select(0, target_logits_indices_plus1_device)
+                spec_decode_metadata = SpecDecodeMetadata(
+                    draft_token_ids=draft_token_ids,
+                    num_draft_tokens=num_draft_tokens_list,
+                    cu_num_draft_tokens=cu_num_draft_tokens,
+                    cu_num_sampled_tokens=cu_num_sampled_tokens,
+                    target_logits_indices=target_logits_indices_device,
+                    bonus_logits_indices=bonus_logits_indices_device,
+                    logits_indices=logits_indices_cpu,
+                )
+            else:
+                spec_decode_metadata = None
                 if num_tokens == 1:
-                    self.input_ids_hpu[:num_decodes].copy_(token_ids_device[:num_decodes].view(-1))
+                    logits_indices_device = None
                 else:
-                    self.input_ids_hpu[:total_num_scheduled_tokens].copy_(
-                        async_h2d_copy(self.input_ids_cpu[:total_num_scheduled_tokens], device=self.device))
-                copied_direct = self._prepare_input_ids(scheduler_output,
-                                                        dest_token_ids=token_ids_device if num_tokens == 1 else None)
-                if num_tokens == 1:
-                    if not copied_direct:
-                        token_ids_device[:num_decodes] = self.input_ids_hpu[:num_decodes].view(-1, 1)
-                else:
-                    token_ids_split_tensors = torch.split(self.input_ids_hpu[:total_num_scheduled_tokens],
-                                                          num_tokens_per_req[:num_decodes])
-                    # token_ids was already reshaped to [padded_batch*num_tokens, 1]
-                    # (via view(-1,1) in the CPU prepare path above) before the
-                    # async_h2d_copy, so token_ids_device has the same flat shape.
-                    # Index [:num_decodes*num_tokens] to write all rows for the
-                    # decode region (not just the first num_decodes rows).
-                    token_ids_device[:num_decodes * num_tokens] = \
-                        pad_sequence(list(token_ids_split_tensors),
-                                        batch_first=True,
-                                        padding_value=0)[:num_decodes].view(-1, 1)
+                    logits_indices_device = async_h2d_copy(logits_indices, device=self.device)
 
-                #####################################
-                # NOTE(Chendi): Since we can't actually do num_tokens = 2,
-                # convert to [batch_size * num_tokens, 1]
-                if num_tokens > 1:
-                    token_ids_device = token_ids_device.view(-1, 1)
-
-        # call prepare_spec_decode_inputs to get the logits indices and
-        if use_spec_decode and scheduler_output is not None:
-            logits_indices, spec_decode_metadata = self._prepare_spec_decode_inputs(scheduler_output, logits_indices,
-                                                                                    token_ids_device, num_tokens)
-        else:
-            spec_decode_metadata = None
-        if num_tokens == 1 and spec_decode_metadata is None:
-            logits_indices_device = None
-        else:
-            logits_indices_device = async_h2d_copy(logits_indices, device=self.device)
-
-        decode_total_seq_lens_tensor = (
-            async_h2d_copy(
-                torch.from_numpy(
-                    np.pad(total_seq_lens_per_req, (0, padded_batch_size - num_decodes))
-                ),
-                device=self.device,
-            ) if load_indices_tensor is not None else None
-        )
-        if async_spec_shift and decode_total_seq_lens_tensor is not None:
             decode_total_seq_lens_tensor = (
-                decode_total_seq_lens_tensor - delta.to(decode_total_seq_lens_tensor.dtype)
-            ).clamp(min=0)
+                async_h2d_copy(
+                    torch.from_numpy(
+                        np.pad(total_seq_lens_per_req, (0, padded_batch_size - num_decodes))
+                    ),
+                    device=self.device,
+                ) if load_indices_tensor is not None else None
+            )
+            if async_spec_shift and decode_total_seq_lens_tensor is not None:
+                decode_total_seq_lens_tensor = (
+                    decode_total_seq_lens_tensor - delta.to(decode_total_seq_lens_tensor.dtype)
+                ).clamp(min=0)
 
         attn_metadata = HPUAttentionMetadataV1.make_decode_metadata(
             block_list=block_list_device,
@@ -5158,54 +5705,73 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         return cu_num_tokens, arange
 
+    def _get_spec_decode_static_buffers(self, scheduler_output, num_slots: int, max_num_sampled_tokens: int):
+        num_draft_tokens = np.zeros(num_slots, dtype=np.int32)
+        for req_id, draft_token_ids_in_req in scheduler_output.scheduled_spec_decode_tokens.items():
+            req_idx = self.input_batch.req_id_to_index[req_id]
+            if req_idx >= num_slots:
+                continue
+            num_draft_tokens[req_idx] = len(draft_token_ids_in_req)
+
+        num_draft_tokens_list = num_draft_tokens.tolist()
+        cache_key = (tuple(num_draft_tokens_list), max_num_sampled_tokens)
+        cached = self._spec_decode_inputs_cache.get(cache_key) if not self.warmup_mode else None
+        if cached is not None:
+            return cached
+
+        num_sampled_tokens = num_draft_tokens + 1
+        cu_num_sampled_tokens, _ = self._get_cumsum_and_arange(num_sampled_tokens, cumsum_dtype=np.int32)
+
+        # Each request owns max_num_sampled_tokens rows: its sampled rows first, then -1 padding (target
+        # rows exclude the bonus row, so they have one column less).
+        m = max_num_sampled_tokens
+        col = np.arange(m, dtype=np.int32)
+        rows = np.arange(len(num_sampled_tokens), dtype=np.int32)[:, None] * m + col
+        n = num_sampled_tokens[:, None]
+        logits_indices_np = np.where(col < n, rows, -1).astype(np.int32).ravel()
+        target_logits_indices_np = np.where(col[:-1] < n - 1, rows[:, :-1], -1).astype(np.int32).ravel()
+        bonus_logits_indices_np = (rows[:, 0] + num_sampled_tokens - 1).astype(np.int32)
+
+        cu_num_draft_tokens_np, _ = self._get_cumsum_and_arange(num_draft_tokens, cumsum_dtype=np.int32)
+
+        cu_num_draft_tokens = async_h2d_copy(torch.from_numpy(cu_num_draft_tokens_np), device=self.device)
+        cu_num_sampled_tokens = async_h2d_copy(torch.from_numpy(cu_num_sampled_tokens), device=self.device)
+        logits_indices_cpu = torch.from_numpy(logits_indices_np)
+        logits_indices_device = async_h2d_copy(logits_indices_cpu, device=self.device)
+        target_logits_indices_device = async_h2d_copy(torch.from_numpy(target_logits_indices_np), device=self.device)
+        target_logits_indices_plus1_device = async_h2d_copy(torch.from_numpy(target_logits_indices_np + 1),
+                                                            device=self.device)
+        bonus_logits_indices_device = async_h2d_copy(torch.from_numpy(bonus_logits_indices_np), device=self.device)
+
+        entry = (
+            num_draft_tokens_list,
+            cu_num_draft_tokens,
+            cu_num_sampled_tokens,
+            logits_indices_cpu,
+            logits_indices_device,
+            target_logits_indices_device,
+            target_logits_indices_plus1_device,
+            bonus_logits_indices_device,
+        )
+        if not self.warmup_mode:
+            if len(self._spec_decode_inputs_cache) >= 64:
+                self._spec_decode_inputs_cache.clear()
+            self._spec_decode_inputs_cache[cache_key] = entry
+        return entry
+
     def _prepare_spec_decode_inputs(self, scheduler_output, logits_indices, token_ids_device, max_num_sampled_tokens):
         use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
         if not use_spec_decode:
             spec_decode_metadata = None
         else:
-            # Get the number of draft tokens for each request.
-            # Iterate over the dictionary rather than all requests since not all
-            # requests have draft tokens.
-            num_draft_tokens = np.zeros(logits_indices.numel(), dtype=np.int32)
-            for req_id, draft_token_ids_in_req in (scheduler_output.scheduled_spec_decode_tokens.items()):
-                req_idx = self.input_batch.req_id_to_index[req_id]
-                if req_idx >= logits_indices.numel():
-                    continue
-                num_draft_tokens[req_idx] = len(draft_token_ids_in_req)
-
-            num_sampled_tokens = num_draft_tokens + 1
-
-            cu_num_sampled_tokens, arange = self._get_cumsum_and_arange(num_sampled_tokens, cumsum_dtype=np.int32)
-
-            # Each request owns max_num_sampled_tokens rows: its sampled rows first, then -1 padding (target
-            # rows exclude the bonus row, so they have one column less).
-            m = max_num_sampled_tokens
-            col = np.arange(m, dtype=np.int32)
-            rows = np.arange(len(num_sampled_tokens), dtype=np.int32)[:, None] * m + col
-            n = num_sampled_tokens[:, None]
-            logits_indices = np.where(col < n, rows, -1).astype(np.int32).ravel()
-            target_logits_indices = np.where(col[:-1] < n - 1, rows[:, :-1], -1).astype(np.int32).ravel()
-            bonus_logits_indices = (rows[:, 0] + num_sampled_tokens - 1).astype(np.int32)
-
-            cu_num_draft_tokens, arange = self._get_cumsum_and_arange(num_draft_tokens, cumsum_dtype=np.int32)
-
-            # TODO: Optimize the CPU -> GPU copy.
-            cu_num_draft_tokens = torch.from_numpy(cu_num_draft_tokens).to(self.device, non_blocking=True)
-            cu_num_sampled_tokens = torch.from_numpy(cu_num_sampled_tokens).to(self.device, non_blocking=True)
-
-            ##################################################
-            logits_indices = torch.from_numpy(logits_indices)
-            target_logits_indices_device = \
-                torch.from_numpy(target_logits_indices).to(
-                self.device, non_blocking=True)
-            bonus_logits_indices_device = \
-                torch.from_numpy(bonus_logits_indices).to(
-                self.device, non_blocking=True)
-            draft_token_ids = token_ids_device[target_logits_indices_device + 1]
-
+            (num_draft_tokens_list, cu_num_draft_tokens, cu_num_sampled_tokens, logits_indices, _,
+             target_logits_indices_device, target_logits_indices_plus1_device,
+             bonus_logits_indices_device) = self._get_spec_decode_static_buffers(
+                 scheduler_output, logits_indices.numel(), max_num_sampled_tokens)
+            draft_token_ids = token_ids_device.index_select(0, target_logits_indices_plus1_device)
             spec_decode_metadata = SpecDecodeMetadata(
                 draft_token_ids=draft_token_ids,
-                num_draft_tokens=num_draft_tokens.tolist(),
+                num_draft_tokens=num_draft_tokens_list,
                 cu_num_draft_tokens=cu_num_draft_tokens,
                 cu_num_sampled_tokens=cu_num_sampled_tokens,
                 target_logits_indices=target_logits_indices_device,
@@ -9693,24 +10259,34 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         decode_block_table = block_table_cpu_tensor[:num_decodes]
 
         common_attn_metadata = decode_data.attn_metadata
-        common_attn_metadata, hidden_states_indices, last_token_indices = \
-            self.drafter.prepare_inputs(common_attn_metadata,
-                                        decode_data.spec_decode_metadata,
-                                        decode_sampled_token_ids_tensor)
-
-        target_token_ids = decode_sampled_token_ids_tensor.reshape(-1, 1)[hidden_states_indices]
         position_ids = decode_data.position_ids
-        target_positions = (position_ids[:, hidden_states_indices]
-                            if self.uses_mrope and position_ids.dim() == 2 else position_ids[hidden_states_indices])
-
-        if self.use_aux_hidden_state_outputs and \
-                aux_hidden_states is not None:
-            target_hidden_states = torch.cat([h[hidden_states_indices] for h in aux_hidden_states], dim=-1)
+        if (not (self.use_aux_hidden_state_outputs and aux_hidden_states is not None)
+                and hasattr(self.drafter, "prepare_decode_inputs")):
+            (common_attn_metadata, target_token_ids, target_positions, target_hidden_states,
+             last_token_indices) = self.drafter.prepare_decode_inputs(common_attn_metadata,
+                                                                      decode_data.spec_decode_metadata,
+                                                                      decode_sampled_token_ids_tensor,
+                                                                      position_ids,
+                                                                      hidden_states,
+                                                                      uses_mrope=self.uses_mrope)
         else:
-            target_hidden_states = hidden_states[hidden_states_indices]
+            common_attn_metadata, hidden_states_indices, last_token_indices = \
+                self.drafter.prepare_inputs(common_attn_metadata,
+                                            decode_data.spec_decode_metadata,
+                                            decode_sampled_token_ids_tensor)
 
-        if target_hidden_states.dim() == 2:
-            target_hidden_states = target_hidden_states.unsqueeze(1)
+            target_token_ids = decode_sampled_token_ids_tensor.reshape(-1, 1)[hidden_states_indices]
+            target_positions = (position_ids[:, hidden_states_indices]
+                                if self.uses_mrope and position_ids.dim() == 2 else position_ids[hidden_states_indices])
+
+            if self.use_aux_hidden_state_outputs and \
+                    aux_hidden_states is not None:
+                target_hidden_states = torch.cat([h[hidden_states_indices] for h in aux_hidden_states], dim=-1)
+            else:
+                target_hidden_states = hidden_states[hidden_states_indices]
+
+            if target_hidden_states.dim() == 2:
+                target_hidden_states = target_hidden_states.unsqueeze(1)
         draft_token_ids = self.drafter.propose(target_token_ids, target_positions, target_hidden_states,
                                                last_token_indices, common_attn_metadata, decode_block_table, self)
 

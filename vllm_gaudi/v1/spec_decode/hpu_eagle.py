@@ -1,12 +1,52 @@
 # SPDX-License-Identifier: Apache-2.0
+import habana_frameworks.torch as htorch
 import torch
-from vllm_gaudi.utils import async_h2d_copy, slot_mapping_dtype
+from vllm_gaudi.utils import async_h2d_copy, is_fake_hpu, slot_mapping_dtype
 from vllm_gaudi.v1.attention.backends.hpu_attn import HPUAttentionMetadataV1
 from vllm_gaudi.v1.worker.kv_block_layout import pad_slot_cycle
 from vllm.model_executor.models.llama_eagle3 import Eagle3LlamaForCausalLM
 from vllm_gaudi.v1._vendored.sample.rejection_sampler import PLACEHOLDER_TOKEN_ID
 from vllm_gaudi.v1._vendored.spec_decode.eagle import EagleProposer
 from vllm_gaudi.v1._vendored.spec_decode.metadata import SpecDecodeMetadata
+
+
+def _prepare_eagle_indices_impl(sampled_token_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute valid verify-row indices and last-valid indices using pure int32 arithmetic."""
+    num_seqs, num_rows = sampled_token_ids.shape
+    device = sampled_token_ids.device
+    num_valid = (sampled_token_ids != PLACEHOLDER_TOKEN_ID).sum(dim=1, dtype=torch.int32).clamp(min=1, max=num_rows)
+    rows = torch.arange(num_rows, dtype=torch.int32, device=device).view(1, -1)
+    starts = torch.arange(num_seqs, dtype=torch.int32, device=device).view(-1, 1) * num_rows
+    valid_mask = (rows < num_valid.view(-1, 1)).to(torch.int32)
+    hidden_states_indices = (valid_mask * (starts + rows + 1) - 1).flatten().to(torch.long)
+    last_token_indices = (starts.view(-1) + num_valid - 1).to(torch.long)
+    return hidden_states_indices, last_token_indices
+
+
+def _prepare_eagle_decode_inputs_impl(
+    sampled_token_ids: torch.Tensor,
+    position_ids: torch.Tensor,
+    hidden_states: torch.Tensor,
+    mrope_2d: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused index derivation + gather for EAGLE/MTP decode proposal (pure int32, static shapes)."""
+    num_seqs, num_rows = sampled_token_ids.shape
+    total = num_seqs * num_rows
+    device = sampled_token_ids.device
+    num_valid = (sampled_token_ids != PLACEHOLDER_TOKEN_ID).sum(dim=1, dtype=torch.int32).clamp(min=1, max=num_rows)
+    rows = torch.arange(num_rows, dtype=torch.int32, device=device).view(1, -1)
+    starts = torch.arange(num_seqs, dtype=torch.int32, device=device).view(-1, 1) * num_rows
+    valid_mask = (rows < num_valid.view(-1, 1)).to(torch.int32)
+    # Invalid rows wrap to total - 1, matching negative index -1 in tensor indexing.
+    gather_idx = (valid_mask * (starts + rows) + (1 - valid_mask) * (total - 1)).flatten()
+    last_token_indices = (starts.view(-1) + num_valid - 1).to(torch.long)
+    target_token_ids = sampled_token_ids.reshape(-1, 1).index_select(0, gather_idx)
+    target_positions = (position_ids.index_select(1, gather_idx)
+                        if mrope_2d else position_ids.index_select(0, gather_idx))
+    target_hidden_states = hidden_states.index_select(0, gather_idx)
+    if target_hidden_states.dim() == 2:
+        target_hidden_states = target_hidden_states.unsqueeze(1)
+    return target_token_ids, target_positions, target_hidden_states, last_token_indices
 
 
 def _model_positions(positions: torch.Tensor, num_tokens: int, model_runner) -> torch.Tensor:
@@ -157,6 +197,14 @@ class HpuEagleProposer(EagleProposer):
         draft_token_ids = torch.stack(draft_token_ids_list, dim=1)
         return draft_token_ids
 
+    def _can_compile_prep(self, device: torch.device) -> bool:
+        if device.type != "hpu" or is_fake_hpu() or htorch.utils.internal.is_lazy():
+            return False
+        vllm_config = getattr(self, "vllm_config", None)
+        if vllm_config is not None and vllm_config.model_config.enforce_eager:
+            return False
+        return True
+
     def prepare_inputs(
         self,
         common_attn_metadata,
@@ -174,14 +222,78 @@ class HpuEagleProposer(EagleProposer):
         """
         assert spec_decode_metadata is not None
         num_seqs, num_rows = sampled_token_ids.shape
-        device = sampled_token_ids.device
-        num_valid = (sampled_token_ids != PLACEHOLDER_TOKEN_ID).sum(dim=1, dtype=torch.int32).clamp(min=1)
-        rows = torch.arange(num_rows, dtype=torch.int32, device=device).view(1, -1)
-        starts = torch.arange(num_seqs, dtype=torch.int32, device=device).view(-1, 1) * num_rows
-        hidden_states_indices = torch.where(rows < num_valid.view(-1, 1), starts + rows,
-                                            torch.full_like(rows, -1)).flatten().to(torch.long)
-        last_token_indices = (starts.view(-1) + num_valid - 1).to(torch.long)
+        if num_seqs == 0 or num_rows == 0 or not self._can_compile_prep(sampled_token_ids.device):
+            hidden_states_indices, last_token_indices = _prepare_eagle_indices_impl(sampled_token_ids)
+            return common_attn_metadata, hidden_states_indices, last_token_indices
+        cache = getattr(self, "_prepare_inputs_graphs", None)
+        if cache is None:
+            cache = {}
+            self._prepare_inputs_graphs = cache
+        key = (num_seqs, num_rows, sampled_token_ids.dtype)
+        fn = cache.get(key)
+        if fn is None:
+            fn = torch.compile(_prepare_eagle_indices_impl, backend="hpu_backend", dynamic=False)
+            cache[key] = fn
+        hidden_states_indices, last_token_indices = fn(sampled_token_ids)
         return common_attn_metadata, hidden_states_indices, last_token_indices
+
+    def prepare_decode_inputs(
+        self,
+        common_attn_metadata,
+        spec_decode_metadata: SpecDecodeMetadata,
+        sampled_token_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        uses_mrope: bool = False,
+    ):
+        """Fused compiled prepare_inputs + target token/position/hidden-state gather."""
+        assert spec_decode_metadata is not None
+        num_seqs, num_rows = sampled_token_ids.shape
+        total = num_seqs * num_rows
+        mrope_2d = bool(uses_mrope and position_ids.dim() == 2)
+        pos_len = position_ids.shape[1] if mrope_2d else position_ids.shape[0]
+        if num_seqs == 0 or num_rows == 0 or pos_len != total or hidden_states.shape[0] != total:
+            common_attn_metadata, hidden_states_indices, last_token_indices = self.prepare_inputs(
+                common_attn_metadata, spec_decode_metadata, sampled_token_ids)
+            target_token_ids = sampled_token_ids.reshape(-1, 1)[hidden_states_indices]
+            target_positions = (position_ids[:, hidden_states_indices]
+                                if mrope_2d else position_ids[hidden_states_indices])
+            target_hidden_states = hidden_states[hidden_states_indices]
+            if target_hidden_states.dim() == 2:
+                target_hidden_states = target_hidden_states.unsqueeze(1)
+            return (common_attn_metadata, target_token_ids, target_positions, target_hidden_states,
+                    last_token_indices)
+        if not self._can_compile_prep(sampled_token_ids.device):
+            target_token_ids, target_positions, target_hidden_states, last_token_indices = (
+                _prepare_eagle_decode_inputs_impl(sampled_token_ids, position_ids, hidden_states, mrope_2d))
+            return (common_attn_metadata, target_token_ids, target_positions, target_hidden_states,
+                    last_token_indices)
+        cache = getattr(self, "_prepare_decode_inputs_graphs", None)
+        if cache is None:
+            cache = {}
+            self._prepare_decode_inputs_graphs = cache
+        key = (
+            num_seqs,
+            num_rows,
+            sampled_token_ids.dtype,
+            tuple(position_ids.shape),
+            position_ids.dtype,
+            tuple(hidden_states.shape),
+            hidden_states.dtype,
+            mrope_2d,
+        )
+        fn = cache.get(key)
+        if fn is None:
+            fn = torch.compile(
+                lambda s, p, h, _m=mrope_2d: _prepare_eagle_decode_inputs_impl(s, p, h, _m),
+                backend="hpu_backend",
+                dynamic=False,
+            )
+            cache[key] = fn
+        target_token_ids, target_positions, target_hidden_states, last_token_indices = fn(
+            sampled_token_ids, position_ids, hidden_states)
+        return (common_attn_metadata, target_token_ids, target_positions, target_hidden_states,
+                last_token_indices)
 
     def prepare_attn_metadata(
             self,
