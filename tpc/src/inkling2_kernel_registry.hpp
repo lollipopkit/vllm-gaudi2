@@ -11,6 +11,7 @@
 #include "inkling2_moe_gaudi2.hpp"
 #include "inkling2_paged_attn_gaudi2.hpp"
 #include "inkling2_sconv_norm_gaudi2.hpp"
+#include "qwen4_moe_w4a8_gaudi2.hpp"
 
 #define GAUDI2_TPC_KERNELS(X)                   \
     X(GdnDecodeGaudi2)                          \
@@ -42,7 +43,9 @@
     X(Inkling2MoeGateGemvSplitkGaudi2)          \
     X(Inkling2MoeGroupExpertsGaudi2)            \
     X(Inkling2MoeW13GroupedGaudi2)              \
-    X(Inkling2MoeW2GroupedGaudi2)
+    X(Inkling2MoeW2GroupedGaudi2)               \
+    X(Qwen4MoeW4A8W13Gaudi2)                    \
+    X(Qwen4MoeW4A8W2Gaudi2)
 
 namespace gaudi2_tpc_registry
 {

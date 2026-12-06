@@ -114,12 +114,13 @@ from vllm.model_executor.parameter import ModelWeightParameter
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.tokenizers.registry import cached_tokenizer_from_config
+from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec, MambaSpec
 
 import vllm_gaudi.models.qwen3_5  # noqa: F401  (GDN class patch side-effect)
 from vllm_gaudi.attention.ops.hpu_paged_attn import HPUPagedAttention
-from vllm_gaudi.extension.utils import B2BMatmul, Matmul, VLLMKVCache
+from vllm_gaudi.extension.utils import B2BMatmul, Matmul, VLLMFP8KVCache, VLLMKVCache
 from vllm_gaudi.models.qwen3_5 import HPUGatedDeltaNetAttention
 
 logger = init_logger(__name__)
@@ -199,6 +200,8 @@ class HpuQwen4ExpForwardMetadata:
         self.seq_lens_tensor = md.seq_lens_tensor
         self.decode_total_seq_lens = getattr(md, "decode_total_seq_lens_tensor", None)
         self.qsa_dense_decode_ok = bool(getattr(md, "qsa_dense_decode_ok", False))
+        self.qsa_block_table_dev = getattr(md, "qsa_block_table_dev", None)
+        self.qsa_max_blocks = int(getattr(md, "qsa_max_blocks", 0) or 0)
         self.padding_mask_flat = getattr(md, "padding_mask_flat", None)
         self.slot_mapping = md.slot_mapping
         self.block_list = md.block_list
@@ -211,13 +214,23 @@ class HpuQwen4ExpForwardMetadata:
         if store_indices is not None and store_indices.dim() == 2:
             store_indices = store_indices[0]
         self.store_indices = store_indices if store_indices is not None else load_indices
-        if not self.is_prompt and load_indices is not None and load_indices.numel() > 0:
-            self.num_decodes = int(load_indices.numel())
+        if not self.is_prompt:
+            if load_indices is not None and load_indices.numel() > 0:
+                self.num_decodes = int(load_indices.numel())
+            elif (self.qsa_block_table_dev is not None
+                  and self.qsa_block_table_dev.dim() == 2
+                  and self.qsa_block_table_dev.shape[0] > 0
+                  and num_tokens >= int(self.qsa_block_table_dev.shape[0])
+                  and num_tokens % int(self.qsa_block_table_dev.shape[0]) == 0):
+                self.num_decodes = int(self.qsa_block_table_dev.shape[0])
+            else:
+                self.num_decodes = num_tokens
             self.spec_tokens = (num_tokens // self.num_decodes
-                                if num_tokens >= self.num_decodes and num_tokens % self.num_decodes == 0
+                                if self.num_decodes > 0 and num_tokens >= self.num_decodes
+                                and num_tokens % self.num_decodes == 0
                                 else 1)
         else:
-            self.num_decodes = num_tokens if not self.is_prompt else 0
+            self.num_decodes = 0
             self.spec_tokens = 1
 
         device = self.slot_mapping.device if self.slot_mapping is not None \
@@ -282,11 +295,36 @@ class HpuQwen4ExpForwardMetadata:
     @property
     def token_mask(self) -> torch.Tensor:
         if self._token_mask_cached is None:
-            n = self.num_real_reqs * self.spec_tokens
-            m = torch.zeros(self.num_tokens, dtype=torch.bool, device=self.device)
-            m[:min(n, self.num_tokens)] = True
-            self._token_mask_cached = m
+            if self.state_indices is not None and self.num_decodes > 0:
+                si = self.state_indices.reshape(-1)
+                valid_req = si[:self.num_decodes] >= 0
+                if self.spec_tokens > 1:
+                    m = valid_req.unsqueeze(1).expand(self.num_decodes, self.spec_tokens).reshape(-1)
+                else:
+                    m = valid_req
+                if m.numel() >= self.num_tokens:
+                    self._token_mask_cached = m[:self.num_tokens]
+                else:
+                    full = torch.zeros(self.num_tokens, dtype=torch.bool, device=self.device)
+                    full[:m.numel()] = m
+                    self._token_mask_cached = full
+            elif self.slot_mapping is not None and self.slot_mapping.numel() >= self.num_tokens:
+                self._token_mask_cached = self.slot_mapping.reshape(-1)[:self.num_tokens] >= 0
+            else:
+                self._token_mask_cached = torch.ones(self.num_tokens, dtype=torch.bool, device=self.device)
         return self._token_mask_cached
+
+    def get_token_mask(self, pad_slot_start: int | None = None) -> torch.Tensor:
+        """Pure-device [num_tokens] bool mask (no host sync), excluding pad slots in decode."""
+        mask = self.token_mask
+        if (not self.is_prompt
+                and pad_slot_start is not None
+                and pad_slot_start > 0
+                and self.slot_mapping is not None
+                and self.slot_mapping.numel() >= self.num_tokens):
+            sm = self.slot_mapping.reshape(-1)[:self.num_tokens]
+            mask = mask & (sm >= 0) & (sm < pad_slot_start)
+        return mask
 
     @property
     def request_slots(self) -> torch.Tensor:
@@ -358,46 +396,54 @@ class HpuQwen4ExpForwardMetadata:
 
     # -- helpers ---------------------------------------------------------------
 
-    def logical_positions(self) -> torch.Tensor:
-        """[num_tokens] int64 logical positions (absolute, pre-chunk-inclusive)."""
+    def logical_positions(self, positions_1d: torch.Tensor | None = None) -> torch.Tensor:
+        """[num_tokens] int64 logical positions (absolute, pre-chunk-inclusive), zero host sync in decode."""
         device = self.device
         num_tokens = self.num_tokens
         if self.is_prompt:
             return torch.arange(num_tokens, device=device, dtype=torch.int64) + self.ctx0
         src = self.decode_total_seq_lens if self.decode_total_seq_lens is not None else self.seq_lens_tensor
         sl = src.reshape(-1) if src is not None and src.numel() else None
-        pos = torch.zeros(num_tokens, dtype=torch.int64, device=device)
         if sl is None:
-            return pos
+            if positions_1d is not None and positions_1d.numel() >= num_tokens:
+                return positions_1d.reshape(-1)[:num_tokens].to(torch.int64).clamp_min(0)
+            return torch.zeros(num_tokens, dtype=torch.int64, device=device)
         if self.spec_tokens > 1:
-            n_real = min(self.num_real_reqs, self.num_decodes)
-            n_real_toks = min(n_real * self.spec_tokens, num_tokens)
             if sl.numel() >= num_tokens:
-                pos[:n_real_toks] = (sl[:n_real_toks].to(torch.int64) - 1).clamp_min(0)
-            elif sl.numel() >= n_real and n_real > 0:
-                sl_r = sl[:n_real].to(torch.int64)
+                return (sl[:num_tokens].to(torch.int64) - 1).clamp_min(0)
+            if sl.numel() >= self.num_decodes and self.num_decodes > 0:
+                sl_b = sl[:self.num_decodes].to(torch.int64)
                 t_off = torch.arange(self.spec_tokens, device=device, dtype=torch.int64).unsqueeze(0)
-                lp_rt = (sl_r.unsqueeze(1) - self.spec_tokens + t_off).clamp_min(0).reshape(-1)
-                pos[:n_real_toks] = lp_rt[:n_real_toks]
-        elif sl.numel() >= self.num_real_reqs:
-            pos[:self.num_real_reqs] = (sl[:self.num_real_reqs].to(torch.int64) - 1).clamp_min(0)
+                return (sl_b.unsqueeze(1) - self.spec_tokens + t_off).clamp_min(0).reshape(-1)[:num_tokens]
+        if sl.numel() >= num_tokens:
+            return (sl[:num_tokens].to(torch.int64) - 1).clamp_min(0)
+        pos = torch.zeros(num_tokens, dtype=torch.int64, device=device)
+        n = min(int(sl.numel()), num_tokens)
+        pos[:n] = (sl[:n].to(torch.int64) - 1).clamp_min(0)
         return pos
 
-    def seq_lens_per_request(self) -> torch.Tensor:
-        """[num_real_reqs] int64 total (context + query) sequence lengths."""
+    def seq_lens_per_request(self, positions_1d: torch.Tensor | None = None) -> torch.Tensor:
+        """[num_reqs] int64 total (context + query) sequence lengths, zero host sync in decode."""
         device = self.device
-        src = self.decode_total_seq_lens if self.decode_total_seq_lens is not None else self.seq_lens_tensor
-        if not self.is_prompt and src is not None:
-            sl = src.reshape(-1)
-            if self.spec_tokens > 1 and sl.numel() >= self.num_tokens and self.num_decodes > 0:
-                return sl[:self.num_tokens].view(self.num_decodes, self.spec_tokens)[:self.num_real_reqs, -1].to(
-                    torch.int64
-                )
-            if sl.numel() >= self.num_real_reqs:
-                return sl[:self.num_real_reqs].to(torch.int64)
         if self.is_prompt:
             return torch.tensor([self.ctx0 + self.qlen], dtype=torch.int64, device=device)
-        return torch.full((self.num_real_reqs, ), 1, dtype=torch.int64, device=device)
+        src = self.decode_total_seq_lens if self.decode_total_seq_lens is not None else self.seq_lens_tensor
+        if src is not None and src.numel() > 0:
+            sl = src.reshape(-1)
+            if self.spec_tokens > 1 and sl.numel() >= self.num_tokens and self.num_decodes > 0:
+                return sl[:self.num_tokens].view(self.num_decodes, self.spec_tokens)[:, -1].to(torch.int64).clamp_min(0)
+            if sl.numel() >= self.num_decodes and self.num_decodes > 0:
+                return sl[:self.num_decodes].to(torch.int64).clamp_min(0)
+            out = torch.ones((max(self.num_decodes, 1), ), dtype=torch.int64, device=device)
+            n = min(int(sl.numel()), out.numel())
+            out[:n] = sl[:n].to(torch.int64).clamp_min(0)
+            return out
+        if positions_1d is not None and positions_1d.numel() >= self.num_tokens and self.num_decodes > 0:
+            lp = positions_1d.reshape(-1)[:self.num_tokens].to(torch.int64).clamp_min(0)
+            if self.spec_tokens > 1 and self.num_decodes * self.spec_tokens == self.num_tokens:
+                return lp.view(self.num_decodes, self.spec_tokens)[:, -1] + 1
+            return lp[:self.num_decodes] + 1
+        return torch.ones((max(self.num_decodes, 1), ), dtype=torch.int64, device=device)
 
 
 def _get_hpu_metadata(num_tokens: int) -> HpuQwen4ExpForwardMetadata | None:
@@ -723,28 +769,19 @@ def hpu_apply_qsa_rope(
 
 
 class HpuQSAIndexer(nn.Module):
-    """Projection + norm + rope + side-cache maintenance + top-k selection.
+    """Projection + norm + rope + paged side-cache maintenance + top-k selection.
 
-    Side caches are module-allocated buffers keyed by the request's GDN state
-    slot:
+    Side caches are paged 1:1 with the physical 128-token KV blocks and
+    allocated lazily inside ``bind_kv_cache``:
 
-    * ``raw_key_ring``     [slots, compress_ratio, head_dim]  (BF16)
-    * ``compressed_cache`` [slots, max_rows, head_dim]        (BF16)
+    * ``compressed_cache`` [total_blocks, groups_per_block, head_dim]  (BF16)
+    * ``raw_key_ring``     [total_blocks, 2 * compress_ratio, head_dim] (BF16)
 
-    ``compressed_cache`` holds one normed+roped key row per completed
-    compress-ratio group at row ``slot * max_rows + group_index``.
-
-    Selection mirrors the upstream kernels:
-
-    * raw keys are pooled over each group's compress_ratio members
-      (in-chunk members from this forward, earlier members from the ring),
-      then Gemma-normed and roped with the group's FIRST member position;
-    * per-token visible groups = floor(min(lp + 1, seq_len) / ratio);
-    * scores = sum over index heads of relu(q.k), exact top-k over ALL
-      visible groups (chunk-merged running topk);
-    * selected blocks are expanded and compacted with the causal tail of the
-      request's open group into the packed plan [T, output_width + 1] whose
-      trailing column is the row's valid count.
+    Because ``attn_block_size`` (128) is divisible by both ``compress_ratio`` (4)
+    and ``ring_cap`` (8), every 4-token compress group lives inside a single
+    physical KV block at ``phys_group = phys_slot // 4``, and modulo-8 ring
+    indexing guarantees speculative verify batches (T <= 5) never overwrite the
+    3 history tokens of an earlier rejected token.
     """
 
     def __init__(
@@ -753,8 +790,8 @@ class HpuQSAIndexer(nn.Module):
         vllm_config: VllmConfig,
         config: Any,
         rotary_emb: nn.Module,
-        num_slots: int,
-        max_rows_per_req: int,
+        num_slots: int = 0,
+        max_rows_per_req: int = 0,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -782,67 +819,103 @@ class HpuQSAIndexer(nn.Module):
 
         self.num_slots = num_slots
         self.max_rows_per_req = max_rows_per_req
+        self.attn_block_size = 128
+        self.groups_per_block = self.attn_block_size // self.compress_ratio
+        self.ring_cap = 2 * self.compress_ratio
+        self.total_blocks = 0
+        self.pad_block_id = 0
+        self.pad_slot_start = 0
         self.register_buffer(
             "raw_key_ring",
-            torch.zeros(num_slots, self.compress_ratio, self.index_head_dim, dtype=torch.bfloat16),
+            torch.empty(0, dtype=torch.bfloat16),
             persistent=False,
         )
         self.register_buffer(
             "compressed_cache",
-            torch.zeros(num_slots, max_rows_per_req, self.index_head_dim, dtype=torch.bfloat16),
+            torch.empty(0, dtype=torch.bfloat16),
             persistent=False,
         )
-        # Visible groups per merged-top-k iteration: bounds the
-        # [num_tokens, chunk, index_head_dim] gather working set.
+        # Visible groups per merged-top-k iteration: bounds the gather working set.
         self._topk_chunk = 4096
         logger.info(
-            "HpuQSAIndexer %s: slots=%d rows/req=%d head_dim=%d "
-            "compress_ratio=%d block_topk=%d",
+            "HpuQSAIndexer %s: paged side-cache (deferred to bind_kv_cache) "
+            "head_dim=%d compress_ratio=%d block_topk=%d",
             prefix,
-            num_slots,
-            max_rows_per_req,
             self.index_head_dim,
             self.compress_ratio,
             self.block_topk,
         )
 
-    # -- helpers ---------------------------------------------------------------
-
-    def _token_slots(
+    def allocate_paged_cache(
         self,
-        md: HpuQwen4ExpForwardMetadata,
-        request_slots: torch.Tensor,
-        num_tokens: int,
-    ) -> torch.Tensor:
-        """[num_tokens] slot id per token row."""
-        device = request_slots.device
-        if md.is_prompt:
-            return request_slots.reshape(-1)[0].to(device).expand(num_tokens)
-        if md.spec_tokens > 1 and md.store_indices is not None:
-            _, store_safe, _ = md.decode_spec_slots(self.num_slots)
-            return store_safe[:, -1].to(device=device, dtype=torch.int64).repeat_interleave(md.spec_tokens)[:num_tokens]
-        rows = torch.arange(num_tokens, device=device, dtype=torch.int64)
-        return request_slots.to(device)[rows.clamp(max=md.num_real_reqs - 1)]
+        total_blocks: int,
+        attn_block_size: int,
+        device: torch.device,
+    ) -> None:
+        groups_per_block = attn_block_size // self.compress_ratio
+        ring_cap = 2 * self.compress_ratio
+        cc_shape = (total_blocks, groups_per_block, self.index_head_dim)
+        ring_shape = (total_blocks, ring_cap, self.index_head_dim)
+        self.attn_block_size = attn_block_size
+        self.groups_per_block = groups_per_block
+        self.ring_cap = ring_cap
+        self.total_blocks = total_blocks
+        self.pad_block_id = total_blocks - 1
+        self.pad_slot_start = self.pad_block_id * attn_block_size
+        if (self.compressed_cache.shape == cc_shape
+                and self.raw_key_ring.shape == ring_shape
+                and self.compressed_cache.device == device):
+            return
+        # Release any prior buffers (e.g. 1-block profiling dummy) before allocating.
+        self.compressed_cache = torch.empty(0, dtype=torch.bfloat16)
+        self.raw_key_ring = torch.empty(0, dtype=torch.bfloat16)
+        self.compressed_cache = torch.zeros(cc_shape, dtype=torch.bfloat16, device=device)
+        self.raw_key_ring = torch.zeros(ring_shape, dtype=torch.bfloat16, device=device)
+
+    # -- helpers ---------------------------------------------------------------
 
     def _pool_and_store(
         self,
         raw_keys: torch.Tensor,
+        positions_1d: torch.Tensor,
         md: HpuQwen4ExpForwardMetadata,
         logical_positions: torch.Tensor,
-        request_slots: torch.Tensor,
         token_mask: torch.Tensor,
     ) -> None:
-        """Compress raw keys into ring + compressed cache (masked rows only)."""
+        """Compress raw keys into paged ring + paged compressed cache (masked rows only)."""
+        if self.total_blocks <= 0 or md.slot_mapping is None or md.slot_mapping.numel() == 0:
+            return
         device = raw_keys.device
         num_tokens = raw_keys.shape[0]
         cr = self.compress_ratio
-        slot = self._token_slots(md, request_slots, num_tokens).to(torch.int32).clamp(0, self.num_slots - 1).to(torch.int64)
+        attn_block_size = self.attn_block_size
+        ring_cap = self.ring_cap
+        total_blocks = self.total_blocks
+        groups_per_block = self.groups_per_block
+        total_groups = total_blocks * groups_per_block
+        total_kv_slots = total_blocks * attn_block_size
+        pad_block = self.pad_block_id
+        pad_slot_start = self.pad_slot_start
+
+        slots_raw = md.slot_mapping.reshape(-1)[:num_tokens].to(torch.int32)
+        if total_blocks > 1:
+            valid_slot = (slots_raw >= 0) & (slots_raw < pad_slot_start)
+        else:
+            valid_slot = (slots_raw >= 0) & (slots_raw < total_kv_slots)
+        valid_tok = token_mask & valid_slot
+        valid_i32 = valid_tok.to(torch.int32)
+        safe_slot = valid_i32 * slots_raw.clamp(0, total_kv_slots - 1) + (1 - valid_i32) * pad_slot_start
+        phys_block = torch.div(safe_slot, attn_block_size, rounding_mode="floor").clamp(0, total_blocks - 1)
+        phys_group = torch.div(safe_slot, cr, rounding_mode="floor").clamp(0, total_groups - 1)
+
+        ring_flat = self.raw_key_ring.view(-1, self.index_head_dim)
+        cc_flat = self.compressed_cache.view(-1, self.index_head_dim)
 
         # In-chunk members are those with logical position >= the chunk's
         # first position (prefill: ctx0; decode T==1: the token's own position;
         # spec decode T>1: the request's first verify token lp - (row % T)).
-        # In-chunk row indices are row - member_offset (rows are laid out
-        # contiguously per request from the chunk/step start in all modes).
+        # Prior members of a completed group live in the SAME physical KV block
+        # at ring index (member_lp % ring_cap).
         row = torch.arange(num_tokens, device=device, dtype=torch.int64)
         if md.is_prompt:
             chunk_start = torch.full_like(logical_positions, md.ctx0)
@@ -851,12 +924,17 @@ class HpuQSAIndexer(nn.Module):
         else:
             chunk_start = logical_positions
 
-        member_offsets = torch.arange(cr - 1, -1, -1, device=device)
+        member_offsets = torch.arange(cr - 1, -1, -1, device=device, dtype=torch.int64)
         member_lp = logical_positions.unsqueeze(1) - member_offsets.unsqueeze(0)
         in_chunk = member_lp >= chunk_start.unsqueeze(1)
         member_row = (row.unsqueeze(1) - member_offsets.unsqueeze(0)).clamp(0, num_tokens - 1)
-        ring_index = member_lp % cr
-        ring_gather = self.raw_key_ring[slot.unsqueeze(1), ring_index]  # [T, cr, hd]  (kv-heads == 1)
+        ring_index = member_lp.clamp_min(0) % ring_cap
+        ring_gather_idx = (
+            phys_block.to(torch.int64).unsqueeze(1) * ring_cap + ring_index
+        ).clamp(0, total_blocks * ring_cap - 1)
+        ring_gather = ring_flat.index_select(0, ring_gather_idx.reshape(-1)).view(
+            num_tokens, cr, self.index_head_dim
+        )
         member_k = torch.where(
             in_chunk.unsqueeze(-1),
             raw_keys[member_row, 0],
@@ -868,76 +946,88 @@ class HpuQSAIndexer(nn.Module):
             pooled = pooled.unsqueeze(1).expand(-1, self.index_kv_heads, -1)
         else:
             pooled = pooled.unsqueeze(1)
-        first_positions = member_lp[:, :1].reshape(-1).clamp_min(0)
+        first_positions = (
+            positions_1d[:num_tokens].to(torch.int64) - torch.remainder(logical_positions, cr)
+        ).clamp_min(0)
         pooled = hpu_apply_qsa_rope(self.rotary_emb, first_positions, pooled)
 
-        # Ring store: raw key of each REAL token row at offset lp % cr.
-        # A prefill chunk longer than cr repeats ring offsets inside this
-        # single assignment (duplicate-index write, undefined winner), so
-        # keep only the chunk's last cr real rows: every offset is then
-        # written exactly once.  Decode writes one row per request.
-        ring_offset = (logical_positions % cr).clamp(0, cr - 1)
+        # Ring store: raw key of each real token at (phys_block, phys_slot % ring_cap).
+        # For prefill chunks longer than ring_cap, keep only the chunk's last
+        # ring_cap real rows so every ring entry is written at most once.
+        ring_rem = safe_slot % ring_cap
+        ring_flat_idx = (phys_block * ring_cap + ring_rem).clamp(0, total_blocks * ring_cap - 1)
+        pad_ring_idx = pad_block * ring_cap
         if md.is_prompt:
-            ring_ok = token_mask & (logical_positions >= md.ctx0 + md.qlen - cr)
-        elif md.spec_tokens > cr:
-            ring_ok = token_mask & ((row % md.spec_tokens) >= (md.spec_tokens - cr))
+            q_end = min(md.qlen, num_tokens)
+            q_start = max(0, q_end - ring_cap)
+            if q_end > q_start:
+                tail_valid = valid_tok[q_start:q_end]
+                if total_blocks > 1:
+                    tv_i32 = tail_valid.to(torch.int32)
+                    tail_idx = tv_i32 * ring_flat_idx[q_start:q_end] + (1 - tv_i32) * pad_ring_idx
+                    ring_flat.index_copy_(0, tail_idx.to(torch.int64), raw_keys[q_start:q_end, 0].to(ring_flat.dtype))
+                else:
+                    rows = tail_valid.nonzero(as_tuple=False).reshape(-1)
+                    if rows.numel():
+                        ring_flat.index_copy_(
+                            0,
+                            ring_flat_idx[q_start:q_end][rows].to(torch.int64),
+                            raw_keys[q_start:q_end, 0][rows].to(ring_flat.dtype),
+                        )
+        elif total_blocks > 1:
+            if md.spec_tokens > ring_cap:
+                ring_ok = valid_tok & ((row % md.spec_tokens) >= (md.spec_tokens - ring_cap))
+                ro_i32 = ring_ok.to(torch.int32)
+                safe_ring_idx = ro_i32 * ring_flat_idx + (1 - ro_i32) * pad_ring_idx
+            else:
+                safe_ring_idx = ring_flat_idx
+            ring_flat.index_copy_(0, safe_ring_idx.to(torch.int64), raw_keys[:, 0].to(ring_flat.dtype))
         else:
-            ring_ok = token_mask
-        rows = ring_ok.nonzero(as_tuple=False).reshape(-1)
-        if rows.numel():
-            ring_slot = slot[rows].clamp(0, self.num_slots - 1)
-            self.raw_key_ring[ring_slot, ring_offset[rows]] = \
-                raw_keys[rows, 0].to(self.raw_key_ring.dtype)
-        # Compressed store: only the last token of each compress group
-        # produces one pooled row; earlier tokens in the same group would
-        # duplicate-index the same (slot, group_row). Gate on (lp+1)%cr==0.
-        group_row = torch.div(logical_positions, cr, rounding_mode="floor")
-        store_ok = token_mask & ((logical_positions + 1) % cr == 0) & (group_row >= 0) & (group_row < self.max_rows_per_req)
-        rows = store_ok.nonzero(as_tuple=False).reshape(-1)
-        if rows.numel():
-            # Compute and clamp flat index in int32 first to avoid uninitialized
-            # upper 32-bit lanes on HPU int64 arithmetic and compile-only warmup garbage.
-            max_flat = self.num_slots * self.max_rows_per_req - 1
-            flat_i32 = (slot[rows].to(torch.int32).clamp(0, self.num_slots - 1) * self.max_rows_per_req +
-                        group_row[rows].to(torch.int32).clamp(0, self.max_rows_per_req - 1)).clamp(0, max_flat)
-            self.compressed_cache.view(-1,
-                                       self.index_head_dim).index_copy_(0, flat_i32.to(torch.int64),
-                                                                        pooled.reshape(-1, self.index_head_dim)[rows])
+            ring_ok = valid_tok
+            if md.spec_tokens > ring_cap:
+                ring_ok = ring_ok & ((row % md.spec_tokens) >= (md.spec_tokens - ring_cap))
+            rows = ring_ok.nonzero(as_tuple=False).reshape(-1)
+            if rows.numel():
+                ring_flat.index_copy_(0, ring_flat_idx[rows].to(torch.int64), raw_keys[rows, 0].to(ring_flat.dtype))
+
+        # Compressed store: only the unique last token ((lp + 1) % cr == 0) of
+        # each group commits to phys_group; all other rows route to the scratch
+        # pad block's group 0 (zero .nonzero() / D2H sync and zero index races).
+        store_ok = valid_tok & ((logical_positions + 1) % cr == 0)
+        pooled_2d = pooled.reshape(-1, self.index_head_dim).to(cc_flat.dtype)
+        if total_blocks > 1:
+            store_ok_i32 = store_ok.to(torch.int32)
+            pad_group = pad_block * groups_per_block
+            safe_cc_idx = (store_ok_i32 * phys_group + (1 - store_ok_i32) * pad_group).clamp(0, total_groups - 1)
+            cc_flat.index_copy_(0, safe_cc_idx.to(torch.int64), pooled_2d)
+        else:
+            rows = store_ok.nonzero(as_tuple=False).reshape(-1)
+            if rows.numel():
+                cc_flat.index_copy_(0, phys_group[rows].to(torch.int64), pooled_2d[rows])
 
     def _select_blocks(
         self,
         q: torch.Tensor,
         md: HpuQwen4ExpForwardMetadata,
         logical_positions: torch.Tensor,
-        request_slots: torch.Tensor,
         token_mask: torch.Tensor,
         seq_lens: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Score visible groups, exact top-k.
+        """Score visible groups from paged compressed_cache, exact top-k.
 
         Returns (block_indices [T, block_topk] int64 with -1 fill,
         visible [T] int64 group counts).
         """
         device = q.device
         num_tokens = q.shape[0]
-        # seq_lens is per-REQUEST [num_real_reqs]; logical_positions is
-        # per-TOKEN [num_tokens] (bucket-padded rows in decode).  Expand
-        # seq_lens through the request-major row mapping before combining —
-        # the same req_of_token idiom as hpu_qsa_sparse_paged_attention
-        # below, mirroring upstream ``qsa_cache._build_qsa_metadata_torch``
-        # (``seq_lens.index_select(0, token_to_req)``).  Broadcasting the
-        # per-request tensor against per-token positions crashes on the
-        # first multi-request decode step (reproduced in-house: 9
-        # requests, 14 token rows -> RuntimeError -> EngineDeadError).
-        # Padding rows clamp to
-        # the last request, which is harmless: token_mask zeroes their
-        # visible counts below.  In prefill (single active request) the
-        # expansion is a no-op broadcast of the one request's length.
-        req_of_token = torch.div(
-            torch.arange(num_tokens, device=device, dtype=torch.int64),
-            md.spec_tokens,
-            rounding_mode="floor",
-        ).clamp(max=max(md.num_real_reqs - 1, 0))
+        if md.is_prompt:
+            req_of_token = torch.zeros(num_tokens, device=device, dtype=torch.int64)
+        else:
+            req_of_token = torch.div(
+                torch.arange(num_tokens, device=device, dtype=torch.int64),
+                md.spec_tokens,
+                rounding_mode="floor",
+            ).clamp(max=max(seq_lens.shape[0] - 1, 0))
         row_seq_lens = seq_lens[req_of_token]
         visible = torch.minimum(
             torch.div(logical_positions + 1, self.compress_ratio, rounding_mode="floor"),
@@ -945,49 +1035,192 @@ class HpuQSAIndexer(nn.Module):
         ).clamp_min(0)
         visible = torch.where(token_mask, visible, torch.zeros_like(visible))
         block_indices = torch.full((num_tokens, self.block_topk), -1, dtype=torch.int64, device=device)
-        max_visible = int(visible.max().item()) if visible.numel() else 0
-        if max_visible <= 0:
+        if self.total_blocks <= 0:
             return block_indices, visible
-        slot = self._token_slots(md, request_slots, num_tokens).to(torch.int32).clamp(0, self.num_slots - 1).to(torch.int64)
-        table = self.compressed_cache.view(-1, self.index_head_dim)
-        total_rows = self.num_slots * self.max_rows_per_req
 
-        # Exact chunked top-k over all visible groups, also chunked along
-        # num_tokens (q_chunk=256) so [q_chunk, chunk, hd] stays ~134 MiB even
-        # for 4K-32K prefills.
         k = self.block_topk
+        gpb = self.groups_per_block
+        hd = self.index_head_dim
+        nh = self.index_n_heads
+        total_blocks = self.total_blocks
+        total_groups = total_blocks * gpb
+
+        # Fast decode path: per-request BF16 MME BMM over qsa_block_table_dev
+        # with host-bucketed qsa_max_blocks (zero .item() D2H syncs!).
+        bt = md.qsa_block_table_dev
+        if (not md.is_prompt
+                and bt is not None
+                and bt.dim() == 2
+                and bt.shape[0] > 0
+                and bt.shape[1] > 0
+                and num_tokens % int(bt.shape[0]) == 0):
+            B = int(bt.shape[0])
+            max_cols = int(bt.shape[1])
+            toks_per_req = num_tokens // B
+            if md.qsa_max_blocks > 0:
+                max_vis_blocks = min(md.qsa_max_blocks, max_cols)
+            else:
+                max_vis = int(visible.max().item()) if visible.numel() else 0
+                max_vis = max(0, min(max_vis, total_groups))
+                if max_vis <= 0:
+                    return block_indices, visible
+                max_vis_blocks = min(max_cols, (max_vis + gpb - 1) // gpb)
+            if max_vis_blocks <= 0:
+                return block_indices, visible
+
+            blk_chunk = max(1, self._topk_chunk // gpb)  # 128 blocks = 4096 groups
+            q_bf16 = q.to(self.compressed_cache.dtype).view(B, toks_per_req * nh, hd)
+            best_val = torch.full((num_tokens, k), float("-inf"), dtype=torch.float32, device=device)
+            best_idx = torch.full((num_tokens, k), -1, dtype=torch.int64, device=device)
+            row_idx = torch.arange(num_tokens, device=device, dtype=torch.int64).unsqueeze(1)
+            for b0 in range(0, max_vis_blocks, blk_chunk):
+                b1 = min(b0 + blk_chunk, max_vis_blocks)
+                cb = b1 - b0
+                cg = cb * gpb
+                blk_ids = bt[:, b0:b1].clamp(0, total_blocks - 1).to(torch.int64)  # [B, cb]
+                # Gather compressed keys ONCE per request B (not B * toks_per_req).
+                keys_b = self.compressed_cache.index_select(0, blk_ids.reshape(-1)).view(B, cg, hd)
+                scores_b = torch.bmm(q_bf16, keys_b.transpose(1, 2)).float()  # [B, T*nh, cg]
+                scores = torch.relu(scores_b.view(num_tokens, nh, cg)).sum(dim=1)  # [num_tokens, cg]
+                col = torch.arange(b0 * gpb, b1 * gpb, device=device, dtype=torch.int64)
+                scores = scores.masked_fill(col.unsqueeze(0) >= visible.unsqueeze(1), float("-inf"))
+                if b0 == 0 and cg >= k:
+                    top = torch.topk(scores, k=k, dim=1)
+                    best_val = top.values
+                    best_idx = top.indices
+                else:
+                    merged_val = torch.cat((best_val, scores), dim=1)
+                    merged_idx = torch.cat((best_idx, col.unsqueeze(0).expand(num_tokens, -1)), dim=1)
+                    top = torch.topk(merged_val, k=k, dim=1)
+                    best_val = top.values
+                    # Recover ids by advanced indexing, not torch.gather: 2-D gather
+                    # with an int64 source does not lower on this synapse bridge.
+                    best_idx = merged_idx[row_idx, top.indices]
+            filled = visible.clamp(max=k).unsqueeze(1) > torch.arange(k, device=device, dtype=torch.int64).unsqueeze(0)
+            block_indices = torch.where(filled, best_idx, block_indices)
+            return block_indices, visible
+
+        # Prefill path (single-request) & legacy decode fallback (when qsa_block_table_dev is None).
+        table = self.compressed_cache.view(-1, hd)
+        slots = md.slot_mapping.reshape(-1).to(torch.int64) if md.slot_mapping is not None else None
+        cr = self.compress_ratio
+        attn_block_size = self.attn_block_size
         chunk = self._topk_chunk
         q_chunk = 256
-        for t0 in range(0, num_tokens, q_chunk):
-            t1 = min(t0 + q_chunk, num_tokens)
-            ct = t1 - t0
-            vis_slice = visible[t0:t1]
-            max_vis_slice = int(vis_slice.max().item()) if vis_slice.numel() else 0
-            if max_vis_slice <= 0:
-                continue
-            slot_slice = slot[t0:t1]
-            q_slice = q[t0:t1].float()
-            best_val = torch.full((ct, k), float("-inf"), device=device)
-            best_idx = torch.full((ct, k), -1, dtype=torch.int64, device=device)
-            row_idx = torch.arange(ct, device=device).unsqueeze(1)
-            for start in range(0, max_vis_slice, chunk):
-                end = min(start + chunk, max_vis_slice)
-                col = torch.arange(start, end, device=device)
-                phys = slot_slice.unsqueeze(1) * self.max_rows_per_req + col.unsqueeze(0)
-                keys = table[phys.clamp(max=total_rows - 1)]  # [ct, V, hd]
-                scores = torch.einsum("thd,tvd->thv", q_slice, keys.float())
-                scores = torch.relu(scores).sum(dim=1)
-                scores = scores.masked_fill(col.unsqueeze(0) >= vis_slice.unsqueeze(1), float("-inf"))
-                merged_val = torch.cat((best_val, scores), dim=1)
-                merged_idx = torch.cat((best_idx, col.unsqueeze(0).expand(ct, -1)), dim=1)
-                top = torch.topk(merged_val, k=k, dim=1)
-                best_val = top.values
-                # Recover ids by advanced indexing, not torch.gather: 2-D gather
-                # with an int64 source does not lower on this synapse bridge.
-                best_idx = merged_idx[row_idx, top.indices]
-            filled = vis_slice.clamp(max=k).unsqueeze(1) > \
-                torch.arange(k, device=device).unsqueeze(0)
-            block_indices[t0:t1] = torch.where(filled, best_idx, block_indices[t0:t1])
+
+        if md.is_prompt:
+            # Compute prompt visible bounds on host from (ctx0, qlen) instead of reading back
+            # device-computed `visible`: avoids 30+ D2H syncs per layer and stays exact under
+            # HPU warmup PT_COMPILE_ONLY_MODE=True (where device reductions are unexecuted).
+            ctx0_i = max(0, int(md.ctx0))
+            real_qlen = min(max(0, int(md.qlen)), num_tokens)
+            max_visible = min((ctx0_i + real_qlen) // cr, total_groups)
+            if max_visible <= 0:
+                return block_indices, visible
+            # Single active request: resolve logical group -> physical group once as 1-D.
+            col_all = torch.arange(max_visible, device=device, dtype=torch.int64)
+            tok_lp_all = col_all * cr
+            if slots is not None and slots.numel() > 0:
+                in_row = (tok_lp_all - ctx0_i).clamp(0, slots.numel() - 1)
+                in_grp = torch.div(slots[in_row].clamp_min(0), cr, rounding_mode="floor")
+            else:
+                in_grp = torch.zeros_like(col_all)
+            if ctx0_i > 0 and md.block_list is not None and md.block_list.numel() > 0:
+                pages = md.block_list.reshape(-1).to(torch.int64)
+                ctx_blk = pages[
+                    torch.div(tok_lp_all, attn_block_size, rounding_mode="floor").clamp(0, pages.numel() - 1)
+                ].clamp_min(0)
+                ctx_grp = ctx_blk * gpb + torch.div(tok_lp_all % attn_block_size, cr, rounding_mode="floor")
+                phys_group_all = torch.where(tok_lp_all < ctx0_i, ctx_grp, in_grp)
+            else:
+                phys_group_all = in_grp
+            phys_group_all = phys_group_all.clamp(0, total_groups - 1)
+
+            for t0 in range(0, num_tokens, q_chunk):
+                if t0 >= real_qlen:
+                    break
+                t1 = min(t0 + q_chunk, num_tokens)
+                ct = t1 - t0
+                vis_slice = visible[t0:t1]
+                max_vis_slice = min((ctx0_i + min(t1, real_qlen)) // cr, max_visible)
+                if max_vis_slice <= 0:
+                    continue
+                q_slice_bf16 = q[t0:t1].to(table.dtype).reshape(ct * nh, hd)
+                best_val = torch.full((ct, k), float("-inf"), dtype=torch.float32, device=device)
+                best_idx = torch.full((ct, k), -1, dtype=torch.int64, device=device)
+                row_idx = torch.arange(ct, device=device, dtype=torch.int64).unsqueeze(1)
+                for start in range(0, max_vis_slice, chunk):
+                    end = min(start + chunk, max_vis_slice)
+                    cv = end - start
+                    col = col_all[start:end]
+                    keys = table.index_select(0, phys_group_all[start:end])  # [cv, hd] BF16
+                    scores = torch.matmul(q_slice_bf16, keys.transpose(0, 1)).float().view(ct, nh, cv)
+                    scores = torch.relu(scores).sum(dim=1)
+                    scores = scores.masked_fill(col.unsqueeze(0) >= vis_slice.unsqueeze(1), float("-inf"))
+                    if start == 0 and cv >= k:
+                        top = torch.topk(scores, k=k, dim=1)
+                        best_val = top.values
+                        best_idx = top.indices
+                    else:
+                        merged_val = torch.cat((best_val, scores), dim=1)
+                        merged_idx = torch.cat((best_idx, col.unsqueeze(0).expand(ct, -1)), dim=1)
+                        top = torch.topk(merged_val, k=k, dim=1)
+                        best_val = top.values
+                        best_idx = merged_idx[row_idx, top.indices]
+                filled = vis_slice.clamp(max=k).unsqueeze(1) > torch.arange(
+                    k, device=device, dtype=torch.int64
+                ).unsqueeze(0)
+                block_indices[t0:t1] = torch.where(filled, best_idx, block_indices[t0:t1])
+            return block_indices, visible
+
+        # Legacy decode fallback when qsa_block_table_dev is not provided.
+        max_visible = int(visible.max().item()) if visible.numel() else 0
+        max_visible = max(0, min(max_visible, total_groups))
+        if max_visible <= 0:
+            return block_indices, visible
+        max_blocks = (max_visible + gpb - 1) // gpb
+        blk_table = torch.full((num_tokens, max_blocks), self.pad_block_id, dtype=torch.int64, device=device)
+        groups = md.block_groups.reshape(-1).to(torch.int64) if md.block_groups is not None else None
+        blist = md.block_list.reshape(-1).to(torch.int64) if md.block_list is not None else None
+        if groups is not None and blist is not None and groups.numel():
+            valid_entry = (groups >= 0) & (groups < num_tokens) & (blist >= 0)
+            r_of_entry = groups.clamp(0, num_tokens - 1)
+            base = torch.arange(groups.numel(), device=device)
+            same_req = valid_entry.unsqueeze(0) & (r_of_entry.unsqueeze(1) == r_of_entry.unsqueeze(0))
+            occ = (same_req & (base.unsqueeze(1) > base.unsqueeze(0))).sum(1)
+            in_range = valid_entry & (occ < max_blocks)
+            blk_table[r_of_entry[in_range], occ[in_range]] = blist[in_range].clamp(0, total_blocks - 1)
+        if slots is not None and slots.numel() >= num_tokens:
+            cur_blk = torch.div(logical_positions, attn_block_size, rounding_mode="floor")
+            cur_phys = torch.div(slots[:num_tokens].clamp_min(0), attn_block_size, rounding_mode="floor").clamp(
+                0, total_blocks - 1
+            )
+            in_range = token_mask & (cur_blk >= 0) & (cur_blk < max_blocks)
+            tok_rows = torch.arange(num_tokens, device=device, dtype=torch.int64)
+            blk_table[tok_rows[in_range], cur_blk[in_range]] = cur_phys[in_range]
+
+        blk_chunk = max(1, chunk // gpb)
+        q_bf16 = q.to(self.compressed_cache.dtype)  # [num_tokens, nh, hd]
+        best_val = torch.full((num_tokens, k), float("-inf"), dtype=torch.float32, device=device)
+        best_idx = torch.full((num_tokens, k), -1, dtype=torch.int64, device=device)
+        row_idx = torch.arange(num_tokens, device=device, dtype=torch.int64).unsqueeze(1)
+        for b0 in range(0, max_blocks, blk_chunk):
+            b1 = min(b0 + blk_chunk, max_blocks)
+            cb = b1 - b0
+            cg = cb * gpb
+            blk_ids = blk_table[:, b0:b1].clamp(0, total_blocks - 1)
+            keys = self.compressed_cache.index_select(0, blk_ids.reshape(-1)).view(num_tokens, cg, hd)
+            scores = torch.bmm(q_bf16, keys.transpose(1, 2)).float()
+            scores = torch.relu(scores).sum(dim=1)
+            col = torch.arange(b0 * gpb, b1 * gpb, device=device, dtype=torch.int64)
+            scores = scores.masked_fill(col.unsqueeze(0) >= visible.unsqueeze(1), float("-inf"))
+            merged_val = torch.cat((best_val, scores), dim=1)
+            merged_idx = torch.cat((best_idx, col.unsqueeze(0).expand(num_tokens, -1)), dim=1)
+            top = torch.topk(merged_val, k=k, dim=1)
+            best_val = top.values
+            best_idx = merged_idx[row_idx, top.indices]
+        filled = visible.clamp(max=k).unsqueeze(1) > torch.arange(k, device=device, dtype=torch.int64).unsqueeze(0)
+        block_indices = torch.where(filled, best_idx, block_indices)
         return block_indices, visible
 
     def _expand_plan(
@@ -1002,29 +1235,23 @@ class HpuQSAIndexer(nn.Module):
         num_tokens = block_indices.shape[0]
         cr = self.compress_ratio
         out = torch.full((num_tokens, self.packed_output_width), -1, dtype=torch.int32, device=device)
-        columns = torch.arange(self.output_width, device=device)
-        complete_blocks = torch.minimum(visible, torch.tensor(self.block_topk, device=device))
+        columns = torch.arange(self.output_width, device=device, dtype=torch.int64)
+        complete_blocks = visible.clamp(max=self.block_topk)
         expanded_count = complete_blocks * cr
         tail_start = torch.div(logical_positions + 1, cr, rounding_mode="floor") * cr
         tail_count = (logical_positions + 1) - tail_start
         is_expanded = columns.unsqueeze(0) < expanded_count.unsqueeze(1)
         block_rank = torch.div(columns, cr, rounding_mode="floor").clamp(max=self.block_topk - 1)
         offset = columns % cr
-        block = block_indices[torch.arange(num_tokens, device=device).unsqueeze(1), block_rank]
+        block = block_indices[torch.arange(num_tokens, device=device, dtype=torch.int64).unsqueeze(1), block_rank]
         expanded = block * cr + offset
         tail_offset = columns.unsqueeze(0) - expanded_count.unsqueeze(1)
         is_tail = ((~is_expanded) & (tail_offset < tail_count.unsqueeze(1)) & (tail_offset < (cr - 1)))
         token = torch.where(is_expanded, expanded, tail_start.unsqueeze(1) + tail_offset)
-        valid_col = is_expanded | is_tail
-        out[:, :self.output_width] = torch.where(valid_col, token, torch.full_like(token, -1)).to(torch.int32)
-        # Trailing count: expanded + tail (unclamped, bounded by output_width).
-        out[:, self.output_width] = (expanded_count + tail_count).to(torch.int32)
-        counts = out[:, self.output_width].clone()
-        counts[~token_mask] = 0
-        out[:, self.output_width] = counts
-        out = out.masked_fill((~token_mask).unsqueeze(-1) &
-                              (torch.arange(self.packed_output_width, device=device).unsqueeze(0) < self.output_width),
-                              -1)
+        valid_col = (is_expanded | is_tail) & token_mask.unsqueeze(1)
+        out[:, :self.output_width] = token.masked_fill(~valid_col, -1).to(torch.int32)
+        # Trailing count: expanded + tail (zeroed for masked rows without dynamic bool indexing).
+        out[:, self.output_width] = ((expanded_count + tail_count) * token_mask.to(torch.int64)).to(torch.int32)
         return out
 
     def forward(
@@ -1033,17 +1260,17 @@ class HpuQSAIndexer(nn.Module):
         positions_1d: torch.Tensor,
         md: HpuQwen4ExpForwardMetadata,
         logical_positions: torch.Tensor,
-        request_slots: torch.Tensor,
         seq_lens: torch.Tensor,
     ) -> torch.Tensor:
-        """Update side caches and select token indices.
+        """Update paged side caches and select token indices.
 
         Returns the packed selection buffer [num_tokens, packed_output_width].
         """
         num_tokens = projected_qk.shape[0]
-        token_mask = md.token_mask
         if num_tokens == 0:
             return torch.zeros((0, self.packed_output_width), dtype=torch.int32, device=projected_qk.device)
+        pad_slot_start = self.pad_slot_start if self.total_blocks > 1 else None
+        token_mask = md.get_token_mask(pad_slot_start)
         q, raw_keys = projected_qk.split(
             [
                 self.index_n_heads * self.index_head_dim,
@@ -1056,8 +1283,8 @@ class HpuQSAIndexer(nn.Module):
         q = self.q_layernorm(q.reshape(-1, self.index_head_dim)).reshape(-1, self.index_n_heads, self.index_head_dim)
         q = hpu_apply_qsa_rope(self.rotary_emb, positions_1d, q)
 
-        self._pool_and_store(raw_keys, md, logical_positions, request_slots, token_mask)
-        block_indices, visible = self._select_blocks(q, md, logical_positions, request_slots, token_mask, seq_lens)
+        self._pool_and_store(raw_keys, positions_1d, md, logical_positions, token_mask)
+        block_indices, visible = self._select_blocks(q, md, logical_positions, token_mask, seq_lens)
         return self._expand_plan(block_indices, logical_positions, visible, token_mask)
 
 
@@ -1085,9 +1312,10 @@ def hpu_qsa_sparse_paged_attention(
     * prefill: context-side tokens resolve through the flattened block table
       (active request's context blocks, row 0); in-chunk tokens resolve
       through this step's slot_mapping rows;
-    * decode: tokens resolve through the request-major block table rebuilt
-      from block_list + block_groups via the occurrence scan; the current
-      step's token (lp == seq_len - 1) resolves via slot_mapping.
+    * decode: O(1) lookup via ``qsa_block_table_dev`` (zero host syncs, zero
+      O(M^2) occurrence scan), with current-step tokens resolved via
+      ``slot_mapping``; falls back to occurrence scan if ``qsa_block_table_dev``
+      is absent.
     """
     num_tokens, num_heads, head_dim = query.shape
     device = query.device
@@ -1097,7 +1325,7 @@ def hpu_qsa_sparse_paged_attention(
     sel_width = packed_plan.shape[1] - 1
     plan = packed_plan[:, :-1].to(torch.int64)
     counts = packed_plan[:, -1].to(torch.int64).clamp_min(0)
-    is_token = (plan >= 0) & (torch.arange(sel_width, device=device).unsqueeze(0) < counts.unsqueeze(1))
+    is_token = (plan >= 0) & (torch.arange(sel_width, device=device, dtype=torch.int64).unsqueeze(0) < counts.unsqueeze(1))
     token_pos = plan.clamp_min(0)  # request-relative logical positions
     slab_k = key_cache.reshape(key_cache.shape[0], -1)
     slab_v = value_cache.reshape(value_cache.shape[0], -1)
@@ -1119,52 +1347,61 @@ def hpu_qsa_sparse_paged_attention(
         in_chunk = token_pos >= md.ctx0
         chunk_row = (token_pos - md.ctx0).clamp(0, num_tokens - 1)
         if slots is not None and slots.numel():
-            page_in = slots[chunk_row.clamp(max=slots.numel() - 1)] // block_size
+            page_in = torch.div(slots[chunk_row.clamp(max=slots.numel() - 1)], block_size, rounding_mode="floor")
             page_in = torch.where((chunk_row < md.qlen) & in_chunk, page_in, torch.full_like(page_in, -1))
         else:
             page_in = torch.full_like(token_pos, -1)
         page = torch.where(in_chunk & is_token, page_in, ctx_page)
     else:
-        # Rebuild the token-row-major block table via the occurrence scan.
-        # Under spec_tokens > 1, block_groups is indexed by token row 0..B*T-1
-        # (for spec_tokens == 1 this reduces directly to request index 0..B-1).
-        groups = md.block_groups.reshape(-1).to(torch.int64) \
-            if md.block_groups is not None else None
-        blist = md.block_list.reshape(-1).to(torch.int64) \
-            if md.block_list is not None else None
         tok_idx = torch.arange(num_tokens, device=device, dtype=torch.int64)
-        req_of_token = torch.div(
-            tok_idx,
-            md.spec_tokens,
-            rounding_mode="floor",
-        ).clamp(max=max(md.num_real_reqs - 1, 0))
-        page = torch.full_like(token_pos, -1)
-        if os.environ.get("VLLM_CONTIGUOUS_PA", "").lower() in ("1", "true", "yes"):
-            raise RuntimeError("VLLM_CONTIGUOUS_PA=true is not supported for Qwen4Exp (occurrence scan assumes non-contiguous layout)")
-        if groups is not None and blist is not None and groups.numel() and \
-                md.num_real_reqs > 0:
-            valid_entry = (groups >= 0) & (groups < num_tokens) & (blist >= 0)
-            r_of_entry = groups.clamp(0, num_tokens - 1)
-            base = torch.arange(groups.numel(), device=device)
-            same_req = valid_entry.unsqueeze(0) & (r_of_entry.unsqueeze(1) == r_of_entry.unsqueeze(0))
-            occ = (same_req & (base.unsqueeze(1) > base.unsqueeze(0))).sum(1)
-            max_blocks = int(seq_lens.max().item()) // block_size + 1 \
-                if seq_lens.numel() else 1
-            if valid_entry.any():
-                max_blocks = max(max_blocks, int(occ[valid_entry].max().item()) + 1)
-            table = torch.full((num_tokens, max_blocks), -1, dtype=torch.int64, device=device)
-            table[r_of_entry[valid_entry], occ[valid_entry]] = \
-                blist[valid_entry]
-            logical_block = torch.div(token_pos, block_size, rounding_mode="floor")
-            page = table[tok_idx.unsqueeze(1).expand_as(token_pos),
-                         logical_block.clamp(max=max_blocks - 1)]
-        # In-step tokens (lp in [seq_len - spec_tokens, logical_position]): slot_mapping.
-        sl_per_tok = seq_lens[req_of_token]
-        step_start = (sl_per_tok - md.spec_tokens).clamp_min(0)
+        bt = md.qsa_block_table_dev
+        if bt is not None and bt.dim() == 2 and bt.shape[0] > 0 and bt.shape[1] > 0:
+            B_bt = int(bt.shape[0])
+            max_cols = int(bt.shape[1])
+            toks_per_req = max(1, num_tokens // B_bt)
+            req_of_token = torch.div(tok_idx, toks_per_req, rounding_mode="floor").clamp(max=B_bt - 1)
+            logical_block = torch.div(token_pos, block_size, rounding_mode="floor").clamp(0, max_cols - 1)
+            # Flat 1-D index_select avoids materializing [num_tokens, max_cols] and 2-D gather.
+            bt_idx = (req_of_token.unsqueeze(1) * max_cols + logical_block).reshape(-1)
+            page = bt.reshape(-1).index_select(0, bt_idx).view(num_tokens, sel_width).to(torch.int64)
+        else:
+            toks_per_req = md.spec_tokens
+            req_of_token = torch.div(
+                tok_idx,
+                toks_per_req,
+                rounding_mode="floor",
+            ).clamp(max=max(seq_lens.shape[0] - 1, 0))
+            groups = md.block_groups.reshape(-1).to(torch.int64) \
+                if md.block_groups is not None else None
+            blist = md.block_list.reshape(-1).to(torch.int64) \
+                if md.block_list is not None else None
+            page = torch.full_like(token_pos, -1)
+            if os.environ.get("VLLM_CONTIGUOUS_PA", "").lower() in ("1", "true", "yes"):
+                raise RuntimeError("VLLM_CONTIGUOUS_PA=true is not supported for Qwen4Exp (occurrence scan assumes non-contiguous layout)")
+            if groups is not None and blist is not None and groups.numel() and \
+                    md.num_real_reqs > 0:
+                valid_entry = (groups >= 0) & (groups < num_tokens) & (blist >= 0)
+                r_of_entry = groups.clamp(0, num_tokens - 1)
+                base = torch.arange(groups.numel(), device=device)
+                same_req = valid_entry.unsqueeze(0) & (r_of_entry.unsqueeze(1) == r_of_entry.unsqueeze(0))
+                occ = (same_req & (base.unsqueeze(1) > base.unsqueeze(0))).sum(1)
+                max_blocks = int(seq_lens.max().item()) // block_size + 1 \
+                    if seq_lens.numel() else 1
+                if valid_entry.any():
+                    max_blocks = max(max_blocks, int(occ[valid_entry].max().item()) + 1)
+                table = torch.full((num_tokens, max_blocks), -1, dtype=torch.int64, device=device)
+                table[r_of_entry[valid_entry], occ[valid_entry]] = \
+                    blist[valid_entry]
+                logical_block = torch.div(token_pos, block_size, rounding_mode="floor")
+                page = table[tok_idx.unsqueeze(1).expand_as(token_pos),
+                             logical_block.clamp(max=max_blocks - 1)]
+        # In-step tokens (lp in [seq_len - toks_per_req, logical_position]): slot_mapping.
+        sl_per_tok = seq_lens[req_of_token.clamp(max=max(seq_lens.shape[0] - 1, 0))]
+        step_start = (sl_per_tok - toks_per_req).clamp_min(0)
         in_chunk = (token_pos >= step_start.unsqueeze(1)) & (token_pos <= logical_positions.unsqueeze(1))
         if slots is not None and slots.numel():
             step_row = (
-                (req_of_token * md.spec_tokens).unsqueeze(1) + (token_pos - step_start.unsqueeze(1))
+                (req_of_token * toks_per_req).unsqueeze(1) + (token_pos - step_start.unsqueeze(1))
             ).clamp(0, slots.numel() - 1)
             page_in = torch.div(slots[step_row], block_size, rounding_mode="floor")
             page = torch.where(
@@ -1176,25 +1413,42 @@ def hpu_qsa_sparse_paged_attention(
     page_off = token_pos % block_size
     phys_slot = page * block_size + page_off
     phys_slot = torch.where((page >= 0) & is_token, phys_slot, torch.zeros_like(phys_slot))
-    gather = phys_slot.clamp(max=max_slot)
+    gather = phys_slot.clamp(0, max_slot)
 
-    # Chunk along num_tokens so [chunk, sel_width, num_kv_heads, head_dim] stays
-    # bounded (~537 MiB in FP32 for chunk=128) even for >2K/32K sparse prefills.
+    # Chunk along num_tokens so gather working set stays bounded even for >2K/262K prefills.
+    # For FP8 KV cache, gather 1-byte float8_e4m3fn first (2x less HBM bandwidth), then
+    # dequantize to BF16 and run BF16 MME BMM for Q@K^T and P@V with FP32 softmax.
     num_queries_per_kv = num_heads // num_kv_heads
     scale = head_dim**-0.5
     q_chunk = 128
+    is_fp8_kv = slab_k.dtype == torch.float8_e4m3fn
+    use_hpu_fp8_cast = is_fp8_kv and slab_k.device.type == "hpu"
     for t0 in range(0, num_tokens, q_chunk):
         t1 = min(t0 + q_chunk, num_tokens)
         ct = t1 - t0
-        g_slice = gather[t0:t1]
-        keys = slab_k[g_slice].view(ct, sel_width, num_kv_heads, head_dim)
-        values = slab_v[g_slice].view(ct, sel_width, num_kv_heads, head_dim)
-        q_grouped = query[t0:t1].float().view(ct, num_kv_heads, num_queries_per_kv, head_dim)
-        att = torch.einsum("tgqd,tsgd->tgqs", q_grouped, keys.float()) * scale
+        g_flat = gather[t0:t1].reshape(-1)
+        keys_raw = slab_k.index_select(0, g_flat).view(ct, sel_width, num_kv_heads, head_dim)
+        vals_raw = slab_v.index_select(0, g_flat).view(ct, sel_width, num_kv_heads, head_dim)
+        if use_hpu_fp8_cast:
+            keys_bf16 = torch.ops.hpu.cast_from_fp8(keys_raw, 1.0, torch.bfloat16)
+            vals_bf16 = torch.ops.hpu.cast_from_fp8(vals_raw, 1.0, torch.bfloat16)
+        else:
+            keys_bf16 = keys_raw.to(query.dtype)
+            vals_bf16 = vals_raw.to(query.dtype)
+        bg = ct * num_kv_heads
+        q_b = query[t0:t1].to(keys_bf16.dtype).view(
+            ct, num_kv_heads, num_queries_per_kv, head_dim
+        ).reshape(bg, num_queries_per_kv, head_dim)
+        k_b = keys_bf16.transpose(1, 2).reshape(bg, sel_width, head_dim)
+        v_b = vals_bf16.transpose(1, 2).reshape(bg, sel_width, head_dim)
+        att = torch.bmm(q_b, k_b.transpose(1, 2)).float().view(
+            ct, num_kv_heads, num_queries_per_kv, sel_width
+        ) * scale
         att = att.masked_fill(~is_token[t0:t1, None, None, :], float("-inf"))
         probs = torch.softmax(att, dim=-1)
         probs = torch.nan_to_num(probs, nan=0.0)
-        acc = torch.einsum("tgqs,tsgd->tgqd", probs, values.float()).reshape(ct, num_heads, head_dim).to(query.dtype)
+        probs_b = probs.to(vals_bf16.dtype).reshape(bg, num_queries_per_kv, sel_width)
+        acc = torch.bmm(probs_b, v_b).reshape(ct, num_heads, head_dim)
         # Epilogue: BF16-round the normalized output before the FP32 gate.
         gate = torch.sigmoid(output_gate[t0:t1].reshape(ct, num_heads, head_dim).float())
         out[t0:t1] = (acc.float() * gate).to(query.dtype)
@@ -1290,6 +1544,23 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
+        self.kv_cache_dtype = kv_cache_dtype_str_to_dtype(
+            cache_config.cache_dtype, vllm_config.model_config
+        )
+        if self.kv_cache_dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+            raise NotImplementedError(
+                f"Qwen4Exp QSA supports bfloat16 and float8_e4m3fn KV cache, got {self.kv_cache_dtype}"
+            )
+        self._attn_block_size = 128
+        _cr = int(config.indexer_compress_ratio)
+        _ihd = int(config.indexer_head_dim)
+        # Companion paged indexer memory per token in BF16:
+        # compressed_cache (32 * 128 * 2 = 8 KiB) + raw_key_ring (8 * 128 * 2 = 2 KiB)
+        # per 128-token kernel block => 80 bytes/token.
+        self.qsa_companion_bytes_per_token: int = (
+            (self._attn_block_size // _cr + 2 * _cr) * _ihd * 2
+        ) // self._attn_block_size
+
         self.layer_name = f"{prefix}.attn"
         self.attn_type = "DECODER"
         self.num_slots = num_slots
@@ -1300,8 +1571,12 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
         self.max_model_len = int(vllm_config.model_config.max_model_len)
         # Native HPU PagedAttention ops for the exact dense-decode fast path
         # (when active context <= indexer_budget, QSA selects 100% of tokens).
-        self.k_cache = VLLMKVCache()
-        self.v_cache = VLLMKVCache(is_v_cache=True)
+        if self.kv_cache_dtype == torch.float8_e4m3fn:
+            self.k_cache: VLLMKVCache = VLLMFP8KVCache()
+            self.v_cache: VLLMKVCache = VLLMFP8KVCache()
+        else:
+            self.k_cache = VLLMKVCache()
+            self.v_cache = VLLMKVCache(is_v_cache=True)
         self.matmul_qk = Matmul()
         self.matmul_av = Matmul()
         self.batch2block_matmul = B2BMatmul()
@@ -1337,26 +1612,53 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
         # AttentionSpec allocation hands us (kc, vc, k_scales, v_scales).
         if isinstance(kv_cache, (tuple, list)):
             self.kv_cache = (kv_cache[0], kv_cache[1])
+            kc = kv_cache[0]
         else:
             self.kv_cache = kv_cache
+            kc = kv_cache
+        if isinstance(kc, torch.Tensor) and kc.ndim >= 1 and kc.shape[0] > 0:
+            total_kv_slots = int(kc.shape[0])
+            attn_block_size = self._attn_block_size
+            if total_kv_slots < attn_block_size:
+                attn_block_size = total_kv_slots
+            assert total_kv_slots % self.indexer.compress_ratio == 0, (
+                f"QSA KV cache slots ({total_kv_slots}) must be divisible by "
+                f"compress_ratio ({self.indexer.compress_ratio})"
+            )
+            assert attn_block_size % self.indexer.compress_ratio == 0, (
+                f"QSA attn_block_size ({attn_block_size}) must be divisible by "
+                f"compress_ratio ({self.indexer.compress_ratio})"
+            )
+            total_blocks = max(1, total_kv_slots // attn_block_size)
+            self.indexer.allocate_paged_cache(
+                total_blocks=total_blocks,
+                attn_block_size=attn_block_size,
+                device=kc.device,
+            )
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+        kv_dtype = kv_cache_dtype_str_to_dtype(
+            vllm_config.cache_config.cache_dtype, vllm_config.model_config
+        )
         return FullAttentionSpec(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_dim,
             head_size_v=self.head_dim,
-            dtype=torch.bfloat16,
+            dtype=kv_dtype,
         )
 
     def get_kv_cache_config(self, vllm_config: VllmConfig):
         from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+        kv_dtype = kv_cache_dtype_str_to_dtype(
+            vllm_config.cache_config.cache_dtype, vllm_config.model_config
+        )
         spec = FullAttentionSpec(
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=self.num_kv_heads,
             head_size=self.head_dim,
             head_size_v=self.head_dim,
-            dtype=torch.bfloat16,
+            dtype=kv_dtype,
         )
         return FullAttentionManager.layer_config(spec)
 
@@ -1372,6 +1674,64 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
         return q, k, v, gate
 
     _FAST_INDEXER_RING: bool = os.environ.get("VLLM_HPU_QWEN4_FAST_INDEXER_RING", "1") != "0"
+
+    def _store_kv_rows(
+        self,
+        kc: torch.Tensor,
+        vc: torch.Tensor,
+        key: torch.Tensor,
+        v: torch.Tensor,
+        slots: torch.Tensor,
+        token_mask: torch.Tensor,
+    ) -> None:
+        total_slots = int(kc.shape[0])
+        if total_slots <= 0:
+            return
+        k_3d = key.view(-1, self.num_kv_heads, self.head_dim)
+        v_3d = v.view(-1, self.num_kv_heads, self.head_dim)
+        pad_slot_start = self.indexer.pad_slot_start
+        if self.indexer.total_blocks > 1 and pad_slot_start > 0 and slots.numel() >= k_3d.shape[0]:
+            # Sync-free KV store (both prompt and decode): route invalid/padding rows to the
+            # trailing scratch slot, avoiding dynamic boolean indexing and PT_COMPILE_ONLY_MODE
+            # uninitialized-mask issues during warmup.
+            slots_i32 = slots[:k_3d.shape[0]].to(torch.int32)
+            keep = (slots_i32 >= 0) & (slots_i32 < pad_slot_start) & token_mask
+            keep_i32 = keep.to(torch.int32)
+            scratch_slot = total_slots - 1
+            safe_slots = (
+                keep_i32 * slots_i32.clamp(0, total_slots - 1) + (1 - keep_i32) * scratch_slot
+            ).to(torch.int64)
+            if kc.dtype == torch.float8_e4m3fn:
+                if kc.device.type == "hpu":
+                    k_3d = torch.ops.hpu.cast_to_fp8_v2(k_3d, 1.0, False, False, torch.float8_e4m3fn)[0]
+                    v_3d = torch.ops.hpu.cast_to_fp8_v2(v_3d, 1.0, False, False, torch.float8_e4m3fn)[0]
+                else:
+                    k_3d = k_3d.to(kc.dtype)
+                    v_3d = v_3d.to(vc.dtype)
+            elif kc.dtype != k_3d.dtype:
+                k_3d = k_3d.to(kc.dtype)
+                v_3d = v_3d.to(vc.dtype)
+            kc.index_copy_(0, safe_slots, k_3d)
+            vc.index_copy_(0, safe_slots, v_3d)
+            return
+
+        keep = (slots >= 0) & (slots < total_slots) & token_mask
+        if keep.any():
+            k_sel = k_3d[keep]
+            v_sel = v_3d[keep]
+            if kc.dtype == torch.float8_e4m3fn:
+                if kc.device.type == "hpu":
+                    k_sel = torch.ops.hpu.cast_to_fp8_v2(k_sel, 1.0, False, False, torch.float8_e4m3fn)[0]
+                    v_sel = torch.ops.hpu.cast_to_fp8_v2(v_sel, 1.0, False, False, torch.float8_e4m3fn)[0]
+                else:
+                    k_sel = k_sel.to(kc.dtype)
+                    v_sel = v_sel.to(vc.dtype)
+            elif kc.dtype != k_sel.dtype:
+                k_sel = k_sel.to(kc.dtype)
+                v_sel = v_sel.to(vc.dtype)
+            keep_slots = slots[keep].to(torch.int64)
+            kc.index_copy_(0, keep_slots, k_sel)
+            vc.index_copy_(0, keep_slots, v_sel)
 
     @torch.compiler.disable
     def _forward_sparse_or_prefill(
@@ -1392,15 +1752,10 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
             qlen = md.qlen
             kc, vc = self.kv_cache
             slots = md.slot_mapping.reshape(-1).to(torch.long)
-            keep = (slots >= 0) & (slots < kc.shape[0]) & md.token_mask
-            if keep.any():
-                k_rows = key.reshape(-1, self.kv_size)
-                v_rows = v.reshape(-1, self.kv_size)
-                kc.view(kc.shape[0], -1).index_copy_(0, slots[keep], k_rows[keep])
-                vc.view(vc.shape[0], -1).index_copy_(0, slots[keep], v_rows[keep])
+            self._store_kv_rows(kc, vc, key, v, slots, md.token_mask)
 
-            # Maintain indexer compressed side-cache if >2048 context is reachable.
-            if self.max_model_len > self.indexer.token_topk and qlen > 0:
+            # Maintain paged indexer side-cache if >2048 context is reachable.
+            if self.max_model_len > self.indexer.token_topk and qlen > 0 and self.indexer.total_blocks > 0:
                 k_w = getattr(self.indexer, "_index_k_weight", None)
                 if k_w is not None and hidden_states.dtype == k_w.dtype:
                     raw_k = torch.nn.functional.linear(hidden_states[:qlen], k_w)
@@ -1408,8 +1763,15 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
                     projected_qk, _ = self.indexer.index_qk_proj(hidden_states[:qlen])
                     raw_k = projected_qk[:, self.indexer.index_n_heads * self.indexer.index_head_dim:]
                     raw_k = raw_k.view(qlen, self.indexer.index_kv_heads, self.indexer.index_head_dim)[:, 0, :]
-                slot_id = int(md.request_slots[0].item()) % self.num_slots
                 ratio = self.indexer.compress_ratio
+                attn_block_size = self.indexer.attn_block_size
+                ring_cap = self.indexer.ring_cap
+                total_blocks = self.indexer.total_blocks
+                total_groups = total_blocks * self.indexer.groups_per_block
+                total_kv_slots = total_blocks * attn_block_size
+                cc_flat = self.indexer.compressed_cache.view(-1, self.indexer.index_head_dim)
+                ring_flat = self.indexer.raw_key_ring.view(-1, self.indexer.index_head_dim)
+                q_slots = slots[:qlen].clamp(0, total_kv_slots - 1)
                 n_full = qlen // ratio
                 if n_full > 0:
                     pooled = raw_k[:n_full * ratio].view(n_full, ratio, self.indexer.index_head_dim).mean(dim=1)
@@ -1417,10 +1779,19 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
                     first_idx = torch.arange(n_full, device=hidden_states.device, dtype=torch.int64) * ratio
                     first_pos = positions_1d[first_idx].to(torch.int64)
                     pooled = hpu_apply_qsa_rope(self.rotary_emb, first_pos, pooled).squeeze(1)
-                    self.indexer.compressed_cache[slot_id, :n_full].copy_(pooled.to(self.indexer.compressed_cache.dtype))
+                    phys_groups = torch.div(q_slots[first_idx], ratio, rounding_mode="floor").clamp(0, total_groups - 1)
+                    cc_flat.index_copy_(0, phys_groups, pooled.to(cc_flat.dtype))
                 rem = qlen % ratio
                 if rem > 0:
-                    self.indexer.raw_key_ring[slot_id, :rem].copy_(raw_k[n_full * ratio:].to(self.indexer.raw_key_ring.dtype))
+                    tail_idx = n_full * ratio + torch.arange(rem, device=hidden_states.device, dtype=torch.int64)
+                    tail_slots = q_slots[tail_idx]
+                    tail_blk = torch.div(tail_slots, attn_block_size, rounding_mode="floor").clamp(0, total_blocks - 1)
+                    tail_ring = tail_slots % ring_cap
+                    ring_flat.index_copy_(
+                        0,
+                        tail_blk * ring_cap + tail_ring,
+                        raw_k[n_full * ratio:].to(ring_flat.dtype),
+                    )
 
             q_4d = query[:qlen].view(1, qlen, self.num_heads, self.head_dim).transpose(1, 2)
             k_4d = key[:qlen].view(1, qlen, self.num_kv_heads, self.head_dim).transpose(1, 2)
@@ -1438,27 +1809,23 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
             output, _ = self.o_proj(out_full)
             return output
 
-        logical_positions = md.logical_positions()
-        seq_lens = md.seq_lens_per_request()
+        logical_positions = md.logical_positions(positions_1d)
+        seq_lens = md.seq_lens_per_request(positions_1d)
         projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
         plan = self.indexer(
             projected_qk,
             positions_1d,
             md,
             logical_positions,
-            md.request_slots,
             seq_lens,
         )
 
-        # Store the main K/V rows via slot_mapping (real rows only).
+        # Store the main K/V rows via slot_mapping (real rows only; sync-free in decode).
         kc, vc = self.kv_cache
         slots = md.slot_mapping.reshape(-1).to(torch.long)
-        keep = (slots >= 0) & (slots < kc.shape[0]) & md.token_mask
-        if keep.any():
-            k_rows = key.reshape(-1, self.kv_size)
-            v_rows = v.reshape(-1, self.kv_size)
-            kc.view(kc.shape[0], -1).index_copy_(0, slots[keep], k_rows[keep])
-            vc.view(vc.shape[0], -1).index_copy_(0, slots[keep], v_rows[keep])
+        pad_slot_start = self.indexer.pad_slot_start if self.indexer.total_blocks > 1 else None
+        token_mask = md.get_token_mask(pad_slot_start)
+        self._store_kv_rows(kc, vc, key, v, slots, token_mask)
 
         query_3d = query.view(-1, self.num_heads, self.head_dim)
         attn_out = hpu_qsa_sparse_paged_attention(
@@ -1521,23 +1888,29 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
         # indexer_budget (2048) tokens, QSA selects 100% of tokens, so HPU
         # native flat_pa is mathematically exact with zero host syncs.
         raw_md = md.raw_attn_metadata
+        has_qsa_bt = getattr(raw_md, "qsa_block_table_dev", None) is not None
+        dense_budget_ok = (
+            self.max_model_len <= self.indexer.token_topk
+            or md.qsa_dense_decode_ok
+            or (
+                not has_qsa_bt
+                and raw_md.block_list is not None
+                and int(raw_md.block_list.shape[0]) * md.block_size <= self.indexer.token_topk
+            )
+        )
         can_dense_pa = (
             not md.is_prompt
             and raw_md.block_list is not None
             and raw_md.block_mapping is not None
             and raw_md.attn_bias is not None
             and raw_md.block_groups is not None
-            and (
-                self.max_model_len <= self.indexer.token_topk
-                or md.qsa_dense_decode_ok
-                or int(raw_md.block_list.shape[0]) * md.block_size <= self.indexer.token_topk
-            )
+            and dense_budget_ok
         )
         if can_dense_pa:
             kc, vc = self.kv_cache
-            # Keep indexer side-cache updated only when long contexts (>2048) are reachable
-            # and this attention receives per-request state slots (main model; MTP draft has state_indices=None).
-            if self.max_model_len > self.indexer.token_topk and self.num_slots > 0 and md.state_indices is not None:
+            # Maintain paged indexer side-cache for BOTH main model (10 QSA layers)
+            # AND MTP drafter (1 QSA layer, state_indices=None) using slot_mapping.
+            if self.max_model_len > self.indexer.token_topk and self.indexer.total_blocks > 0:
                 positions_1d = hpu_qsa_positions_1d(rope_positions)
                 k_w = getattr(self.indexer, "_index_k_weight", None)
                 if k_w is not None and hidden_states.dtype == k_w.dtype:
@@ -1546,88 +1919,144 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
                     projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
                     raw_k = projected_qk[:, self.indexer.index_n_heads * self.indexer.index_head_dim:]
                     raw_k = raw_k.view(num_tokens, self.indexer.index_kv_heads, self.indexer.index_head_dim)[:, 0, :]
-                sl_src = md.decode_total_seq_lens if md.decode_total_seq_lens is not None else md.seq_lens_tensor
                 ratio = self.indexer.compress_ratio
+                attn_block_size = self.indexer.attn_block_size
+                ring_cap = self.indexer.ring_cap
+                groups_per_block = self.indexer.groups_per_block
+                total_blocks = self.indexer.total_blocks
+                total_groups = total_blocks * groups_per_block
+                total_kv_slots = total_blocks * attn_block_size
+                pad_block = self.indexer.pad_block_id
+                pad_slot_start = self.indexer.pad_slot_start
+                pad_group = pad_block * groups_per_block
+
                 ring = self.indexer.raw_key_ring
                 ring_flat = ring.view(-1, self.indexer.index_head_dim)
                 cc = self.indexer.compressed_cache
                 cc_flat = cc.view(-1, self.indexer.index_head_dim)
-                if md.spec_tokens > 1:
-                    _, store_safe, valid_b = md.decode_spec_slots(self.num_slots)
-                    req_slots = store_safe[:, -1]
+
+                sm = raw_md.slot_mapping.reshape(-1)[:num_tokens].to(torch.int32)
+                if total_blocks > 1:
+                    valid_tok = (sm >= 0) & (sm < pad_slot_start)
+                else:
+                    valid_tok = (sm >= 0) & (sm < total_kv_slots)
+                valid_tok_i32 = valid_tok.to(torch.int32)
+                # Pure int32 arithmetic: HPU miscompiles int32 torch.where inside torch.compile.
+                safe_slot = valid_tok_i32 * sm.clamp(0, total_kv_slots - 1) + (1 - valid_tok_i32) * pad_slot_start
+                phys_block = torch.div(safe_slot, attn_block_size, rounding_mode="floor").clamp(0, total_blocks - 1)
+                phys_group = torch.div(safe_slot, ratio, rounding_mode="floor").clamp(0, total_groups - 1)
+                ring_rem = safe_slot % ring_cap
+                grp_rem = safe_slot % ratio
+                grp_half = (phys_group % 2) * ratio
+                ring_flat_idx = (phys_block * ring_cap + ring_rem).clamp(0, total_blocks * ring_cap - 1)
+                offsets = torch.arange(ratio, device=ring.device, dtype=torch.int32).unsqueeze(0)
+                pos_1d_i32 = positions_1d[:num_tokens].to(torch.int32)
+
+                if md.spec_tokens > 1 and self._FAST_INDEXER_RING and md.spec_tokens <= ratio:
+                    # T <= 4: all B*T ring indices are pairwise distinct, and at most ONE
+                    # token per request has grp_rem == ratio - 1 (even across 127->128 boundaries).
+                    B, T = md.num_decodes, md.spec_tokens
+                    ring_flat.index_copy_(0, ring_flat_idx.to(torch.int64), raw_k.to(ring.dtype))
+                    phys_block_bt = phys_block.view(B, T)
+                    phys_group_bt = phys_group.view(B, T)
+                    grp_rem_bt = grp_rem.view(B, T)
+                    grp_half_bt = grp_half.view(B, T)
+                    valid_bt = valid_tok.view(B, T)
+                    pos_bt = pos_1d_i32.view(B, T)
+
+                    commit_blk = torch.full((B, ), pad_block, dtype=torch.int32, device=ring.device)
+                    commit_grp = torch.full((B, ), pad_group, dtype=torch.int32, device=ring.device)
+                    commit_half = torch.zeros((B, ), dtype=torch.int32, device=ring.device)
+                    commit_fpos = torch.zeros((B, ), dtype=torch.int32, device=ring.device)
+                    any_commit_i32 = torch.zeros((B, ), dtype=torch.int32, device=ring.device)
+                    for t in range(T):
+                        is_c_i32 = (valid_bt[:, t] & (grp_rem_bt[:, t] == (ratio - 1))).to(torch.int32)
+                        not_c_i32 = 1 - is_c_i32
+                        commit_blk = is_c_i32 * phys_block_bt[:, t] + not_c_i32 * commit_blk
+                        commit_grp = is_c_i32 * phys_group_bt[:, t] + not_c_i32 * commit_grp
+                        commit_half = is_c_i32 * grp_half_bt[:, t] + not_c_i32 * commit_half
+                        first_pos_t = (pos_bt[:, t] - (ratio - 1)).clamp_min(0)
+                        commit_fpos = is_c_i32 * first_pos_t + not_c_i32 * commit_fpos
+                        any_commit_i32 = (any_commit_i32 + is_c_i32).clamp(0, 1)
+
+                    gather_idx = (
+                        (commit_blk * ring_cap + commit_half).unsqueeze(1) + offsets
+                    ).clamp(0, total_blocks * ring_cap - 1)
+                    group_keys = ring_flat.index_select(0, gather_idx.reshape(-1).to(torch.int64)).view(
+                        B, ratio, self.indexer.index_head_dim
+                    )
+                    pooled = self.indexer.k_layernorm(group_keys.mean(dim=1)).unsqueeze(1)
+                    pooled = hpu_apply_qsa_rope(self.rotary_emb, commit_fpos, pooled).squeeze(1)
+                    if total_blocks > 1:
+                        safe_cc_idx = (any_commit_i32 * commit_grp + (1 - any_commit_i32) * pad_group).clamp(
+                            0, total_groups - 1
+                        )
+                        cc_flat.index_copy_(0, safe_cc_idx.to(torch.int64), pooled.to(cc.dtype))
+                    else:
+                        cc_idx = commit_grp.to(torch.int64)
+                        prev_cc = cc_flat.index_select(0, cc_idx)
+                        cc_new = torch.where((any_commit_i32 > 0).unsqueeze(-1), pooled.to(cc.dtype), prev_cc)
+                        cc_flat.index_copy_(0, cc_idx, cc_new)
+                elif md.spec_tokens <= (ring_cap - ratio + 1):
+                    # T == 1 (including MTP draft steps) or T == 5 (k == 4):
+                    # With ring_cap == 8, all B*T ring writes are disjoint from earlier
+                    # committed halves, and unique commit tokens route non-commits to pad_group.
+                    ring_flat.index_copy_(0, ring_flat_idx.to(torch.int64), raw_k.to(ring.dtype))
+                    gather_idx = (
+                        (phys_block * ring_cap + grp_half).unsqueeze(1) + offsets
+                    ).clamp(0, total_blocks * ring_cap - 1)
+                    group_keys = ring_flat.index_select(0, gather_idx.reshape(-1).to(torch.int64)).view(
+                        num_tokens, ratio, self.indexer.index_head_dim
+                    )
+                    pooled = self.indexer.k_layernorm(group_keys.mean(dim=1)).unsqueeze(1)
+                    first_pos = (pos_1d_i32 - grp_rem).clamp_min(0)
+                    pooled = hpu_apply_qsa_rope(self.rotary_emb, first_pos, pooled).squeeze(1)
+                    commit = valid_tok & (grp_rem == (ratio - 1))
+                    if total_blocks > 1:
+                        commit_i32 = commit.to(torch.int32)
+                        safe_cc_idx = (commit_i32 * phys_group + (1 - commit_i32) * pad_group).clamp(
+                            0, total_groups - 1
+                        )
+                        cc_flat.index_copy_(0, safe_cc_idx.to(torch.int64), pooled.to(cc.dtype))
+                    else:
+                        cc_idx = phys_group.to(torch.int64)
+                        prev_cc = cc_flat.index_select(0, cc_idx)
+                        cc_new = torch.where(commit.unsqueeze(-1), pooled.to(cc.dtype), prev_cc)
+                        cc_flat.index_copy_(0, cc_idx, cc_new)
+                else:
+                    # General fallback for T > 5: step sequentially over T.
                     B, T = md.num_decodes, md.spec_tokens
                     raw_k_bt = raw_k.view(B, T, -1)
-                    if sl_src.numel() >= num_tokens:
-                        lp_bt = (sl_src.reshape(-1)[:num_tokens].to(torch.int32) - 1).clamp_min(0).view(B, T)
-                    else:
-                        sl_b = sl_src.reshape(-1)[:B].to(torch.int32)
-                        t_off = torch.arange(T, device=sl_b.device, dtype=torch.int32).unsqueeze(0)
-                        lp_bt = (sl_b.unsqueeze(1) - T + t_off).clamp_min(0)
-                    pos_bt = positions_1d[:num_tokens].to(torch.int32).view(B, T)
-                    if self._FAST_INDEXER_RING and T <= ratio:
-                        req_slots_i64 = req_slots.to(torch.int64)
-                        ring_b = ring.index_select(0, req_slots_i64)  # [B, ratio, D]
-                        commit_mean = torch.zeros(
-                            (B, self.indexer.index_head_dim), dtype=ring.dtype, device=ring.device
+                    ring_flat_idx_bt = ring_flat_idx.view(B, T)
+                    phys_block_bt = phys_block.view(B, T)
+                    phys_group_bt = phys_group.view(B, T)
+                    grp_rem_bt = grp_rem.view(B, T)
+                    grp_half_bt = grp_half.view(B, T)
+                    valid_bt = valid_tok.view(B, T)
+                    pos_bt = pos_1d_i32.view(B, T)
+                    for t in range(T):
+                        ring_flat.index_copy_(0, ring_flat_idx_bt[:, t].to(torch.int64), raw_k_bt[:, t].to(ring.dtype))
+                        gather_idx = (
+                            (phys_block_bt[:, t] * ring_cap + grp_half_bt[:, t]).unsqueeze(1) + offsets
+                        ).clamp(0, total_blocks * ring_cap - 1)
+                        group_keys = ring_flat.index_select(0, gather_idx.reshape(-1).to(torch.int64)).view(
+                            B, ratio, self.indexer.index_head_dim
                         )
-                        commit_grp = torch.zeros((B, ), dtype=torch.int32, device=ring.device)
-                        commit_fpos = torch.zeros((B, ), dtype=torch.int32, device=ring.device)
-                        any_commit_i32 = torch.zeros((B, ), dtype=torch.int32, device=ring.device)
-                        r_idx = torch.arange(ratio, device=ring.device, dtype=torch.int32).unsqueeze(0)
-                        for t in range(T):
-                            lp_t = lp_bt[:, t]
-                            rem_t = lp_t % ratio
-                            slot_eq = (r_idx == rem_t.unsqueeze(1)).unsqueeze(-1)
-                            ring_b = torch.where(slot_eq, raw_k_bt[:, t].to(ring.dtype).unsqueeze(1), ring_b)
-                            is_c_bool = valid_b & (rem_t == (ratio - 1))
-                            is_c_i32 = is_c_bool.to(torch.int32)
-                            mean_t = ring_b.mean(dim=1)
-                            commit_mean = torch.where(is_c_bool.unsqueeze(-1), mean_t, commit_mean)
-                            grp_t = torch.div(lp_t, ratio, rounding_mode="floor").clamp(0, self.max_rows_per_req - 1)
-                            first_pos_t = (pos_bt[:, t] - rem_t).clamp_min(0)
-                            commit_grp = is_c_i32 * grp_t + (1 - is_c_i32) * commit_grp
-                            commit_fpos = is_c_i32 * first_pos_t + (1 - is_c_i32) * commit_fpos
-                            any_commit_i32 = torch.clamp(any_commit_i32 + is_c_i32, 0, 1)
-                        ring.index_copy_(0, req_slots_i64, ring_b)
-                        pooled = self.indexer.k_layernorm(commit_mean).unsqueeze(1)
-                        pooled = hpu_apply_qsa_rope(self.rotary_emb, commit_fpos, pooled).squeeze(1)
-                        cc_idx = (req_slots * self.max_rows_per_req + commit_grp).to(torch.int64)
-                        prev_cc = cc_flat.index_select(0, cc_idx)
-                        any_commit_bool = any_commit_i32 > 0
-                        cc_new = torch.where(any_commit_bool.unsqueeze(-1), pooled.to(cc.dtype), prev_cc)
-                        cc_flat.index_copy_(0, cc_idx, cc_new)
-                    else:
-                        for t in range(T):
-                            lp_t = lp_bt[:, t]
-                            rem_t = lp_t % ratio
-                            ring_idx = (req_slots * ratio + rem_t).to(torch.int64)
-                            ring_flat.index_copy_(0, ring_idx, raw_k_bt[:, t].to(ring.dtype))
-                            grp_t = torch.div(lp_t, ratio, rounding_mode="floor").clamp(0, self.max_rows_per_req - 1)
-                            first_pos_t = (pos_bt[:, t] - rem_t).clamp_min(0)
-                            pooled_t = self.indexer.k_layernorm(ring.index_select(0, req_slots).mean(dim=1)).unsqueeze(1)
-                            pooled_t = hpu_apply_qsa_rope(self.rotary_emb, first_pos_t, pooled_t).squeeze(1)
-                            cc_idx = (req_slots * self.max_rows_per_req + grp_t).to(torch.int64)
+                        pooled_t = self.indexer.k_layernorm(group_keys.mean(dim=1)).unsqueeze(1)
+                        first_pos_t = (pos_bt[:, t] - grp_rem_bt[:, t]).clamp_min(0)
+                        pooled_t = hpu_apply_qsa_rope(self.rotary_emb, first_pos_t, pooled_t).squeeze(1)
+                        commit_t = valid_bt[:, t] & (grp_rem_bt[:, t] == (ratio - 1))
+                        if total_blocks > 1:
+                            c_i32 = commit_t.to(torch.int32)
+                            safe_cc_idx = (c_i32 * phys_group_bt[:, t] + (1 - c_i32) * pad_group).clamp(
+                                0, total_groups - 1
+                            )
+                            cc_flat.index_copy_(0, safe_cc_idx.to(torch.int64), pooled_t.to(cc.dtype))
+                        else:
+                            cc_idx = phys_group_bt[:, t].to(torch.int64)
                             prev_cc = cc_flat.index_select(0, cc_idx)
-                            commit_t = valid_b & (rem_t == (ratio - 1))
                             cc_new = torch.where(commit_t.unsqueeze(-1), pooled_t.to(cc.dtype), prev_cc)
                             cc_flat.index_copy_(0, cc_idx, cc_new)
-                else:
-                    sl = sl_src.reshape(-1)[:num_tokens].to(torch.int32)
-                    lp = (sl - 1).clamp_min(0)
-                    safe_slots, valid = md.decode_safe_slots(self.num_slots)
-                    rem = lp % ratio
-                    ring_idx = (safe_slots * ratio + rem).to(torch.int64)
-                    ring_flat.index_copy_(0, ring_idx, raw_k.to(ring.dtype))
-                    # Commit completed compress groups (rem == ratio - 1) into compressed_cache.
-                    grp = torch.div(lp, ratio, rounding_mode="floor").clamp(0, self.max_rows_per_req - 1)
-                    first_pos = (positions_1d[:num_tokens] - rem).clamp_min(0)
-                    pooled = self.indexer.k_layernorm(ring.index_select(0, safe_slots).mean(dim=1)).unsqueeze(1)
-                    pooled = hpu_apply_qsa_rope(self.rotary_emb, first_pos, pooled).squeeze(1)
-                    cc_idx = (safe_slots * self.max_rows_per_req + grp).to(torch.int64)
-                    prev_cc = cc_flat.index_select(0, cc_idx)
-                    commit = valid & (rem == (ratio - 1))
-                    cc_new = torch.where(commit.unsqueeze(-1), pooled.to(cc.dtype), prev_cc)
-                    cc_flat.index_copy_(0, cc_idx, cc_new)
 
             slot_mapping = raw_md.slot_mapping.reshape(-1)
             key_3d = key.view(-1, self.num_kv_heads, self.head_dim)
@@ -2881,7 +3310,7 @@ class HpuQwen4ExpModel(nn.Module):
         self.start_layer, self.end_layer, self.layers = make_layers(int(config.num_hidden_layers),
                                                                     get_layer,
                                                                     prefix=f"{prefix}.layers")
-        self._qsa_token_topk = int(getattr(config, "index_topk", 2048))
+        self._qsa_token_topk = int(getattr(config, "indexer_budget", getattr(config, "index_topk", 2048)))
         self.hyper_connection_mixer = HpuGatedResidual(
             config.hc_count,
             self.hidden_size,
@@ -3216,6 +3645,76 @@ class HpuQwen4ExpModel(nn.Module):
             object.__setattr__(self, "_hpu_decode_groups", tuple(groups))
             object.__setattr__(self, "_hpu_decode_folded_entry", True)
             object.__setattr__(self, "_hpu_decode_group_start", 0)
+
+            # Also build a zero-graph-break sparse decode plan for >2048 ctx
+            # (qsa_dense_decode_ok=False): split at every QSA layer so all GDN
+            # + PLE runs stay fused under skip_guard_on_all_nn_modules_unsafe
+            # with zero graph breaks, while each QSA layer dispatches through
+            # its per-layer _compile_region wrapper (static_modules=False).
+            qsa_indices = [
+                idx for idx, layer in enumerate(self.layers)
+                if getattr(layer, "layer_type", None) != "linear_attention"
+            ]
+            if qsa_indices and qsa_indices[0] > ple_idx:
+                first_qsa = qsa_indices[0]
+                sparse_entry_grp = HpuQwen4ExpDecodeEntryGroup(
+                    embed_tokens=self.embed_tokens,
+                    hc_count=self.hc_count,
+                    pre_layers=tuple(self.layers[:ple_idx]),
+                    ple_layer=ple_layer,
+                    post_layers=tuple(self.layers[ple_idx + 1:first_qsa]),
+                    final_mixer=None,
+                    return_multi_hidden=False,
+                )
+                entry_fwd = HpuQwen4ExpDecodeEntryGroup.forward
+                entry_code = entry_fwd.__code__.replace(co_name="forward_q4_sparse_entry")
+                entry_cls = type(
+                    "HpuQwen4ExpSparseDecodeEntryGroup",
+                    (HpuQwen4ExpDecodeEntryGroup, ),
+                    {"forward": types.FunctionType(entry_code, entry_fwd.__globals__, entry_code.co_name, entry_fwd.__defaults__, entry_fwd.__closure__)},
+                )
+                sparse_entry_grp.__class__ = entry_cls
+                sparse_entry_compiled = torch.compile(
+                    sparse_entry_grp,
+                    backend="hpu_backend",
+                    dynamic=False,
+                    options={
+                        "keep_input_mutations": True,
+                        "guard_filter_fn": torch.compiler.skip_guard_on_all_nn_modules_unsafe,
+                    },
+                )
+                sparse_steps: list[tuple[str, Any]] = []
+                qsa_set = set(qsa_indices)
+                idx = first_qsa
+                si = 0
+                while idx < len(self.layers):
+                    if idx in qsa_set:
+                        sparse_steps.append(("qsa", idx))
+                        idx += 1
+                    else:
+                        run_start = idx
+                        while idx < len(self.layers) and idx not in qsa_set:
+                            idx += 1
+                        run_layers = tuple(self.layers[run_start:idx])
+                        sgrp = HpuQwen4ExpDecodeLayerGroup(
+                            run_layers,
+                            final_mixer=None,
+                            return_multi_hidden=False,
+                        )
+                        scode = fwd.__code__.replace(co_name=f"forward_q4sg{si}")
+                        sgrp_cls = type(
+                            f"HpuQwen4ExpSparseDecodeLayerGroupG{si}",
+                            (HpuQwen4ExpDecodeLayerGroup, ),
+                            {"forward": types.FunctionType(scode, fwd.__globals__, scode.co_name, fwd.__defaults__, fwd.__closure__)},
+                        )
+                        sgrp.__class__ = sgrp_cls
+                        sparse_steps.append(("gdn_group", compile_fn(sgrp)))
+                        si += 1
+                object.__setattr__(
+                    self,
+                    "_hpu_sparse_decode_plan",
+                    (sparse_entry_compiled, tuple(sparse_steps)),
+                )
             return len(groups)
 
         start_idx = 0
@@ -3291,12 +3790,21 @@ class HpuQwen4ExpModel(nn.Module):
                 store_idx = ple_md.store_indices
                 assert store_idx is not None
                 gdn_acc = getattr(raw_md, "gdn_num_accepted", None)
+                qsa_bt = getattr(raw_md, "qsa_block_table_dev", None)
                 dec_key = (
                     num_tokens,
+                    ple_md.num_decodes,
+                    ple_md.spec_tokens,
+                    ple_md.qsa_max_blocks,
                     int(raw_md.block_list.shape[0]) if raw_md.block_list is not None else 0,
+                    raw_md.block_list.dtype if raw_md.block_list is not None else None,
                     tuple(raw_md.attn_bias.shape) if raw_md.attn_bias is not None else (),
-                    raw_md.block_mapping is not None,
-                    raw_md.block_groups is not None,
+                    tuple(raw_md.block_mapping.shape) if raw_md.block_mapping is not None else None,
+                    tuple(raw_md.block_groups.shape) if raw_md.block_groups is not None else None,
+                    raw_md.block_groups.dtype if raw_md.block_groups is not None else None,
+                    tuple(raw_md.slot_mapping.shape) if raw_md.slot_mapping is not None else None,
+                    raw_md.slot_mapping.dtype if raw_md.slot_mapping is not None else None,
+                    tuple(qsa_bt.shape) if qsa_bt is not None else None,
                     getattr(raw_md, "decode_total_seq_lens_tensor", None) is not None,
                     bool(getattr(raw_md, "direct_gdn_state", False)),
                     tuple(load_idx.shape),
@@ -3305,6 +3813,7 @@ class HpuQwen4ExpModel(nn.Module):
                     store_idx.dtype,
                     tuple(gdn_acc.shape) if gdn_acc is not None else None,
                     tuple(positions.shape),
+                    tuple(positions.stride()),
                     positions.dtype,
                     flat_input_ids.dtype,
                 )
@@ -3327,6 +3836,74 @@ class HpuQwen4ExpModel(nn.Module):
                 if self._return_mtp_multi_hidden:
                     return hidden_states, [block_output]
                 return hidden_states
+
+            sparse_plan = getattr(self, "_hpu_sparse_decode_plan", None)
+            if (sparse_plan is not None
+                    and ple_md is not None
+                    and not ple_md.is_prompt
+                    and not ple_md.qsa_dense_decode_ok
+                    and ple_md.state_indices is not None
+                    and ple_md.state_indices.numel() > 0):
+                sparse_entry, sparse_steps = sparse_plan
+                raw_md = ple_md.raw_attn_metadata
+                load_idx = ple_md.state_indices
+                store_idx = ple_md.store_indices
+                assert store_idx is not None
+                gdn_acc = getattr(raw_md, "gdn_num_accepted", None)
+                sparse_dec_key = (
+                    "sparse",
+                    num_tokens,
+                    bool(getattr(raw_md, "direct_gdn_state", False)),
+                    tuple(load_idx.shape),
+                    load_idx.dtype,
+                    tuple(store_idx.shape),
+                    store_idx.dtype,
+                    tuple(gdn_acc.shape) if gdn_acc is not None else None,
+                    tuple(positions.shape),
+                    tuple(positions.stride()),
+                    positions.dtype,
+                    flat_input_ids.dtype,
+                )
+                skip_now = self._skip_decode_guards and sparse_dec_key in self._warmed_decode_keys
+                if skip_now:
+                    with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
+                        hidden_states, block_output, injection, _ = sparse_entry(
+                            flat_input_ids, positions, load_idx, store_idx
+                        )
+                else:
+                    hidden_states, block_output, injection, _ = sparse_entry(
+                        flat_input_ids, positions, load_idx, store_idx
+                    )
+                for kind, target in sparse_steps:
+                    if kind == "gdn_group":
+                        if skip_now:
+                            with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
+                                hidden_states, block_output, injection = target(
+                                    hidden_states, block_output, injection, positions
+                                )
+                        else:
+                            hidden_states, block_output, injection = target(
+                                hidden_states, block_output, injection, positions
+                            )
+                    else:
+                        hidden_states, block_output, injection = self.layers[target](
+                            hidden_states=hidden_states,
+                            prev_block_output=block_output,
+                            prev_injection=injection,
+                            positions=positions,
+                            ple_md=ple_md,
+                            input_ids=None,
+                            is_decode=True,
+                        )
+                if not skip_now:
+                    self._warmed_decode_keys.add(sparse_dec_key)
+                multi_hidden, sample_hidden, _ = self.hyper_connection_mixer.combine_and_mix(
+                    hidden_states, block_output, injection
+                )
+                if self._return_mtp_multi_hidden:
+                    return sample_hidden, [multi_hidden]
+                del multi_hidden
+                return sample_hidden
 
             hidden_states = self.embed_input_ids(flat_input_ids)
         else:
@@ -3922,12 +4499,12 @@ class HpuQwen4ExpMultiTokenPredictor(nn.Module):
             self.hidden_size * self.hc_count,
             eps=float(config.rms_norm_eps),
         )
-        # Minimal 1-slot dummy indexer buffer (MTP drafter runs without per-request
-        # Mamba state slots; dense decode skips indexer writes when state_indices is None).
-        num_slots = 1
+        # Paged indexer buffers are allocated lazily inside bind_kv_cache (0 bytes here).
+        num_slots = 0
         max_len = int(vllm_config.model_config.max_model_len)
         compress_ratio = int(getattr(config, "indexer_compress_ratio", 4) or 4)
         max_rows_per_req = (max_len + compress_ratio - 1) // compress_ratio
+        self._max_model_len = max_len
         self.layers = nn.ModuleList([
             HpuQwen4ExpQSADecoderLayer(
                 vllm_config,
@@ -3948,7 +4525,7 @@ class HpuQwen4ExpMultiTokenPredictor(nn.Module):
             use_combine=False,
             prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
         )
-        self._qsa_token_topk = int(getattr(config, "index_topk", 2048))
+        self._qsa_token_topk = int(getattr(config, "indexer_budget", getattr(config, "index_topk", 2048)))
         self._warmed_decode_keys: set[tuple[Any, ...]] = set()
         self._skip_decode_guards: bool = (
             os.environ.get("VLLM_HPU_QWEN4_SKIP_DECODE_GUARDS", "1") != "0"
@@ -4088,21 +4665,47 @@ class HpuQwen4ExpMultiTokenPredictor(nn.Module):
         if md is None or md.is_prompt:
             return None
         raw_md = md.raw_attn_metadata
+        has_qsa_bt = getattr(raw_md, "qsa_block_table_dev", None) is not None
         dense_ok = (
-            md.qsa_dense_decode_ok
-            or (raw_md.block_list is not None
-                and int(raw_md.block_list.shape[0]) * md.block_size <= self._qsa_token_topk)
+            self._max_model_len <= self._qsa_token_topk
+            or md.qsa_dense_decode_ok
+            or (
+                not has_qsa_bt
+                and raw_md.block_list is not None
+                and int(raw_md.block_list.shape[0]) * md.block_size <= self._qsa_token_topk
+            )
         )
-        if not (dense_ok and raw_md.block_list is not None and raw_md.block_mapping is not None
+        # Sparse decode (>indexer_budget) breaks the graph at @torch.compiler.disable
+        # _forward_sparse_or_prefill; keep it out of the dense compiled graph cache
+        # so skip_guard_eval_unsafe never collides with sparse-trace differentiating guards.
+        if not dense_ok:
+            return None
+        if not (raw_md.block_list is not None and raw_md.block_mapping is not None
                 and raw_md.attn_bias is not None and raw_md.block_groups is not None):
             return None
+
+        def _tdesc(t: Any) -> tuple[tuple[int, ...], Any] | None:
+            return (tuple(t.shape), t.dtype) if isinstance(t, torch.Tensor) else None
+
         return (
             num_tokens,
-            int(raw_md.block_list.shape[0]),
-            tuple(raw_md.attn_bias.shape),
-            True,
-            getattr(raw_md, "decode_total_seq_lens_tensor", None) is not None,
+            md.num_decodes,
+            md.spec_tokens,
+            bool(md.qsa_dense_decode_ok),
+            md.qsa_max_blocks,
+            _tdesc(raw_md.block_list),
+            _tdesc(raw_md.block_mapping),
+            _tdesc(raw_md.block_groups),
+            _tdesc(raw_md.attn_bias),
+            _tdesc(raw_md.slot_mapping),
+            _tdesc(getattr(raw_md, "qsa_block_table_dev", None)),
+            _tdesc(getattr(raw_md, "load_indices_tensor", None)),
+            _tdesc(getattr(raw_md, "store_indices_tensor", None)),
+            _tdesc(getattr(raw_md, "decode_total_seq_lens_tensor", None)),
+            _tdesc(getattr(raw_md, "seq_lens_tensor", None)),
+            _tdesc(getattr(raw_md, "query_start_loc", None)),
             tuple(positions.shape),
+            tuple(positions.stride()),
             positions.dtype,
             input_ids.dtype,
             hidden_flat.dtype,
@@ -4140,6 +4743,9 @@ class HpuQwen4ExpMultiTokenPredictor(nn.Module):
                 if not skip_now:
                     self._warmed_decode_keys.add(dec_key)
                 return out
+            md = _get_hpu_metadata(num_tokens)
+            if md is not None and not md.is_prompt and self.num_mtp_layers == 1:
+                return self._forward_decode_compiled(input_ids.reshape(-1), positions, hidden_flat)
 
         compiled_prefill = getattr(self, "_compiled_prefill_step", None)
         if compiled_prefill is not None and inputs_embeds is None and input_ids is not None:
@@ -4319,6 +4925,17 @@ class HpuQwen4ExpMTP(nn.Module):
                     if not skip_now:
                         warmed_set.add(fused_key)
                     return out
+                md = _get_hpu_metadata(num_tokens)
+                if md is not None and not md.is_prompt and self.model.num_mtp_layers == 1:
+                    if last_token_indices.dtype not in (torch.int32, torch.int64):
+                        last_token_indices = last_token_indices.to(torch.int32)
+                    if return_next_step_state:
+                        return self._forward_decode_and_next_impl(
+                            input_ids.reshape(-1), pos, hidden_flat, last_token_indices
+                        )
+                    return self._forward_decode_and_argmax_impl(
+                        input_ids.reshape(-1), pos, hidden_flat, last_token_indices
+                    )
         return self.model(
             input_ids=input_ids,
             positions=positions,

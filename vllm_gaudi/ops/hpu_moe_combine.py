@@ -36,7 +36,106 @@ import os
 
 import torch
 
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
 _TPC_MOE_MAX_DRAWS = max(128, min(1024, int(os.environ.get("VLLM_HPU_TPC_MOE_MAX_DRAWS", "1024"))))
+_W4A8_LOGGED = False
+
+
+def _u32_to_i32(v: int) -> int:
+    return v - 0x100000000 if v >= 0x80000000 else v
+
+
+# Exact 16-entry FP8 E4M3 codebooks matching tpc/src/qwen4_moe_w4a8_gaudi2.hpp.
+_W4A8_INT4_LUT: tuple[int, int, int, int] = (
+    _u32_to_i32(0x44403800),  # [ 0, +1, +2, +3]
+    _u32_to_i32(0x4E4C4A48),  # [+4, +5, +6, +7]
+    _u32_to_i32(0xCACCCED0),  # [-8, -7, -6, -5]
+    _u32_to_i32(0xB8C0C4C8),  # [-4, -3, -2, -1]
+)
+_W4A8_FP4_E2M1_LUT: tuple[int, int, int, int] = (
+    _u32_to_i32(0x3C383000),  # [+0.0, +0.5, +1.0, +1.5]
+    _u32_to_i32(0x4C484440),  # [+2.0, +3.0, +4.0, +6.0]
+    _u32_to_i32(0xBCB8B080),  # [-0.0, -0.5, -1.0, -1.5]
+    _u32_to_i32(0xCCC8C4C0),  # [-2.0, -3.0, -4.0, -6.0]
+)
+
+
+def _hpu_mark_step() -> None:
+    try:
+        import habana_frameworks.torch.core as htcore
+        htcore.mark_step()
+    except ImportError:
+        pass
+
+
+def _resolve_w4a8_moe_mode(e: int, inter: int, h: int) -> str | None:
+    raw = os.environ.get("VLLM_HPU_QWEN4_MOE_W4A8", "auto").strip().lower()
+    if raw in ("0", "false", "no"):
+        return None
+    if raw in ("", "auto"):
+        return "int4_g128" if (e == 256 and h == 2048 and inter == 512) else None
+    if raw in ("1", "true", "yes", "g128", "int4_g128"):
+        return "int4_g128"
+    if raw in ("pc", "int4_pc"):
+        return "int4_pc"
+    if raw in ("fp4", "fp4_g128"):
+        return "fp4_g128"
+    return None
+
+
+def _valid_w4a8_scale(scale: torch.Tensor, e: int, out_dim: int, in_dim: int) -> bool:
+    if scale.ndim == 2:
+        return scale.shape == (e, out_dim)
+    if scale.ndim == 3:
+        return (
+            scale.shape[0] == e
+            and scale.shape[1] > 0
+            and scale.shape[2] > 0
+            and out_dim % scale.shape[1] == 0
+            and in_dim % scale.shape[2] == 0
+        )
+    return False
+
+
+def _dequant_fp8_chunk(w_chunk: torch.Tensor, s_chunk: torch.Tensor) -> torch.Tensor:
+    ec, out_dim, in_dim = w_chunk.shape
+    s_f32 = s_chunk.to(device=w_chunk.device, dtype=torch.float32)
+    if s_f32.ndim == 2:
+        return w_chunk.float() * s_f32.unsqueeze(-1)
+    sm, sk = s_f32.shape[1], s_f32.shape[2]
+    bm, bk = out_dim // sm, in_dim // sk
+    return (w_chunk.float().view(ec, sm, bm, sk, bk) * s_f32.view(ec, sm, 1, sk, 1)).view(ec, out_dim, in_dim)
+
+
+def _quantize_w4_chunk(w_f32: torch.Tensor, mode: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize [Ec, out_dim, in_dim] f32 weights to 4-bit nibbles (int32 in 0..15) and f32 scales."""
+    ec, out_dim, in_dim = w_f32.shape
+    group_size = 128 if mode != "int4_pc" else in_dim
+    n_w_groups = in_dim // group_size
+    w_g = w_f32.view(ec, out_dim, n_w_groups, group_size)
+    if mode == "fp4_g128":
+        scale = (w_g.abs().amax(dim=-1) / 6.0).clamp_min(1e-12)
+        mag = (w_g / scale.unsqueeze(-1)).abs()
+        code = (
+            (mag >= 0.25).to(torch.int32)
+            + (mag >= 0.75).to(torch.int32)
+            + (mag >= 1.25).to(torch.int32)
+            + (mag >= 1.75).to(torch.int32)
+            + (mag >= 2.5).to(torch.int32)
+            + (mag >= 3.5).to(torch.int32)
+            + (mag >= 5.0).to(torch.int32)
+        )
+        nib = (code + (w_g < 0).to(torch.int32) * 8).view(ec, out_dim, in_dim)
+        return nib, scale
+    w_min = w_g.amin(dim=-1)
+    w_max = w_g.amax(dim=-1)
+    scale = torch.maximum((-w_min) / 8.0, w_max / 7.0).clamp_min(1e-12)
+    q_i32 = torch.round(w_g / scale.unsqueeze(-1)).clamp(-8.0, 7.0).to(torch.int32)
+    nib = torch.where(q_i32 < 0, q_i32 + 16, q_i32).view(ec, out_dim, in_dim)
+    return nib, scale
 
 
 def _dynamic_quant(data: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -237,6 +336,131 @@ def pack_tpc_swiglu_fp8_moe_weights(layer) -> bool:
     return True
 
 
+def can_pack_tpc_w4a8_moe(layer) -> bool:
+    """Return True if layer's FP8 silu MoE weights can be online-quantized for Gaudi2 W4A8 TPC kernels."""
+    from vllm_gaudi.models.inkling2.hpu.tpc_ops import has_tpc_w4a8_moe
+
+    if not has_tpc_w4a8_moe():
+        return False
+    w13 = getattr(layer, "w13_weight", None)
+    w2 = getattr(layer, "w2_weight", None)
+    s13 = getattr(layer, "w13_weight_scale_inv", None)
+    s2 = getattr(layer, "w2_weight_scale_inv", None)
+    if w13 is None or w2 is None or s13 is None or s2 is None:
+        return False
+    if w13.dtype != torch.float8_e4m3fn or w2.dtype != torch.float8_e4m3fn:
+        return False
+    if w13.ndim != 3 or w2.ndim != 3:
+        return False
+    e, two_i, h = w13.shape
+    if two_i % 2 != 0:
+        return False
+    inter = two_i // 2
+    if w2.shape != (e, h, inter):
+        return False
+    if _resolve_w4a8_moe_mode(e, inter, h) is None:
+        return False
+    return (
+        1 <= e <= 256
+        and h > 0
+        and h % 256 == 0
+        and (h // 4) <= 640
+        and inter > 0
+        and inter % 128 == 0
+        and (inter // 4) <= 384
+        and (inter // 128) <= 32
+        and _valid_w4a8_scale(s13, e, two_i, h)
+        and _valid_w4a8_scale(s2, e, h, inter)
+    )
+
+
+def pack_tpc_w4a8_moe_weights(layer) -> bool:
+    """Online-quantize FP8 (block-128 or per-channel) MoE weights in 32-expert chunks into W4A8 TPC layout."""
+    global _W4A8_LOGGED
+    if not can_pack_tpc_w4a8_moe(layer):
+        return False
+
+    e, two_i, h = layer.w13_weight.shape
+    inter = two_i // 2
+    mode = _resolve_w4a8_moe_mode(e, inter, h)
+    assert mode is not None
+    n_w13_blks = inter // 128
+    n_w2_blks = h // 256
+    n_w13_groups = 1 if mode == "int4_pc" else (h // 128)
+    n_w2_groups = 1 if mode == "int4_pc" else (inter // 128)
+    device = layer.w13_weight.device
+    chunk_size = 32
+
+    w13_packed = torch.empty((e, n_w13_blks, h // 2, 256), dtype=torch.uint8, device=device)
+    s13_packed = torch.empty((e, n_w13_groups, two_i), dtype=torch.float32, device=device)
+    for start in range(0, e, chunk_size):
+        end = min(start + chunk_size, e)
+        ec = end - start
+        w_f32 = _dequant_fp8_chunk(layer.w13_weight.data[start:end], layer.w13_weight_scale_inv.data[start:end])
+        nib, sc = _quantize_w4_chunk(w_f32, mode)
+        p = nib.view(ec, 2, n_w13_blks, 128, h).permute(0, 2, 4, 1, 3).contiguous()
+        p = p.view(ec * n_w13_blks * (h // 2), 2, 2, 64, 2).permute(0, 3, 2, 4, 1).contiguous().view(-1, 2)
+        w13_packed[start:end].copy_(
+            (p[:, 0] + p[:, 1] * 16).to(torch.uint8).view(ec, n_w13_blks, h // 2, 256)
+        )
+        s13_t = sc.view(ec, 2, n_w13_blks, 128, n_w13_groups).permute(0, 4, 2, 1, 3).contiguous()
+        s13_packed[start:end].copy_(
+            s13_t.view(ec * n_w13_groups * n_w13_blks, 2, 64, 2)
+            .permute(0, 1, 3, 2)
+            .contiguous()
+            .view(ec, n_w13_groups, two_i)
+        )
+        del w_f32, nib, sc, p, s13_t
+        _hpu_mark_step()
+
+    layer.register_buffer("_tpc_w13_packed", w13_packed, persistent=False)
+    layer.register_buffer("_tpc_s13_packed", s13_packed, persistent=False)
+    # Free w13 storage immediately before allocating w2_packed to keep peak HBM low during load.
+    layer.w13_weight.data = layer.w13_weight.data.new_empty((0,))
+    layer.w13_weight_scale_inv.data = layer.w13_weight_scale_inv.data.new_empty((0,))
+    _hpu_mark_step()
+
+    w2_packed = torch.empty((e, n_w2_blks, inter // 2, 256), dtype=torch.uint8, device=device)
+    s2_packed = torch.empty((e, n_w2_groups, h), dtype=torch.float32, device=device)
+    for start in range(0, e, chunk_size):
+        end = min(start + chunk_size, e)
+        ec = end - start
+        w_f32 = _dequant_fp8_chunk(layer.w2_weight.data[start:end], layer.w2_weight_scale_inv.data[start:end])
+        nib, sc = _quantize_w4_chunk(w_f32, mode)
+        p = nib.view(ec * n_w2_blks, 256, n_w13_blks, 64, 2).permute(0, 2, 4, 3, 1).contiguous()
+        p = p.view(ec * n_w2_blks * n_w13_blks * 2, 32, 2, 2, 128).permute(0, 1, 3, 4, 2).contiguous()
+        p = p.view(ec * n_w2_blks * n_w13_blks * 2 * 32, 2, 64, 2, 2).permute(0, 2, 1, 3, 4).contiguous().view(-1, 2)
+        w2_packed[start:end].copy_(
+            (p[:, 0] + p[:, 1] * 16).to(torch.uint8).view(ec, n_w2_blks, inter // 2, 256)
+        )
+        s2_t = sc.view(ec, n_w2_blks, 2, 128, n_w2_groups).permute(0, 4, 1, 2, 3).contiguous()
+        s2_packed[start:end].copy_(
+            s2_t.view(ec * n_w2_groups * n_w2_blks * 2, 64, 2)
+            .permute(0, 2, 1)
+            .contiguous()
+            .view(ec, n_w2_groups, h)
+        )
+        del w_f32, nib, sc, p, s2_t
+        _hpu_mark_step()
+
+    layer.register_buffer("_tpc_w2_packed", w2_packed, persistent=False)
+    layer.register_buffer("_tpc_s2_packed", s2_packed, persistent=False)
+    layer._tpc_moe_meta = (e, inter, h)
+    layer._tpc_w4a8_lut = _W4A8_FP4_E2M1_LUT if mode == "fp4_g128" else _W4A8_INT4_LUT
+    layer._tpc_w4a8_mode = mode
+    layer._use_tpc_swiglu_moe = True
+    layer._use_tpc_w4a8_moe = True
+    layer.w2_weight.data = layer.w2_weight.data.new_empty((0,))
+    layer.w2_weight_scale_inv.data = layer.w2_weight_scale_inv.data.new_empty((0,))
+    layer.moe_op = None
+    _hpu_mark_step()
+
+    if not _W4A8_LOGGED:
+        _W4A8_LOGGED = True
+        logger.info("Enabled Gaudi2 TPC W4A8 MoE (%s, E=%d, H=%d, I=%d)", mode, e, h, inter)
+    return True
+
+
 def _tpc_swiglu_fp8_moe_chunk(
     layer,
     x_chunk: torch.Tensor,
@@ -278,7 +502,38 @@ def _tpc_swiglu_fp8_moe_chunk(
     x_q_i32 = x_fp8.contiguous().view(torch.int32)
     x_sc_1d = x_sc.reshape(-1).float().contiguous()
 
-    if m >= 2 and m * topk <= _TPC_MOE_MAX_DRAWS and has_tpc_moe_grouped():
+    if getattr(layer, "_use_tpc_w4a8_moe", False):
+        lut0, lut1, lut2, lut3 = layer._tpc_w4a8_lut
+        group_meta, group_count = torch.ops.custom_op.inkling2_moe_group_experts(
+            local_ids, num_experts, n_groups, hidden // 256
+        )
+        act_f8, act_sc = torch.ops.custom_op.qwen4_moe_w4a8_w13(
+            x_q_i32,
+            x_sc_1d,
+            layer._tpc_w13_packed,
+            layer._tpc_s13_packed,
+            local_w,
+            group_meta,
+            group_count,
+            fp8_max,
+            lut0,
+            lut1,
+            lut2,
+            lut3,
+        )
+        partial = torch.ops.custom_op.qwen4_moe_w4a8_w2(
+            act_f8.view(m, topk, inter).view(torch.int32),
+            act_sc.view(m, topk, n_groups),
+            layer._tpc_w2_packed,
+            layer._tpc_s2_packed,
+            group_meta,
+            group_count,
+            lut0,
+            lut1,
+            lut2,
+            lut3,
+        )
+    elif m >= 2 and m * topk <= _TPC_MOE_MAX_DRAWS and has_tpc_moe_grouped():
         group_meta, group_count = torch.ops.custom_op.inkling2_moe_group_experts(
             local_ids, num_experts, n_groups, hidden // 256
         )

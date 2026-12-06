@@ -115,6 +115,15 @@ def has_tpc_moe_grouped() -> bool:
     return _env_enabled("INKLING2_TPC_MOE_GROUPED") and has_tpc_moe()
 
 
+def has_tpc_w4a8_moe() -> bool:
+    return (
+        _env_enabled("INKLING2_TPC_W4A8_MOE", "1")
+        and has_tpc_moe_grouped()
+        and hasattr(torch.ops.custom_op, "qwen4_moe_w4a8_w13")
+        and hasattr(torch.ops.custom_op, "qwen4_moe_w4a8_w2")
+    )
+
+
 def has_tpc_attn_res() -> bool:
     return _env_enabled("INKLING2_TPC_ATTN_RES") and ensure_tpc_ops_loaded()
 

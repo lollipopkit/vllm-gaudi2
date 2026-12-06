@@ -7,6 +7,8 @@
 
 #include "hpu_custom_op_pt2.h"
 #include "inkling2_params.hpp"
+#define QWEN4_MOE_W4A8_PARAMS_ONLY
+#include "qwen4_moe_w4a8_gaudi2.hpp"
 
 namespace
 {
@@ -47,6 +49,10 @@ constexpr const char* kMoeGateGemvSplitkGuid = "inkling2_moe_gate_gemv_splitk_ga
 constexpr const char* kMoeSumSconvResSchema = "custom_op::inkling2_moe_sum_sconv_res_decode";
 constexpr const char* kMoeSumSconvPackSchema = "custom_op::inkling2_moe_sum_sconv_pack_decode";
 constexpr const char* kMoeSumSconvResGuid = "inkling2_moe_sum_sconv_res_decode_gaudi2";
+constexpr const char* kQwen4W4A8W13Schema = "custom_op::qwen4_moe_w4a8_w13";
+constexpr const char* kQwen4W4A8W13Guid = "qwen4_moe_w4a8_w13_gaudi2";
+constexpr const char* kQwen4W4A8W2Schema = "custom_op::qwen4_moe_w4a8_w2";
+constexpr const char* kQwen4W4A8W2Guid = "qwen4_moe_w4a8_w2_gaudi2";
 
 using W13Params = inkling2_tpc::MoeW13Params;
 using GroupExpertsParams = inkling2_tpc::MoeGroupExpertsParams;
@@ -62,6 +68,8 @@ using PairRmsParams = inkling2_tpc::PairRmsParams;
 using BlendRmsParams = inkling2_tpc::BlendRmsParams;
 using BlendRmsF8Params = inkling2_tpc::BlendRmsF8Params;
 using PagedAttnParams = inkling2_tpc::RelPagedAttnParams;
+using Qwen4W4A8W13Params = qwen4_w4a8_tpc::W13Params;
+using Qwen4W4A8W2Params = qwen4_w4a8_tpc::W2Params;
 
 // ---- Output meta & param fillers ----
 
@@ -134,6 +142,43 @@ habana::PartialOutputMetaDataVector W2GroupedOutputMeta(const at::Stack& inputs)
     const auto w2 = inputs[2].toTensor();
     const int64_t total = act.size(0) * act.size(1) * w2.size(1);
     return {{c10::ScalarType::BFloat16, {total, 256}}};
+}
+
+habana::PartialOutputMetaDataVector Qwen4W4A8W13OutputMeta(const at::Stack& inputs)
+{
+    const auto w13 = inputs[2].toTensor();
+    const auto tw = inputs[4].toTensor();
+    const int64_t total = tw.size(0) * tw.size(1) * w13.size(1);
+    return {{c10::ScalarType::Float8_e4m3fn, {total, 128}}, {c10::ScalarType::Float, {total}}};
+}
+
+std::shared_ptr<void> FillQwen4W4A8W13Params(const at::Stack& inputs, size_t& size)
+{
+    HPU_PARAMS_STUB(Qwen4W4A8W13Params);
+    params->fp8Max = static_cast<float>(inputs[7].toDouble());
+    params->lut[0] = static_cast<int32_t>(static_cast<uint32_t>(inputs[8].toInt()));
+    params->lut[1] = static_cast<int32_t>(static_cast<uint32_t>(inputs[9].toInt()));
+    params->lut[2] = static_cast<int32_t>(static_cast<uint32_t>(inputs[10].toInt()));
+    params->lut[3] = static_cast<int32_t>(static_cast<uint32_t>(inputs[11].toInt()));
+    return params;
+}
+
+habana::PartialOutputMetaDataVector Qwen4W4A8W2OutputMeta(const at::Stack& inputs)
+{
+    const auto act = inputs[0].toTensor();
+    const auto w2 = inputs[2].toTensor();
+    const int64_t total = act.size(0) * act.size(1) * w2.size(1);
+    return {{c10::ScalarType::BFloat16, {total, 256}}};
+}
+
+std::shared_ptr<void> FillQwen4W4A8W2Params(const at::Stack& inputs, size_t& size)
+{
+    HPU_PARAMS_STUB(Qwen4W4A8W2Params);
+    params->lut[0] = static_cast<int32_t>(static_cast<uint32_t>(inputs[6].toInt()));
+    params->lut[1] = static_cast<int32_t>(static_cast<uint32_t>(inputs[7].toInt()));
+    params->lut[2] = static_cast<int32_t>(static_cast<uint32_t>(inputs[8].toInt()));
+    params->lut[3] = static_cast<int32_t>(static_cast<uint32_t>(inputs[9].toInt()));
+    return params;
 }
 
 std::shared_ptr<void> FillNoParams(const at::Stack&, size_t& size)
@@ -388,6 +433,10 @@ bool Register()
                                             FillMoeSumSconvResParams);
     habana::custom_op::registerUserCustomOp(kMoeSumSconvPackSchema, kMoeSumSconvResGuid, MoeSumSconvPackOutputMeta,
                                             FillMoeSumSconvPackParams);
+    habana::custom_op::registerUserCustomOp(kQwen4W4A8W13Schema, kQwen4W4A8W13Guid, Qwen4W4A8W13OutputMeta,
+                                            FillQwen4W4A8W13Params);
+    habana::custom_op::registerUserCustomOp(kQwen4W4A8W2Schema, kQwen4W4A8W2Guid, Qwen4W4A8W2OutputMeta,
+                                            FillQwen4W4A8W2Params);
     return true;
 }
 
@@ -713,6 +762,43 @@ std::tuple<at::Tensor, at::Tensor> MoeSumSconvPackDecodeMeta(at::Tensor, at::Ten
     return {partial_res.new_empty_symint({partial_res.sym_size(0), partial_res.sym_size(1)}, opts),
             partial_res.new_empty_symint({partial_res.sym_size(0), 3, conv_state.sym_size(2)}, opts)};
 }
+
+std::tuple<at::Tensor, at::Tensor> Qwen4MoeW4A8W13(at::Tensor x_i32, at::Tensor x_scale, at::Tensor w13_w4_packed,
+                                                   at::Tensor s13_packed, at::Tensor topk_weights,
+                                                   at::Tensor group_meta, at::Tensor group_count,
+                                                   double fp8_max, int64_t lut0, int64_t lut1,
+                                                   int64_t lut2, int64_t lut3)
+{
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kQwen4W4A8W13Schema);
+    auto outs = op.execute({x_i32, x_scale, w13_w4_packed, s13_packed, topk_weights, group_meta, group_count,
+                            fp8_max, lut0, lut1, lut2, lut3});
+    return {outs[0], outs[1]};
+}
+
+std::tuple<at::Tensor, at::Tensor> Qwen4MoeW4A8W13Meta(at::Tensor, at::Tensor, at::Tensor w13_w4_packed, at::Tensor,
+                                                       at::Tensor topk_weights, at::Tensor, at::Tensor,
+                                                       double, int64_t, int64_t, int64_t, int64_t)
+{
+    const auto total = topk_weights.sym_size(0) * topk_weights.sym_size(1) * w13_w4_packed.sym_size(1);
+    return {w13_w4_packed.new_empty_symint({total, 128}, w13_w4_packed.options().dtype(c10::ScalarType::Float8_e4m3fn)),
+            w13_w4_packed.new_empty_symint({total}, w13_w4_packed.options().dtype(c10::ScalarType::Float))};
+}
+
+at::Tensor Qwen4MoeW4A8W2(at::Tensor act_i32, at::Tensor act_scale, at::Tensor w2_w4_packed, at::Tensor s2_packed,
+                          at::Tensor group_meta, at::Tensor group_count,
+                          int64_t lut0, int64_t lut1, int64_t lut2, int64_t lut3)
+{
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kQwen4W4A8W2Schema);
+    return op.execute({act_i32, act_scale, w2_w4_packed, s2_packed, group_meta, group_count,
+                       lut0, lut1, lut2, lut3})[0];
+}
+
+at::Tensor Qwen4MoeW4A8W2Meta(at::Tensor act_i32, at::Tensor, at::Tensor w2_w4_packed, at::Tensor,
+                              at::Tensor, at::Tensor, int64_t, int64_t, int64_t, int64_t)
+{
+    const auto total = act_i32.sym_size(0) * act_i32.sym_size(1) * w2_w4_packed.sym_size(1);
+    return w2_w4_packed.new_empty_symint({total, 256}, w2_w4_packed.options().dtype(c10::ScalarType::BFloat16));
+}
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(custom_op, m)
@@ -758,6 +844,11 @@ TORCH_LIBRARY_FRAGMENT(custom_op, m)
     m.def("inkling2_moe_sum_sconv_pack_decode(Tensor moe_partial, Tensor conv_state, Tensor load_slots, "
           "Tensor weight_t, Tensor partial_res, Tensor attn_out, Tensor new_kv_state, Tensor new_attn_state, "
           "float out_scale, int is_first, int stream_offset) -> (Tensor, Tensor)");
+    m.def("qwen4_moe_w4a8_w13(Tensor x_i32, Tensor x_scale, Tensor w13_w4_packed, Tensor s13_packed, "
+          "Tensor topk_weights, Tensor group_meta, Tensor group_count, float fp8_max, int lut0, int lut1, "
+          "int lut2, int lut3) -> (Tensor, Tensor)");
+    m.def("qwen4_moe_w4a8_w2(Tensor act_i32, Tensor act_scale, Tensor w2_w4_packed, Tensor s2_packed, "
+          "Tensor group_meta, Tensor group_count, int lut0, int lut1, int lut2, int lut3) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(custom_op, HPU, m)
 {
@@ -779,6 +870,8 @@ TORCH_LIBRARY_IMPL(custom_op, HPU, m)
     m.impl("inkling2_moe_gate_gemv_splitk", MoeGateGemvSplitk);
     m.impl("inkling2_moe_sum_sconv_res_decode", MoeSumSconvResDecode);
     m.impl("inkling2_moe_sum_sconv_pack_decode", MoeSumSconvPackDecode);
+    m.impl("qwen4_moe_w4a8_w13", Qwen4MoeW4A8W13);
+    m.impl("qwen4_moe_w4a8_w2", Qwen4MoeW4A8W2);
 }
 TORCH_LIBRARY_IMPL(custom_op, Meta, m)
 {
@@ -800,6 +893,8 @@ TORCH_LIBRARY_IMPL(custom_op, Meta, m)
     m.impl("inkling2_moe_gate_gemv_splitk", MoeGateGemvSplitkMeta);
     m.impl("inkling2_moe_sum_sconv_res_decode", MoeSumSconvResDecodeMeta);
     m.impl("inkling2_moe_sum_sconv_pack_decode", MoeSumSconvPackDecodeMeta);
+    m.impl("qwen4_moe_w4a8_w13", Qwen4MoeW4A8W13Meta);
+    m.impl("qwen4_moe_w4a8_w2", Qwen4MoeW4A8W2Meta);
 }
 
 static const bool kRegistered = Register();

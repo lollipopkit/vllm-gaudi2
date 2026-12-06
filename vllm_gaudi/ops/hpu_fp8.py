@@ -54,16 +54,13 @@ _HPU_MOE_GATHER_VERIFY_REL_ERR = 0.05
 # of them); it loses once g approaches local_experts (the dense gather + fp32 bmm
 # path is slower than the Habana op). See envs.py for the default rationale.
 _HPU_MOE_GATHER_RATIO = envs.VLLM_HPU_MOE_GATHER_RATIO
-if _HPU_MOE_GATHER or _HPU_TPC_MOE:
-    from vllm_gaudi.ops.hpu_moe_combine import (  # noqa: E402
-        gather_silu_fp8_moe,
-        pack_tpc_swiglu_fp8_moe_weights,
-        tpc_swiglu_fp8_moe,
-    )
-else:
-    gather_silu_fp8_moe = None  # type: ignore[assignment]
-    pack_tpc_swiglu_fp8_moe_weights = None  # type: ignore[assignment]
-    tpc_swiglu_fp8_moe = None  # type: ignore[assignment]
+from vllm_gaudi.ops.hpu_moe_combine import (
+    can_pack_tpc_w4a8_moe,
+    gather_silu_fp8_moe,
+    pack_tpc_swiglu_fp8_moe_weights,
+    pack_tpc_w4a8_moe_weights,
+    tpc_swiglu_fp8_moe,
+)
 
 if _HPU_MOE_GATHER_VERIFY:
     logger.info("MoE gather combine VERIFY mode enabled: comparing custom vs stock "
@@ -323,39 +320,48 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
         else:
             dispatch_fn = None
 
-        if self.block_quant and not envs.VLLM_HPU_FORCE_CHANNEL_FP8:
-            layer.moe_op = VllmMixtureOfExpertsOpFP8(
-                layer.global_num_experts,
-                num_experts,
-                experts_min,
-                experts_max,
-                dispatch_fn,
-            )
-        else:
-            layer.moe_op = VllmMixtureOfExpertsOpFP8PerChannel(
-                layer.global_num_experts,
-                num_experts,
-                experts_min,
-                experts_max,
-                dispatch_fn,
-            )
-        if self.block_quant:
-            layer = hpu_ops.fp8_block_moe_prepare_weights(layer, envs.VLLM_HPU_FORCE_CHANNEL_FP8)
-        else:
-            if self.quant_config.activation_scheme == "static":
-                if (layer.w13_input_scale is None or layer.w2_input_scale is None):
-                    raise ValueError("QuantConfig has static quantization, but found "
-                                     "activation scales are None.")
-                layer.w13_input_scale = torch.nn.Parameter(layer.w13_input_scale.max(), requires_grad=False)
-            layer = hpu_ops.fp8_channel_moe_prepare_weights(layer)
-
         layer._use_tpc_swiglu_moe = False
-        if (_HPU_TPC_MOE and self._moe_gather_ok and self.quant_config.activation_scheme != "static"
-                and pack_tpc_swiglu_fp8_moe_weights is not None
+        layer._use_tpc_w4a8_moe = False
+        w4a8_packed = False
+        if (_HPU_TPC_MOE and self.block_quant and self.quant_config.activation_scheme != "static"
                 and _normalize_moe_activation(layer.activation) == "silu"
                 and layer.moe_config.dp_size == 1
-                and getattr(layer, "expert_map", None) is None):
-            layer._use_tpc_swiglu_moe = pack_tpc_swiglu_fp8_moe_weights(layer)
+                and getattr(layer, "expert_map", None) is None
+                and can_pack_tpc_w4a8_moe(layer)):
+            w4a8_packed = pack_tpc_w4a8_moe_weights(layer)
+
+        if not w4a8_packed:
+            if self.block_quant and not envs.VLLM_HPU_FORCE_CHANNEL_FP8:
+                layer.moe_op = VllmMixtureOfExpertsOpFP8(
+                    layer.global_num_experts,
+                    num_experts,
+                    experts_min,
+                    experts_max,
+                    dispatch_fn,
+                )
+            else:
+                layer.moe_op = VllmMixtureOfExpertsOpFP8PerChannel(
+                    layer.global_num_experts,
+                    num_experts,
+                    experts_min,
+                    experts_max,
+                    dispatch_fn,
+                )
+            if self.block_quant:
+                layer = hpu_ops.fp8_block_moe_prepare_weights(layer, envs.VLLM_HPU_FORCE_CHANNEL_FP8)
+            else:
+                if self.quant_config.activation_scheme == "static":
+                    if (layer.w13_input_scale is None or layer.w2_input_scale is None):
+                        raise ValueError("QuantConfig has static quantization, but found "
+                                         "activation scales are None.")
+                    layer.w13_input_scale = torch.nn.Parameter(layer.w13_input_scale.max(), requires_grad=False)
+                layer = hpu_ops.fp8_channel_moe_prepare_weights(layer)
+
+            if (_HPU_TPC_MOE and self._moe_gather_ok and self.quant_config.activation_scheme != "static"
+                    and _normalize_moe_activation(layer.activation) == "silu"
+                    and layer.moe_config.dp_size == 1
+                    and getattr(layer, "expert_map", None) is None):
+                layer._use_tpc_swiglu_moe = pack_tpc_swiglu_fp8_moe_weights(layer)
 
         from vllm_gaudi.ops.hpu_gaudi2_fp8_tpc import has_qwen4_moe_softmax_topk
         layer._use_tpc_softmax_topk = (

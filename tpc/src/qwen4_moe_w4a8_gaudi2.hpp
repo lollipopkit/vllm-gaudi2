@@ -6,8 +6,10 @@
 
 #include <cstdint>
 
+#ifndef QWEN4_MOE_W4A8_PARAMS_ONLY
 #include "gc_interface.h"
 #include "tpc_kernel_lib_interface.h"
+#endif
 
 namespace qwen4_w4a8_tpc
 {
@@ -42,6 +44,7 @@ struct W2Params
 };
 }  // namespace qwen4_w4a8_tpc
 
+#ifndef QWEN4_MOE_W4A8_PARAMS_ONLY
 class Qwen4MoeW4A8W13Gaudi2
 {
 public:
@@ -61,7 +64,4 @@ public:
     tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
                                                  tpc_lib_api::HabanaKernelInstantiation* out_defs);
 };
-
-// Standalone dispatcher for tests (avoids modifying entry_points.cpp / proxy_entry_points.cpp).
-tpc_lib_api::GlueCodeReturn InstantiateQwen4W4A8Kernel(tpc_lib_api::HabanaKernelParams* in_defs,
-                                                       tpc_lib_api::HabanaKernelInstantiation* out_defs);
+#endif

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import contextlib
+import dataclasses
 import gc
 import math
 import habana_frameworks.torch as htorch
@@ -232,6 +233,23 @@ class HpuEagleProposer(EagleProposer):
             assert target_hidden_states.shape[-1] == self.hidden_size
 
         inner_model = getattr(self.model, "model", self.model)
+        prepared_step_bt: tuple[torch.Tensor, torch.Tensor] | None = None
+        if (common_attn_metadata is not None and not common_attn_metadata.is_prompt
+                and getattr(model_runner, "is_qwen4_exp", False)
+                and block_table_cpu_tensor.numel() > 0):
+            cur_qsa_bt = getattr(common_attn_metadata, "qsa_block_table_dev", None)
+            if cur_qsa_bt is None or cur_qsa_bt.shape[0] != batch_size:
+                prepared_step_bt = self._prepare_step_block_table_dev(
+                    block_table_cpu_tensor, batch_size, model_runner)
+                if hasattr(common_attn_metadata, "_replace"):
+                    common_attn_metadata = common_attn_metadata._replace(
+                        qsa_block_table_dev=prepared_step_bt[0])
+                elif dataclasses.is_dataclass(common_attn_metadata):
+                    common_attn_metadata = dataclasses.replace(
+                        common_attn_metadata,
+                        qsa_block_table_dev=prepared_step_bt[0])
+                else:
+                    common_attn_metadata.qsa_block_table_dev = prepared_step_bt[0]
         use_fused_k1 = (self.num_speculative_tokens == 1 and last_token_indices.numel() > 0
                         and getattr(inner_model, "supports_fused_k1_argmax", False))
         use_fused_step_next = (self.num_speculative_tokens >= 2 and last_token_indices.numel() > 0
@@ -340,8 +358,11 @@ class HpuEagleProposer(EagleProposer):
         if can_device_attn:
             step_attn_md = common_attn_metadata
             step_group_indices = lti_i32
-            block_table_dev, pad_slots_dev = self._prepare_step_block_table_dev(
-                block_table_cpu_tensor, batch_size, model_runner)
+            if prepared_step_bt is not None:
+                block_table_dev, pad_slots_dev = prepared_step_bt
+            else:
+                block_table_dev, pad_slots_dev = self._prepare_step_block_table_dev(
+                    block_table_cpu_tensor, batch_size, model_runner)
         else:
             # Prefill fallback: positions used by prepare_attn_metadata on CPU.
             if used_fused_step_next:
@@ -579,6 +600,10 @@ class HpuEagleProposer(EagleProposer):
             chunked_block_usage=None,
             chunked_block_groups=None,
             qsa_dense_decode_ok=bool(getattr(prev_attn_metadata, "qsa_dense_decode_ok", False)),
+            qsa_block_table_dev=(block_table_dev
+                                 if getattr(model_runner, "is_qwen4_exp", False)
+                                 else getattr(prev_attn_metadata, "qsa_block_table_dev", None)),
+            qsa_max_blocks=int(getattr(prev_attn_metadata, "qsa_max_blocks", 0)),
         )
         if not is_fake_hpu():
             attn_metadata.block_mapping = out_bm
@@ -721,6 +746,21 @@ class HpuEagleProposer(EagleProposer):
         # Note: block_table_cpu_tensor doesn't include the padding
         # which might smaller than the (padded) batch_size
         num_seq = block_table_cpu_tensor.shape[0]
+        is_qwen4 = bool(getattr(model_runner, "is_qwen4_exp", False))
+        qsa_budget = int(getattr(model_runner, "_qwen4_indexer_budget", 2048))
+        spec_k = int(self.num_speculative_tokens or 0)
+        max_seq_len = int(clamped_positions[:num_seq].max().item()) + 1 if num_seq > 0 else 0
+        qsa_dense_decode_ok = (
+            self.max_model_len <= qsa_budget
+            or (max_seq_len + spec_k) <= qsa_budget
+        )
+        if is_qwen4 and max_seq_len > 0:
+            qsa_eff_len = min(max_seq_len + spec_k, self.max_model_len)
+            raw_blks = max(1, (qsa_eff_len + block_size - 1) // block_size)
+            qsa_max_blocks = max(16, 1 << (raw_blks - 1).bit_length())
+        else:
+            qsa_max_blocks = 0
+        qsa_sparse_skip_flat_pa = is_qwen4 and not qsa_dense_decode_ok
 
         # Prepare block tables list
         # block_tables_list is a nested list of shape [num_seq, num_blocks]
@@ -730,12 +770,30 @@ class HpuEagleProposer(EagleProposer):
         num_blocks = num_blocks[:num_seq].clamp(max=block_table_cpu_tensor.shape[1]).tolist()
         block_tables_list = []
         block_table_np = block_table_cpu_tensor.numpy()  # numpy rows: a torch getitem per request is slow
-        for i, n in enumerate(num_blocks):
-            seq_block_table = block_table_np[i, :n].tolist()
-            assert len(seq_block_table) == n
-            block_tables_list.append(seq_block_table)
+        if qsa_sparse_skip_flat_pa:
+            for i, n in enumerate(num_blocks):
+                first_blk = ([int(block_table_np[i, 0])]
+                             if (n > 0 and block_table_np.shape[1] > 0) else [model_runner._PAD_BLOCK_ID])
+                block_tables_list.append(first_blk)
+        else:
+            for i, n in enumerate(num_blocks):
+                seq_block_table = block_table_np[i, :n].tolist()
+                assert len(seq_block_table) == n
+                block_tables_list.append(seq_block_table)
         # Needs to be resolved by defragmenter
         block_tables_list = model_runner.defragmenter.resolve_all(block_tables_list)
+
+        qsa_block_table_dev = None
+        if is_qwen4 and block_table_cpu_tensor.numel() > 0:
+            max_cols = block_table_cpu_tensor.shape[1]
+            bt_cpu = torch.full((batch_size, max_cols), model_runner._PAD_BLOCK_ID, dtype=torch.int32)
+            if num_seq > 0:
+                bt_slice = block_table_cpu_tensor[:num_seq].to(torch.int32, copy=True)
+                defrag = getattr(model_runner, "defragmenter", None)
+                if defrag is not None and defrag.enabled and getattr(defrag, "fwd_mapping_table", None):
+                    bt_slice.apply_(defrag.resolve)
+                bt_cpu[:num_seq] = bt_slice
+            qsa_block_table_dev = async_h2d_copy(bt_cpu, device=self.device)
 
         # Compute slot mapping in [batch_size, 1] shape
         clamped_positions = clamped_positions.view(-1, 1)
@@ -781,6 +839,9 @@ class HpuEagleProposer(EagleProposer):
             chunked_block_list=None,
             chunked_block_usage=None,
             chunked_block_groups=None,
+            qsa_dense_decode_ok=qsa_dense_decode_ok,
+            qsa_block_table_dev=qsa_block_table_dev,
+            qsa_max_blocks=qsa_max_blocks,
         )
 
         return common_attn_metadata

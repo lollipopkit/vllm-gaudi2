@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "inkling2_glue_common.hpp"
+#include "inkling2_moe_gaudi2.hpp"
 
 extern unsigned char _binary___qwen4_moe_w4a8_w13_gaudi2_o_start;
 extern unsigned char _binary___qwen4_moe_w4a8_w13_gaudi2_o_end;
@@ -49,8 +50,12 @@ tpc_lib_api::GlueCodeReturn Qwen4MoeW4A8W13Gaudi2::GetGcDefinitions(
     const uint64_t nWGroups = in_defs->inputTensors[S13].geometry.maxSizes[1];
     const uint64_t topK = in_defs->inputTensors[TOPK_WEIGHTS].geometry.maxSizes[0];
     const uint64_t M = topK * B;
+    const uint64_t metaCols = in_defs->inputTensors[GROUP_META].geometry.maxSizes[0];
 
-    if (K4 == 0 || K4 > 640 || B == 0 || tileW != 256 || nBlks == 0 || E == 0 || topK == 0 || M > 128 ||
+    if (K4 == 0 || K4 > 640 || B == 0 || tileW != 256 || nBlks == 0 || E == 0 || topK == 0 ||
+        M > Inkling2MoeGroupExpertsGaudi2::kMaxDraws ||
+        metaCols < 128 || metaCols > Inkling2MoeGroupExpertsGaudi2::kMaxGroups || (metaCols % 64) != 0 ||
+        metaCols < Inkling2MoeGroupExpertsGaudi2::MaxGroups(M, E) ||
         !IsPosFinite(params->fp8Max))
         return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
     if (nWGroups != 1 && ((K % 128) != 0 || nWGroups != K / 128))
@@ -64,7 +69,7 @@ tpc_lib_api::GlueCodeReturn Qwen4MoeW4A8W13Gaudi2::GetGcDefinitions(
     const uint64_t w13Sz[] = {256, K / 2, nBlks, E};
     const uint64_t s13Sz[] = {twoI, nWGroups, E};
     const uint64_t topkSz[] = {topK, B};
-    const uint64_t metaSz[] = {128, 8};
+    const uint64_t metaSz[] = {metaCols, 8};
     const uint64_t cntSz[] = {2};
     const uint64_t actSz[] = {128, totalItems};
     const uint64_t actScSz[] = {totalItems};
@@ -156,8 +161,12 @@ tpc_lib_api::GlueCodeReturn Qwen4MoeW4A8W2Gaudi2::GetGcDefinitions(
     const uint64_t E = in_defs->inputTensors[W2_W4].geometry.maxSizes[3];
     const uint64_t nWGroups = in_defs->inputTensors[S2].geometry.maxSizes[1];
     const uint64_t M = topK * B;
+    const uint64_t metaCols = in_defs->inputTensors[GROUP_META].geometry.maxSizes[0];
 
-    if (I4 == 0 || I4 > 384 || (I % 128) != 0 || topK == 0 || B == 0 || M > 128 ||
+    if (I4 == 0 || I4 > 384 || (I % 128) != 0 || topK == 0 || B == 0 ||
+        M > Inkling2MoeGroupExpertsGaudi2::kMaxDraws ||
+        metaCols < 128 || metaCols > Inkling2MoeGroupExpertsGaudi2::kMaxGroups || (metaCols % 64) != 0 ||
+        metaCols < Inkling2MoeGroupExpertsGaudi2::MaxGroups(M, E) ||
         tileW != 256 || nBlks == 0 || E == 0)
         return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
     const uint64_t nGroups = I / 128;
@@ -173,7 +182,7 @@ tpc_lib_api::GlueCodeReturn Qwen4MoeW4A8W2Gaudi2::GetGcDefinitions(
     const uint64_t actScSz[] = {nGroups, topK, B};
     const uint64_t w2Sz[] = {256, I / 2, nBlks, E};
     const uint64_t s2Sz[] = {H, nWGroups, E};
-    const uint64_t metaSz[] = {128, 8};
+    const uint64_t metaSz[] = {metaCols, 8};
     const uint64_t cntSz[] = {2};
     const uint64_t outSz[] = {256, totalItems};
 
@@ -221,22 +230,4 @@ tpc_lib_api::GlueCodeReturn Qwen4MoeW4A8W2Gaudi2::GetGcDefinitions(
 
     return CopyElf(out_defs, &_binary___qwen4_moe_w4a8_w2_gaudi2_o_start,
                    &_binary___qwen4_moe_w4a8_w2_gaudi2_o_end);
-}
-
-tpc_lib_api::GlueCodeReturn InstantiateQwen4W4A8Kernel(tpc_lib_api::HabanaKernelParams* in_defs,
-                                                       tpc_lib_api::HabanaKernelInstantiation* out_defs)
-{
-    if (in_defs == nullptr || out_defs == nullptr)
-        return tpc_lib_api::GLUE_FAILED;
-    if (strcmp(in_defs->guid.name, Qwen4MoeW4A8W13Gaudi2::kGuid) == 0)
-    {
-        Qwen4MoeW4A8W13Gaudi2 k;
-        return k.GetGcDefinitions(in_defs, out_defs);
-    }
-    if (strcmp(in_defs->guid.name, Qwen4MoeW4A8W2Gaudi2::kGuid) == 0)
-    {
-        Qwen4MoeW4A8W2Gaudi2 k;
-        return k.GetGcDefinitions(in_defs, out_defs);
-    }
-    return tpc_lib_api::GLUE_NODE_NOT_FOUND;
 }

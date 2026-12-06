@@ -72,7 +72,7 @@ from vllm.multimodal.inputs import PlaceholderRange
 from vllm.sampling_params import SamplingType
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import is_pin_memory_available
-from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size
+from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
 from vllm.utils.import_utils import LazyLoader
 from vllm.utils.jsontree import json_map_leaves
 from vllm_gaudi.utils import (HPUCompileConfig, is_fake_hpu, async_h2d_copy, getattr_nested, setattr_nested,
@@ -1772,7 +1772,8 @@ def trim_attn_metadata(metadata: HPUAttentionMetadataV1) -> object:
         'query_start_loc', 'query_start_loc_p', 'padding_mask_flat', 'blocks_caching_range',
         'mamba_chunks_to_block_mapping', 'seqlens_offsets_for_blocks', 'image_seg_ids', 'indexer_block_index',
         'direct_gdn_state', 'gdn_num_accepted', 'mamba_spec_load_indices', 'mamba_spec_store_indices',
-        'mamba_spec_conv_offsets', 'decode_total_seq_lens_tensor', 'qsa_dense_decode_ok'
+        'mamba_spec_conv_offsets', 'decode_total_seq_lens_tensor', 'qsa_dense_decode_ok',
+        'qsa_block_table_dev', 'qsa_max_blocks'
     ])
     return attention_metadata
 
@@ -1920,6 +1921,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.skip_warmup = get_config().skip_warmup
         # DSA indexer top-k width; None for models without a sparse attention indexer.
         self.dsa_index_topk = getattr(self.model_config.hf_text_config, "index_topk", None)
+        from vllm_gaudi.platform import is_qwen4_hybrid_model
+        self.is_qwen4_exp = is_qwen4_hybrid_model(self.model_config)
+        _qsa_budget = getattr(self.model_config.hf_text_config, "indexer_budget", None)
+        if _qsa_budget is None:
+            _qsa_budget = getattr(self.model_config.hf_text_config, "index_topk", None)
+        self._qwen4_indexer_budget = int(_qsa_budget) if _qsa_budget is not None else 2048
 
         model_config = self.model_config
         cache_config = self.cache_config
@@ -1927,10 +1934,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.device = device
         self.pin_memory = is_pin_memory_available()
         self.dtype = self.model_config.dtype
-        if cache_config.cache_dtype == "auto":
-            self.kv_cache_dtype = self.dtype
-        else:
-            self.kv_cache_dtype = STR_DTYPE_TO_TORCH_DTYPE[cache_config.cache_dtype]
+        self.kv_cache_dtype = kv_cache_dtype_str_to_dtype(cache_config.cache_dtype, model_config)
         self.kv_cache_dtype_str = HPU_TORCH_DTYPE_TO_STR_DTYPE[self.kv_cache_dtype]
         self.is_pooling_model = model_config.pooler_config is not None
         self._has_heterogeneous_layers: bool = False
@@ -5077,6 +5081,21 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Spec decode verify rows sit at context_len .. context_len + q - 1 and can cross into the next block.
         num_blocks = np.ceil(total_seq_lens_per_req / decode_block_size).astype(np.int32).tolist()
         num_tokens = max(num_tokens_per_req)
+        spec_k = (int(self.speculative_config.num_speculative_tokens)
+                  if (self.speculative_config is not None and self.speculative_config.num_speculative_tokens)
+                  else 0)
+        max_seq_len = int(total_seq_lens_per_req.max()) if total_seq_lens_per_req.size else 0
+        qsa_dense_decode_ok = (
+            self.max_model_len <= self._qwen4_indexer_budget
+            or (max_seq_len + spec_k) <= self._qwen4_indexer_budget
+        )
+        if self.is_qwen4_exp and max_seq_len > 0:
+            qsa_eff_len = min(max_seq_len + spec_k, self.max_model_len)
+            raw_blks = max(1, (qsa_eff_len + decode_block_size - 1) // decode_block_size)
+            qsa_max_blocks = max(16, 1 << (raw_blks - 1).bit_length())
+        else:
+            qsa_max_blocks = 0
+        qsa_sparse_skip_flat_pa = self.is_qwen4_exp and not qsa_dense_decode_ok
         # Spec decode to use seed buckets to get padded batch size. Mamba2
         # hybrids do so also for steps without drafts: their decode graphs
         # depend on the per-request batch, which warmup covers for seed buckets.
@@ -5084,7 +5103,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         # PAD FOR STATIC SHAPES.
         padded_batch_size: int
-        padded_batch_size = self.bucketing_manager.find_decode_bucket(num_decodes, sum(num_blocks), seek_buckets)[0]
+        pa_query_blocks = num_decodes if qsa_sparse_skip_flat_pa else sum(num_blocks)
+        padded_batch_size = self.bucketing_manager.find_decode_bucket(num_decodes, pa_query_blocks, seek_buckets)[0]
 
         # dp aware padding
         padded_batch_size += self.get_dp_padding(padded_batch_size)
@@ -5096,11 +5116,20 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         defrag_active = bool(defrag is not None and defrag.enabled and defrag.fwd_mapping_table)
         decode_req_ids_tuple = (tuple(self.input_batch.req_ids[:num_decodes])
                                 if scheduler_output is not None and not self.warmup_mode else None)
-        can_use_pa_cache = (scheduler_output is not None and not self.batch_changed
-                            and not self.warmup_mode and not defrag_active and self.dsa_index_topk is None
-                            and not self.model_has_chunked_attention)
-        if num_tokens == 1:
-            row_num_blocks_key = tuple(num_blocks)
+        can_save_pa_cache = (scheduler_output is not None and not self.warmup_mode
+                             and not defrag_active and self.dsa_index_topk is None
+                             and not self.model_has_chunked_attention)
+        can_use_pa_cache = can_save_pa_cache and not self.batch_changed
+        cur_bt_nb = None
+        if (can_save_pa_cache
+                and (self.is_qwen4_exp or self.use_async_spec_decode or self.speculative_config is not None)
+                and num_decodes > 0):
+            attn_bt = self.input_batch.block_table[self._get_attention_group_id_for_hybrid()]
+            cur_bt_nb = tuple(int(x) for x in attn_bt.num_blocks_per_row[:num_decodes])
+        if qsa_sparse_skip_flat_pa:
+            row_num_blocks_key: tuple = ("qsa_sparse", tuple(num_blocks), cur_bt_nb)
+        elif num_tokens == 1:
+            row_num_blocks_key = (tuple(num_blocks), cur_bt_nb) if cur_bt_nb is not None else tuple(num_blocks)
         else:
             row_num_blocks_list: list[int] = []
             for i in range(num_decodes):
@@ -5108,7 +5137,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 nt_i = num_tokens_per_req[i]
                 for j in range(num_tokens):
                     row_num_blocks_list.append((cl + j) // decode_block_size + 1 if j < nt_i else 1)
-            row_num_blocks_key = tuple(row_num_blocks_list)
+            row_num_blocks_key = ((tuple(row_num_blocks_list), cur_bt_nb)
+                                  if cur_bt_nb is not None else tuple(row_num_blocks_list))
         pa_cache_key = ((decode_req_ids_tuple, padded_batch_size, num_tokens, row_num_blocks_key)
                         if can_use_pa_cache else None)
         pa_cache_hit = bool(pa_cache_key is not None and self._decode_pa_cache_key == pa_cache_key
@@ -5285,10 +5315,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 mamba_spec_store_indices=None,
                 mamba_spec_conv_offsets=None,
                 decode_total_seq_lens_tensor=decode_total_seq_lens_tensor,
-                qsa_dense_decode_ok=(
-                    (int(total_seq_lens_per_req.max()) if total_seq_lens_per_req.size else 0)
-                    <= int(getattr(self.model_config.hf_text_config, "index_topk", 2048))
-                ),
+                qsa_dense_decode_ok=qsa_dense_decode_ok,
+                qsa_block_table_dev=pa_cache_steady['block_table_dev'] if self.is_qwen4_exp else None,
+                qsa_max_blocks=qsa_max_blocks,
             )
             return DecodeInputData(num_decodes=num_decodes,
                                    token_ids=token_ids_device,
@@ -5300,7 +5329,16 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         block_tables_list = []
         if not pa_cache_hit:
             block_table_np = block_table_cpu_tensor.numpy()  # numpy rows: a torch getitem per request is slow
-            if num_tokens == 1:
+            if qsa_sparse_skip_flat_pa:
+                # QSA sparse decode (>indexer_budget) never calls flat_pa; keep a 1-block-per-row
+                # placeholder so flat_pa buffers stay tiny and static-shaped up to 262K while
+                # qsa_block_table_dev carries the full per-request block table.
+                for i, n in enumerate(num_blocks):
+                    first_blk = ([int(block_table_np[i, 0])]
+                                 if (n > 0 and block_table_np.shape[1] > 0) else [self._PAD_BLOCK_ID])
+                    for _ in range(num_tokens):
+                        block_tables_list.append(first_blk)
+            elif num_tokens == 1:
                 for i, n in enumerate(num_blocks):
                     block_tables_list.append(block_table_np[i, :n].tolist())
             else:
@@ -5583,9 +5621,6 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             last_block_usage_np = (slot_mapping[:num_decodes * num_tokens, 0].numpy() % decode_block_size + 1).astype(
                 np.int32, copy=False)
 
-        can_save_pa_cache = (scheduler_output is not None and not self.warmup_mode
-                             and not defrag_active and self.dsa_index_topk is None
-                             and not self.model_has_chunked_attention)
         last_block_usage_device = None
         if async_spec_shift and (pa_cache_hit or (can_save_pa_cache and self.use_async_spec_decode)):
             total_rows = padded_batch_size * num_tokens
@@ -5597,12 +5632,23 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             last_block_usage_device = async_h2d_copy(torch.from_numpy(lbu_pad_np), device=self.device)
 
         block_ends: list[torch.Tensor] = []
+        qsa_block_table_dev: Optional[torch.Tensor] = None
         if pa_cache_hit:
             pa_cache = self._decode_pa_cache
             assert pa_cache is not None
             block_list_device = pa_cache['block_list_device']
             block_groups_base_device = pa_cache['block_groups_device']
             block_logical_idx_device = pa_cache.get('block_logical_idx_device')
+            if self.is_qwen4_exp:
+                qsa_block_table_dev = pa_cache.get('block_table_dev')
+                if qsa_block_table_dev is None and num_decodes > 0 and block_table_cpu_tensor.numel() > 0:
+                    bt_max_cols = block_table_cpu_tensor.shape[1]
+                    bt_cpu = torch.full((padded_batch_size, bt_max_cols), self._PAD_BLOCK_ID, dtype=torch.int32)
+                    bt_slice = block_table_cpu_tensor[:num_decodes].to(torch.int32, copy=True)
+                    if defrag_active:
+                        bt_slice.apply_(self._resolve_block)
+                    bt_cpu[:num_decodes] = bt_slice
+                    qsa_block_table_dev = async_h2d_copy(bt_cpu, device=self.device)
             if async_spec_shift:
                 assert last_block_usage_device is not None
                 block_usage_device, block_groups_device = self._shift_pa_buffers_from_base(
@@ -5755,26 +5801,36 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             chunked_block_groups_device = async_h2d_copy(
                 chunked_block_groups, device=self.device) if self.model_has_chunked_attention else None
 
+            block_table_dev = None
+            need_bt_dev = (
+                num_decodes > 0 and block_table_cpu_tensor.numel() > 0
+                and (self.is_qwen4_exp
+                     or (can_save_pa_cache and (self.use_async_spec_decode or self.speculative_config is not None)))
+            )
+            if need_bt_dev:
+                bt_max_cols = block_table_cpu_tensor.shape[1]
+                bt_cpu = torch.full((padded_batch_size, bt_max_cols), self._PAD_BLOCK_ID, dtype=torch.int32)
+                bt_slice = block_table_cpu_tensor[:num_decodes].to(torch.int32, copy=True)
+                if defrag_active:
+                    bt_slice.apply_(self._resolve_block)
+                bt_cpu[:num_decodes] = bt_slice
+                block_table_dev = async_h2d_copy(bt_cpu, device=self.device)
+            if self.is_qwen4_exp:
+                qsa_block_table_dev = block_table_dev
+
             if can_save_pa_cache:
-                block_table_dev = None
                 pad_slots_dev = None
-                bt_num_blocks = None
+                bt_num_blocks = cur_bt_nb
                 if (self.use_async_spec_decode or self.speculative_config is not None) and num_decodes > 0:
-                    bt_max_cols = block_table_cpu_tensor.shape[1]
-                    bt_cpu = torch.full((padded_batch_size, bt_max_cols), self._PAD_BLOCK_ID, dtype=torch.int32)
-                    bt_slice = block_table_cpu_tensor[:num_decodes].to(torch.int32, copy=True)
-                    if defrag_active:
-                        bt_slice.apply_(self._resolve_block)
-                    bt_cpu[:num_decodes] = bt_slice
-                    block_table_dev = async_h2d_copy(bt_cpu, device=self.device)
                     if self._PAD_SLOT_ID + decode_block_size < 2**31:
                         pad_slots_cpu = self._PAD_SLOT_ID + (
                             (torch.arange(padded_batch_size * num_tokens, dtype=torch.int32)
                              - num_decodes * num_tokens).clamp(min=0) % decode_block_size
                         )
                         pad_slots_dev = async_h2d_copy(pad_slots_cpu, device=self.device)
-                    attn_bt = self.input_batch.block_table[self._get_attention_group_id_for_hybrid()]
-                    bt_num_blocks = tuple(int(x) for x in attn_bt.num_blocks_per_row[:num_decodes])
+                    if bt_num_blocks is None:
+                        attn_bt = self.input_batch.block_table[self._get_attention_group_id_for_hybrid()]
+                        bt_num_blocks = tuple(int(x) for x in attn_bt.num_blocks_per_row[:num_decodes])
                 self._decode_pa_cache_key = (decode_req_ids_tuple, padded_batch_size, num_tokens, row_num_blocks_key)
                 self._decode_pa_cache = {
                     'block_list_device': block_list_device,
@@ -6143,10 +6199,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             mamba_spec_store_indices=mamba_spec_store_indices,
             mamba_spec_conv_offsets=mamba_spec_conv_offsets,
             decode_total_seq_lens_tensor=decode_total_seq_lens_tensor,
-            qsa_dense_decode_ok=(
-                (int(total_seq_lens_per_req.max()) if total_seq_lens_per_req.size else 0)
-                <= int(getattr(self.model_config.hf_text_config, "index_topk", 2048))
-            ),
+            qsa_dense_decode_ok=qsa_dense_decode_ok,
+            qsa_block_table_dev=qsa_block_table_dev,
+            qsa_max_blocks=qsa_max_blocks,
         )
 
         return DecodeInputData(num_decodes=num_decodes,
@@ -7081,6 +7136,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
     def set_attn_bias(self, attn_metadata, batch_size, seq_len, device, dtype):
         if (attn_metadata is None
+                or self.is_qwen4_exp
                 or (self.prefill_use_fusedsdpa and self.is_causal and attn_metadata.block_list is None)
                 or not attn_metadata.is_prompt):
             return attn_metadata
@@ -9727,16 +9783,50 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     self.warmup_sampler()
                     self.defragmenter.warmup()
                     prompt_buckets = self.bucketing_manager.prompt_buckets
+                    if self.is_qwen4_exp:
+                        # QSA prefill is @torch.compiler.disable, so compiled prompt graphs only
+                        # depend on (bs, query_len, ctx > 0). Warm ctx == 0 and the smallest
+                        # non-zero ctx per (bs, query_len) instead of 120+ ctx buckets at 262K.
+                        filtered_prompt: list[tuple[int, int, int]] = []
+                        smallest_nonzero_ctx: dict[tuple[int, int], int] = {}
+                        for bs, qlen, ctx in prompt_buckets:
+                            if ctx == 0:
+                                filtered_prompt.append((bs, qlen, ctx))
+                            else:
+                                key = (bs, qlen)
+                                if key not in smallest_nonzero_ctx or ctx < smallest_nonzero_ctx[key]:
+                                    smallest_nonzero_ctx[key] = ctx
+                        for (bs, qlen), min_ctx in smallest_nonzero_ctx.items():
+                            filtered_prompt.append((bs, qlen, min_ctx))
+                        prompt_buckets = sorted(set(filtered_prompt))
 
                 # TODO(kzawora): align_workers
                 mem_post_prompt, prompt_batch_seq, prompt_captured_all = \
                     self.warmup_graphs(prompt_buckets, True, kv_caches)
                 self.log_graph_warmup_summary(prompt_buckets, True, mem_post_prompt)
                 if not self.is_pooling_model:
+                    decode_buckets = self.bucketing_manager.decode_buckets
+                    if self.is_qwen4_exp:
+                        # QSA switches to sparse decode above indexer_budget and caps flat_pa to
+                        # 1 block/row there. Warm dense buckets up to indexer_budget plus 1
+                        # representative sparse bucket per bs to avoid 262K flat_pa warmup bloat.
+                        dense_blks_per_row = self._qwen4_indexer_budget // self.attn_block_size + 1
+                        filtered_decode: list[tuple[int, int, int]] = []
+                        smallest_sparse_by_bs: dict[tuple[int, int], int] = {}
+                        for bs, qlen, nblks in decode_buckets:
+                            max_dense_blks = dense_blks_per_row * max(1, bs)
+                            if nblks <= max_dense_blks:
+                                filtered_decode.append((bs, qlen, nblks))
+                            else:
+                                key = (bs, qlen)
+                                if key not in smallest_sparse_by_bs or nblks < smallest_sparse_by_bs[key]:
+                                    smallest_sparse_by_bs[key] = nblks
+                        for (bs, qlen), min_sparse_blks in smallest_sparse_by_bs.items():
+                            filtered_decode.append((bs, qlen, min_sparse_blks))
+                        decode_buckets = sorted(set(filtered_decode))
                     mem_post_decode, decode_batch_seq, decode_captured_all = \
-                      self.warmup_graphs(
-                          self.bucketing_manager.decode_buckets, False, kv_caches)
-                    self.log_graph_warmup_summary(self.bucketing_manager.decode_buckets, False, mem_post_decode)
+                      self.warmup_graphs(decode_buckets, False, kv_caches)
+                    self.log_graph_warmup_summary(decode_buckets, False, mem_post_decode)
 
         if can_use_compile_only_mode:
             self._validation_warmup(kv_caches, compile_only_mode_context)
@@ -11131,6 +11221,8 @@ class HPUAttentionMetadataProcessor:
         """
         self.prefill_use_fusedsdpa = get_config().prompt_attn_impl == 'fsdpa_impl'
         self.vllm_config = vllm_config
+        from vllm_gaudi.platform import is_qwen4_hybrid_model
+        self.is_qwen4_exp = is_qwen4_hybrid_model(vllm_config.model_config)
         self.block_size = vllm_config.cache_config.block_size
         self.dtype = vllm_config.model_config.dtype
         self.sliding_window = vllm_config.model_config.get_sliding_window()
@@ -11165,7 +11257,8 @@ class HPUAttentionMetadataProcessor:
         Returns:
             Updated attention metadata with attn_bias set
         """
-        if (attn_metadata is None or (self.prefill_use_fusedsdpa and attn_metadata.block_list is None)
+        if (attn_metadata is None or self.is_qwen4_exp
+                or (self.prefill_use_fusedsdpa and attn_metadata.block_list is None)
                 or not attn_metadata.is_prompt):
             return attn_metadata
 

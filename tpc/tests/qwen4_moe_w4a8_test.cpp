@@ -252,11 +252,12 @@ int RunSuite(int H, int I, int E, int topK, const std::vector<int>& batches)
     for (int B : batches)
     {
         const int M = B * topK;
+        const uint64_t metaCols = Inkling2MoeGroupExpertsGaudi2::GroupMetaCols(static_cast<uint64_t>(M));
         const uint64_t xSz[] = {(uint64_t)H, (uint64_t)B};
         const uint64_t xI32Sz[] = {(uint64_t)(H / 4), (uint64_t)B};
         const uint64_t xsSz[] = {(uint64_t)B};
         const uint64_t topkSz[] = {(uint64_t)topK, (uint64_t)B};
-        const uint64_t metaSz[] = {128u, 8u};
+        const uint64_t metaSz[] = {metaCols, 8u};
         const uint64_t cntSz[] = {2u};
         const uint64_t actSz[] = {128u, (uint64_t)(nGroups * M)};
         const uint64_t actI32Sz[] = {(uint64_t)(I / 4), (uint64_t)topK, (uint64_t)B};
@@ -458,7 +459,7 @@ int RunSuite(int H, int I, int E, int topK, const std::vector<int>& batches)
                 instw1.outputTensorAccessPattern = oapw1.data();
                 instw1.kernel.kernelElf = elfw1.data();
                 instw1.kernel.elfSize = elfw1.size();
-                if (InstantiateQwen4W4A8Kernel(&inw1, &instw1) != tpc_lib_api::GLUE_SUCCESS)
+                if (InstantiateTpcKernel(&inw1, &instw1) != tpc_lib_api::GLUE_SUCCESS)
                 {
                     printf("w4a8 w13 glue failed (%s)\n", mode.name);
                     return 1;
@@ -501,7 +502,7 @@ int RunSuite(int H, int I, int E, int topK, const std::vector<int>& batches)
                 instw2.outputTensorAccessPattern = oapw2.data();
                 instw2.kernel.kernelElf = elfw2.data();
                 instw2.kernel.elfSize = elfw2.size();
-                if (InstantiateQwen4W4A8Kernel(&inw2, &instw2) != tpc_lib_api::GLUE_SUCCESS)
+                if (InstantiateTpcKernel(&inw2, &instw2) != tpc_lib_api::GLUE_SUCCESS)
                 {
                     printf("w4a8 w2 glue failed (%s)\n", mode.name);
                     return 1;
@@ -619,6 +620,6 @@ int main(int argc, char** argv)
         return RunSuite(H, I, E, topK, {B});
     }
 
-    // Exact Qwen4 MoE shapes: H=2048, I=512, E=256, K=8 at B=1, 4, 8.
-    return RunSuite(2048, 512, 256, 8, {1, 4, 8});
+    // Exact Qwen4 MoE shapes: H=2048, I=512, E=256, K=8 at B=1, 4, 8, 24 (192 draws), 128 (1024 draws).
+    return RunSuite(2048, 512, 256, 8, {1, 4, 8, 24, 128});
 }

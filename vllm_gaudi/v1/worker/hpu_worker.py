@@ -30,7 +30,7 @@ from vllm.distributed.kv_transfer import (
     has_kv_transfer_group,
 )
 from vllm.distributed.parallel_state import get_pp_group, get_tp_group
-from vllm.utils.torch_utils import (STR_DTYPE_TO_TORCH_DTYPE, get_dtype_size, set_random_seed)
+from vllm.utils.torch_utils import (get_dtype_size, kv_cache_dtype_str_to_dtype, set_random_seed)
 from vllm.v1.kv_cache_interface import (FullAttentionSpec, KVCacheConfig, KVCacheSpec, MambaSpec)
 from vllm.v1.outputs import (DraftTokenIds, AsyncModelRunnerOutput, ModelRunnerOutput)
 from vllm.v1.worker.utils import bind_kv_cache
@@ -285,10 +285,7 @@ class HPUWorker(WorkerBase):
         self.distributed_init_method = distributed_init_method
         self.is_driver_worker = is_driver_worker
 
-        if self.cache_config.cache_dtype == "auto":
-            self.cache_dtype = self.model_config.dtype
-        else:
-            self.cache_dtype = STR_DTYPE_TO_TORCH_DTYPE[self.cache_config.cache_dtype]
+        self.cache_dtype = kv_cache_dtype_str_to_dtype(self.cache_config.cache_dtype, self.model_config)
 
         self.gc_track_recompiles = get_config().track_graph_compilation and not get_config().high_level_profiler_enabled
         self.step = 0
@@ -671,6 +668,15 @@ class HPUWorker(WorkerBase):
         # Clear the dummy KV cache to free up memory
         kv_caches = {}
         forward_context = self.vllm_config.compilation_config.static_forward_context
+        attn_block_size = getattr(self.model_runner, "attn_block_size", self.cache_config.block_size) or 128
+        qsa_companion_per_block = 0
+        qsa_companion_dummy_bytes = 0
+        for layer_name, layer_spec in kv_cache_spec.items():
+            if isinstance(layer_spec, FullAttentionSpec):
+                comp_bpt = int(getattr(forward_context.get(layer_name), "qsa_companion_bytes_per_token", 0) or 0)
+                if comp_bpt > 0:
+                    qsa_companion_per_block += comp_bpt * layer_spec.block_size
+                    qsa_companion_dummy_bytes += comp_bpt * attn_block_size
         for layer_name in forward_context:
             forward_context[layer_name].kv_cache = None
         runner_kv_caches = []
@@ -687,19 +693,155 @@ class HPUWorker(WorkerBase):
         has_gdn = any(isinstance(s, MambaSpec) and s.mamba_type in _GDN_MAMBA_TYPES for s in kv_cache_spec.values())
         has_standard_mamba = any(
             isinstance(s, MambaSpec) and s.mamba_type not in _GDN_MAMBA_TYPES for s in kv_cache_spec.values())
-        compact_gdn = os.environ.get("VLLM_COMPACT_GDN", "0").strip().lower() in ("1", "true")
-        if has_attn and has_gdn and not compact_gdn:
+        from vllm_gaudi.platform import HpuPlatform
+        compact_gdn = HpuPlatform._compact_gdn_active(self.vllm_config)
+        if has_attn and has_gdn and compact_gdn:
+            # Compact GDN allocates a small fixed state pool across GDN layers
+            # (independent of num_blocks), while HPU allocates separate KV tensors
+            # for EVERY FullAttentionSpec layer (e.g. target + MTP) plus any QSA
+            # companion buffers (paged compressed_cache + raw_key_ring). Upstream
+            # aliases all hybrid groups into max_group_layers * padded_page per
+            # block, so subtract fixed GDN + dummy companion bytes and scale down
+            # whenever actual HPU per-block bytes exceed upstream's estimate.
+            import copy
+            profile_bs = getattr(self.model_runner, "_original_max_num_seqs", self.scheduler_config.max_num_seqs)
+            for env_key in ("VLLM_PROFILE_PROMPT", "VLLM_PROFILE_DECODE"):
+                cfg = os.environ.get(env_key)
+                if cfg:
+                    profile_bs = max(profile_bs, int(cfg.split(",")[0]))
+            gdn_max_reqs = max(
+                getattr(self.model_runner, "_original_max_num_seqs", self.scheduler_config.max_num_seqs),
+                profile_bs,
+            )
+            gdn_rows_per_req = getattr(self.model_runner, "_gdn_rows_per_req", 1)
+
+            upstream_bytes_per_block = 0
+            fixed_gdn_bytes = 0
+            actual_hpu_per_block = 0
+            qsa_companion_per_block_unified = 0
+            try:
+                from vllm.v1.core import kv_cache_planning as kcp
+                probe_vllm_config = copy.copy(self.vllm_config)
+                for cfg_attr in ("cache_config", "model_config", "scheduler_config"):
+                    cfg_obj = getattr(probe_vllm_config, cfg_attr, None)
+                    if cfg_obj is not None:
+                        setattr(probe_vllm_config, cfg_attr, copy.copy(cfg_obj))
+                spec_copy = copy.deepcopy(kv_cache_spec)
+                global_groups = kcp.get_global_kv_cache_groups(probe_vllm_config, [spec_copy])
+                probe_mem = max(int(available), 1 << 40)
+                probe_cfg = kcp.get_kv_cache_configs(
+                    probe_vllm_config, [spec_copy], [probe_mem], global_groups
+                )[0]
+                if (getattr(self.cache_config, "num_gpu_blocks_override", None) is None
+                        and probe_cfg.num_blocks > 0):
+                    upstream_bytes_per_block = probe_mem // probe_cfg.num_blocks
+                elif probe_cfg.kv_cache_groups:
+                    upstream_bytes_per_block = max(
+                        len(g.layer_names) * g.kv_cache_spec.page_size_bytes for g in probe_cfg.kv_cache_groups
+                    )
+                for g in probe_cfg.kv_cache_groups:
+                    if isinstance(g.kv_cache_spec, FullAttentionSpec):
+                        spec = g.kv_cache_spec
+                        for ln in g.layer_names:
+                            comp_bpt = int(getattr(forward_context.get(ln), "qsa_companion_bytes_per_token", 0) or 0)
+                            comp_bytes = comp_bpt * spec.block_size
+                            qsa_companion_per_block_unified += comp_bytes
+                            actual_hpu_per_block += spec.real_page_size_bytes + comp_bytes
+                gdn_groups = [
+                    g for g in probe_cfg.kv_cache_groups
+                    if isinstance(g.kv_cache_spec, MambaSpec) and g.kv_cache_spec.mamba_type in _GDN_MAMBA_TYPES
+                ]
+                num_gdn_groups = len(gdn_groups)
+                if num_gdn_groups > 0:
+                    compact_total = gdn_max_reqs * gdn_rows_per_req * num_gdn_groups + 2
+                    seen_gdn_slots: set[tuple[Any, int]] = set()
+                    for g in gdn_groups:
+                        spec = g.kv_cache_spec
+                        real_mamba_layer = sum(
+                            math.prod(sh) * get_dtype_size(dt) for sh, dt in zip(spec.shapes, spec.dtypes)
+                        )
+                        for layer_pos in range(len(g.layer_names)):
+                            key = (spec, layer_pos)
+                            if key not in seen_gdn_slots:
+                                seen_gdn_slots.add(key)
+                                fixed_gdn_bytes += compact_total * real_mamba_layer
+            except Exception as e:
+                logger.debug("Compact-GDN KV planner probe fell back to direct estimate: %s", e)
+
+            if upstream_bytes_per_block <= 0:
+                padded_page = max(s.page_size_bytes for s in kv_cache_spec.values())
+                draft_layers = getattr(getattr(self.model_runner, "drafter", None), "_draft_attn_layer_names", None) or set()
+                n_target_attn = sum(
+                    1 for ln, s in kv_cache_spec.items()
+                    if isinstance(s, FullAttentionSpec) and ln not in draft_layers
+                )
+                n_gdn = sum(
+                    1 for s in kv_cache_spec.values()
+                    if isinstance(s, MambaSpec) and s.mamba_type in _GDN_MAMBA_TYPES
+                )
+                max_group_layers = max(1, n_target_attn)
+                upstream_bytes_per_block = max_group_layers * padded_page
+                if fixed_gdn_bytes <= 0 and n_gdn > 0:
+                    num_gdn_groups = max(1, math.ceil(n_gdn / max_group_layers))
+                    compact_total = gdn_max_reqs * gdn_rows_per_req * num_gdn_groups + 2
+                    real_mamba = next(
+                        sum(math.prod(sh) * get_dtype_size(dt) for sh, dt in zip(s.shapes, s.dtypes))
+                        for s in kv_cache_spec.values()
+                        if isinstance(s, MambaSpec) and s.mamba_type in _GDN_MAMBA_TYPES
+                    )
+                    fixed_gdn_bytes = min(n_gdn, max_group_layers) * compact_total * real_mamba
+
+            if actual_hpu_per_block <= 0:
+                padded_page = max(s.page_size_bytes for s in kv_cache_spec.values())
+                qsa_companion_per_block_unified = 0
+                for ln, s in kv_cache_spec.items():
+                    if isinstance(s, FullAttentionSpec):
+                        blocks_per_unified = (max(1, padded_page // s.page_size_bytes)
+                                              if s.page_size_bytes > 0 else 1)
+                        comp_bpt = int(getattr(forward_context.get(ln), "qsa_companion_bytes_per_token", 0) or 0)
+                        comp_bytes = comp_bpt * s.block_size * blocks_per_unified
+                        qsa_companion_per_block_unified += comp_bytes
+                        actual_hpu_per_block += s.real_page_size_bytes * blocks_per_unified + comp_bytes
+            available = max(0, available - fixed_gdn_bytes - qsa_companion_dummy_bytes)
+            if upstream_bytes_per_block > 0 and actual_hpu_per_block > upstream_bytes_per_block:
+                factor = upstream_bytes_per_block / actual_hpu_per_block
+                adjusted = int(available * factor)
+                logger.info(
+                    "HPU compact-GDN cache: fixed_gdn=%s, qsa_dummy=%s, scaling available KV memory "
+                    "by -%.1f%% (factor=%.3f, upstream_per_block=%s, actual_hpu_per_block=%s, "
+                    "qsa_companion_per_block=%s).",
+                    format_bytes(fixed_gdn_bytes),
+                    format_bytes(qsa_companion_dummy_bytes),
+                    (1 - factor) * 100,
+                    factor,
+                    format_bytes(upstream_bytes_per_block),
+                    format_bytes(actual_hpu_per_block),
+                    format_bytes(qsa_companion_per_block_unified),
+                )
+                available = adjusted
+            elif fixed_gdn_bytes > 0 or qsa_companion_dummy_bytes > 0:
+                logger.info(
+                    "HPU compact-GDN cache: reserved fixed_gdn=%s + qsa_dummy=%s, usable=%s "
+                    "(upstream_per_block=%s, actual_hpu_per_block=%s).",
+                    format_bytes(fixed_gdn_bytes),
+                    format_bytes(qsa_companion_dummy_bytes),
+                    format_bytes(available),
+                    format_bytes(upstream_bytes_per_block),
+                    format_bytes(actual_hpu_per_block),
+                )
+        elif has_attn and has_gdn and not compact_gdn:
             # When compact GDN is OFF, GDN state scales with num_blocks
             # just like ATN.  GPU shares one raw buffer via as_strided,
             # but HPU allocates separate tensors per spec type, so the
             # total per-block cost is real_attn + real_mamba (not
             # max(real_attn, real_mamba)).  Reduce reported memory so
             # the scheduler computes fewer num_blocks that fit.
-            # When compact GDN is ON, GDN state is a small fixed
-            # allocation (max_reqs * num_groups + 2), independent of
-            # num_blocks, so no adjustment is needed.
+            available = max(0, available - qsa_companion_dummy_bytes)
             padded_page = next(iter(kv_cache_spec.values())).page_size_bytes
-            real_attn = next(s.real_page_size_bytes for s in kv_cache_spec.values() if isinstance(s, FullAttentionSpec))
+            attn_specs = [s for s in kv_cache_spec.values() if isinstance(s, FullAttentionSpec)]
+            real_attn = next(s.real_page_size_bytes for s in attn_specs)
+            if qsa_companion_per_block > 0 and attn_specs:
+                real_attn += qsa_companion_per_block // len(attn_specs)
             real_mamba = next(
                 sum(math.prod(sh) * get_dtype_size(dt) for sh, dt in zip(s.shapes, s.dtypes))
                 for s in kv_cache_spec.values() if isinstance(s, MambaSpec) and s.mamba_type in _GDN_MAMBA_TYPES)
@@ -714,6 +856,12 @@ class HPUWorker(WorkerBase):
                     "real_attn=%s, real_mamba=%s).", (1 - factor) * 100, factor, format_bytes(padded_page),
                     format_bytes(real_attn), format_bytes(real_mamba))
                 available = adjusted
+        elif qsa_companion_per_block > 0:
+            available = max(0, available - qsa_companion_dummy_bytes)
+            attn_per_block = sum(s.page_size_bytes for s in kv_cache_spec.values() if isinstance(s, FullAttentionSpec))
+            if attn_per_block > 0:
+                factor = attn_per_block / (attn_per_block + qsa_companion_per_block)
+                available = int(available * factor)
 
         if has_attn and has_standard_mamba:
             # Standard Mamba2 + ATN hybrids (e.g. Granite): the

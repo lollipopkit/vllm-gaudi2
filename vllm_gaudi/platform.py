@@ -57,6 +57,18 @@ QWEN4_HYBRID_ARCHS = frozenset({
     "Qwen4MoeForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
     "Qwen4ExpForCausalLM",
+    "Qwen4ExpMTP",
+    "HpuQwen4ExpForConditionalGeneration",
+    "HpuQwen4ExpForCausalLM",
+    "HpuQwen4ExpMTP",
+})
+
+QWEN4_MODEL_TYPES = frozenset({
+    "qwen4_exp",
+    "qwen4_exp_text",
+    "qwen4_moe",
+    "qwen4_moe_text",
+    "qwen4_exp_mtp",
 })
 
 
@@ -86,7 +98,12 @@ def is_qwen4_hybrid_model(model_config: Optional[ModelConfig]) -> bool:
     if architecture is not None:
         architectures.add(architecture)
 
-    return any(arch in QWEN4_HYBRID_ARCHS for arch in architectures)
+    if any(arch in QWEN4_HYBRID_ARCHS for arch in architectures):
+        return True
+    hf_text_cfg = getattr(model_config, "hf_text_config", None)
+    hf_cfg = getattr(model_config, "hf_config", None)
+    model_type = getattr(hf_text_cfg, "model_type", None) or getattr(hf_cfg, "model_type", None)
+    return model_type in QWEN4_MODEL_TYPES
 
 
 class HpuPlatform(Platform):
@@ -232,6 +249,15 @@ class HpuPlatform(Platform):
         # NOTE(kzawora): default block size for Gaudi should be 128
         # smaller sizes still work, but very inefficiently
         cache_config = vllm_config.cache_config
+        if (cache_config is not None and cache_config.cache_dtype in ("fp8", "fp8_e4m3")
+                and vllm_config.model_config is not None
+                and cls.is_kv_cache_dtype_supported(cache_config.cache_dtype, vllm_config.model_config)):
+            logger.info(
+                "[HPU] Normalizing kv_cache_dtype '%s' -> 'fp8_inc' "
+                "(native torch.float8_e4m3fn KV cache on HPU).",
+                cache_config.cache_dtype,
+            )
+            cache_config.cache_dtype = "fp8_inc"
         if not cache_config.user_specified_block_size:
             cache_config.block_size = 128
         elif is_qwen3_5_hybrid_model(vllm_config.model_config) and cache_config.block_size != 128:
@@ -268,14 +294,10 @@ class HpuPlatform(Platform):
                 and cache_config.mamba_page_size_padded is not None):
             # Recompute mamba_page_size_padded so it is a multiple of
             # the HPU attention page size.
-            from vllm.utils.torch_utils import get_dtype_size
+            from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
             from math import ceil
             model_config = vllm_config.model_config
-            if cache_config.cache_dtype == "auto":
-                kv_dtype = model_config.dtype
-            else:
-                from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
-                kv_dtype = STR_DTYPE_TO_TORCH_DTYPE[cache_config.cache_dtype]
+            kv_dtype = kv_cache_dtype_str_to_dtype(cache_config.cache_dtype, model_config)
             num_kv_heads = model_config.get_num_kv_heads(parallel_config)
             head_size = model_config.get_head_size()
             attn_page = (2 * cache_config.block_size * num_kv_heads * head_size * get_dtype_size(kv_dtype))
@@ -362,6 +384,13 @@ class HpuPlatform(Platform):
         # only on Nemotron-H (see _async_spec_decode_enabled); otherwise
         # speculative decoding runs with synchronous scheduling.
         spec_config = vllm_config.speculative_config
+        if spec_config is not None and cache_config is not None and hasattr(spec_config, "kv_cache_dtype"):
+            if (spec_config.kv_cache_dtype in ("fp8", "fp8_e4m3")
+                    and vllm_config.model_config is not None
+                    and cls.is_kv_cache_dtype_supported(spec_config.kv_cache_dtype, vllm_config.model_config)):
+                spec_config.kv_cache_dtype = "fp8_inc"
+            elif cache_config.cache_dtype != "auto" and spec_config.kv_cache_dtype is None:
+                spec_config.kv_cache_dtype = cache_config.cache_dtype
         if spec_config is not None and vllm_config.scheduler_config.async_scheduling and not (
                 spec_config.use_dflash() or (cls._async_spec_decode_enabled(vllm_config) and spec_config.use_eagle()
                                              and (spec_config.num_speculative_tokens == 1
@@ -552,13 +581,10 @@ class HpuPlatform(Platform):
         if is_granite_hybrid:
             # Compute the correct block_size using the PC-aware formula.
             from vllm.utils.math_utils import cdiv
+            from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
             from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
             from vllm.model_executor.models import ModelRegistry
-            if cache_config.cache_dtype == "auto":
-                kv_dtype = model_config.dtype
-            else:
-                from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
-                kv_dtype = STR_DTYPE_TO_TORCH_DTYPE[cache_config.cache_dtype]
+            kv_dtype = kv_cache_dtype_str_to_dtype(cache_config.cache_dtype, model_config)
             attn_1tok = FullAttentionSpec(
                 block_size=1,
                 num_kv_heads=model_config.get_num_kv_heads(vllm_config.parallel_config),
@@ -796,7 +822,17 @@ class HpuPlatform(Platform):
 
     @classmethod
     def is_kv_cache_dtype_supported(cls, kv_cache_dtype: str, model_config: ModelConfig) -> bool:
-        return kv_cache_dtype == "fp8_inc"
+        if kv_cache_dtype == "fp8_inc":
+            return True
+        if kv_cache_dtype in ("fp8", "fp8_e4m3"):
+            if is_qwen4_hybrid_model(model_config):
+                return True
+            hf_text_cfg = getattr(model_config, "hf_text_config", None)
+            hf_cfg = getattr(model_config, "hf_config", None)
+            model_type = getattr(hf_text_cfg, "model_type", None) or getattr(hf_cfg, "model_type", None)
+            if model_type in ("inkling2", "inkling2_loop"):
+                return True
+        return False
 
     @classmethod
     def use_sync_weight_loader(cls) -> bool:
