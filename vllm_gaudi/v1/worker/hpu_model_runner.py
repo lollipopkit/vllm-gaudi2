@@ -2133,8 +2133,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.use_async_spec_decode = (self.use_async_scheduling and self.speculative_config is not None
                                       and not self.use_async_spec)
         assert not self.use_async_spec_decode or (self.speculative_config.use_eagle()
-                                                  and self.speculative_config.num_speculative_tokens <= 2), \
-            "Async scheduling supports speculative decoding only with DFlash or 1-2 draft tokens of an EAGLE-style drafter."
+                                                  and self.speculative_config.num_speculative_tokens <= 4), \
+            "Async scheduling supports speculative decoding only with DFlash or 1-4 draft tokens of an EAGLE-style drafter."
         assert not (self.use_async_spec_decode and self.use_contiguous_pa), \
             "Async scheduling with speculative decoding requires VLLM_CONTIGUOUS_PA=false."
         self.mem_margin = None

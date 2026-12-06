@@ -115,3 +115,39 @@ add_tpc_sim_test(gaudi2_fp8_ops_test tests/gaudi2_fp8_ops_test.cpp)
 add_tpc_sim_test(inkling2_moe_test tests/inkling2_moe_test.cpp)
 add_tpc_sim_test(inkling2_attn_res_test tests/inkling2_attn_res_test.cpp)
 add_tpc_sim_test(inkling2_ops_test tests/inkling2_ops_test.cpp)
+
+# Standalone Qwen4 W4A8 MoE prototype kernels + simulator test (no impact on existing library targets).
+set(QWEN4_W4A8_KERNEL_HEADERS
+    ${TPC_KERNEL_HEADERS}
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_moe_w4a8_common.h)
+
+function(add_qwen4_w4a8_kernel name)
+  set(src ${CMAKE_CURRENT_SOURCE_DIR}/kernels/${name}.c)
+  add_custom_command(
+    OUTPUT ${name}_x86.o ${name}.tpcasm
+    DEPENDS ${src} ${QWEN4_W4A8_KERNEL_HEADERS}
+    COMMAND ${TPC_CLANG} -Wall -Werror -march=gaudi2 -O2 -I${HABANATOOLS}/include
+            -I${CMAKE_CURRENT_SOURCE_DIR}/kernels ${src} -c -o ${name}.o
+    COMMAND objcopy -I binary -O elf64-x86-64 -B i386:x86-64 ./${name}.o ${name}_x86.o
+    COMMAND ${TPC_OBJDUMP} --triple tpc -d -j .text --no-show-raw-insn --no-leading-addr --mcpu=gaudi2
+            ${name}.o > ${name}.tpcasm
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+  set(QWEN4_W4A8_TPC_OBJECTS ${QWEN4_W4A8_TPC_OBJECTS} ${CMAKE_CURRENT_BINARY_DIR}/${name}_x86.o PARENT_SCOPE)
+endfunction()
+
+add_qwen4_w4a8_kernel(qwen4_moe_w4a8_w13_gaudi2)
+add_qwen4_w4a8_kernel(qwen4_moe_w4a8_w2_gaudi2)
+set_source_files_properties(${QWEN4_W4A8_TPC_OBJECTS} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+add_custom_target(qwen4_w4a8_tpc_elfs DEPENDS ${QWEN4_W4A8_TPC_OBJECTS})
+
+add_executable(qwen4_moe_w4a8_test
+               tests/qwen4_moe_w4a8_test.cpp
+               src/qwen4_moe_w4a8_gaudi2.cpp
+               tests/habana/float16.cpp
+               ${QWEN4_W4A8_TPC_OBJECTS})
+add_dependencies(qwen4_moe_w4a8_test qwen4_w4a8_tpc_elfs)
+target_include_directories(qwen4_moe_w4a8_test PRIVATE src tests ${HABANATOOLS}/include)
+target_compile_options(qwen4_moe_w4a8_test PRIVATE -Wno-error)
+target_link_libraries(qwen4_moe_w4a8_test gaudi2_tpc_kernels ${HABANATOOLS}/libtpc_tests_core_ext.so
+                      ${HABANATOOLS}/libtpcsim_shared.so ${HABANATOOLS}/libTpcElfReader.so)
+set_target_properties(qwen4_moe_w4a8_test PROPERTIES BUILD_RPATH ${HABANATOOLS})

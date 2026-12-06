@@ -2,13 +2,14 @@
 #include "gdn_verify_gaudi2.hpp"
 
 #include <cstring>
+#include <initializer_list>
 
 extern unsigned char _binary___gdn_verify_f32_gaudi2_o_start;
 extern unsigned char _binary___gdn_verify_f32_gaudi2_o_end;
 
 namespace
 {
-enum Input { POOL = 0, KQ, VALUE, COEFF, ROWS, NUM_INPUTS };
+enum Input { POOL = 0, KQ, VALUE, DECAY, BETA, KQDOT, ROWS, NUM_INPUTS };
 enum Output { OUT = 0, NUM_OUTPUTS };
 
 bool Is(const tpc_lib_api::Tensor& t, tpc_lib_api::TensorDataType type, unsigned dims, const uint64_t* sizes)
@@ -54,16 +55,18 @@ tpc_lib_api::GlueCodeReturn GdnVerifyGaudi2::GetGcDefinitions(tpc_lib_api::Haban
     const uint64_t* kq_sz = in_defs->inputTensors[KQ].geometry.maxSizes;
     const uint64_t* v = in_defs->inputTensors[VALUE].geometry.maxSizes;
     const uint64_t heads = p[2], slots = p[3], key_heads = kq_sz[2], tokens = v[2], batch = v[3];
-    if (heads == 0 || key_heads == 0 || heads % key_heads != 0 || tokens == 0)
+    if (heads == 0 || key_heads == 0 || heads % key_heads != 0 || slots == 0 || tokens == 0 || batch == 0)
         return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
     const uint64_t pool[] = {kDim, kDim, heads, slots};
     const uint64_t kq[] = {kDim, 2, key_heads, tokens, batch};
     const uint64_t rows4[] = {kDim, heads, tokens, batch};
-    const uint64_t coeff[] = {3, heads, tokens, batch};  // decay, beta, k . q
+    const uint64_t perHead[] = {heads, tokens, batch};
+    const uint64_t perKey[] = {key_heads, tokens, batch};
     const uint64_t rows[] = {tokens + 1, batch};
     const auto f32 = tpc_lib_api::DATA_F32;
     if (!Is(in_defs->inputTensors[POOL], f32, 4, pool) || !Is(in_defs->inputTensors[KQ], f32, 5, kq) ||
-        !Is(in_defs->inputTensors[VALUE], f32, 4, rows4) || !Is(in_defs->inputTensors[COEFF], f32, 4, coeff) ||
+        !Is(in_defs->inputTensors[VALUE], f32, 4, rows4) || !Is(in_defs->inputTensors[DECAY], f32, 3, perHead) ||
+        !Is(in_defs->inputTensors[BETA], f32, 3, perHead) || !Is(in_defs->inputTensors[KQDOT], f32, 3, perKey) ||
         !Is(in_defs->inputTensors[ROWS], tpc_lib_api::DATA_I32, 2, rows) ||
         !Is(in_defs->outputTensors[OUT], f32, 4, rows4))
         return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -73,12 +76,10 @@ tpc_lib_api::GlueCodeReturn GdnVerifyGaudi2::GetGcDefinitions(tpc_lib_api::Haban
     out_defs->indexSpaceGeometry[1] = heads;
     out_defs->indexSpaceGeometry[2] = batch;
 
-    // Pool rows come from the rows tensor at run time; kq / coeff / rows are small.
-    out_defs->inputTensorAccessPattern[POOL].allRequired = true;
-    out_defs->inputTensorAccessPattern[KQ].allRequired = true;
+    // Pool rows come from the rows tensor at run time; kq / decay / beta / kqdot / rows are small.
+    for (int t : {POOL, KQ, DECAY, BETA, KQDOT, ROWS})
+        out_defs->inputTensorAccessPattern[t].allRequired = true;
     MapRows(out_defs->inputTensorAccessPattern[VALUE], tokens);
-    out_defs->inputTensorAccessPattern[COEFF].allRequired = true;
-    out_defs->inputTensorAccessPattern[ROWS].allRequired = true;
     MapRows(out_defs->outputTensorAccessPattern[OUT], tokens);
 
     const unsigned isaSize = &_binary___gdn_verify_f32_gaudi2_o_end - &_binary___gdn_verify_f32_gaudi2_o_start;

@@ -250,7 +250,6 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 and conv_state.dtype == torch.bfloat16 and ssm_state.ndim == 4 and ssm_state.is_contiguous()
                 and ssm_state.dtype == torch.float32 and tuple(ssm_state.shape[2:]) == (128, 128)
                 and mixed_qkv.dtype == torch.bfloat16 and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16):
-            pool_rows = ssm_state.shape[0]
             conv_rows = torch.remainder(store_rows[:, -1], conv_state.shape[0]).to(torch.int32).contiguous()
             num_acc_i32 = num_accepted.reshape(-1).to(torch.int32).contiguous()
             has_bias = 1 if self.conv_bias_f32 is not None else 0
@@ -269,13 +268,8 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 self.head_k_dim**-0.5,
                 has_bias,
             )
-            kq_dot_hv = kqdot.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
-            coeff = torch.stack((decay, beta_f32, kq_dot_hv), dim=-1)
-            rows = torch.cat((
-                torch.remainder(load_rows.reshape(-1), pool_rows).reshape(-1, 1),
-                torch.remainder(store_rows, pool_rows),
-            ), dim=1).to(torch.int32)
-            out = torch.ops.custom_op.gdn_verify(ssm_state, kq, v_f32, coeff, rows)
+            rows = torch.cat((load_rows.reshape(-1, 1), store_rows), dim=1).to(torch.int32).contiguous()
+            out = torch.ops.custom_op.gdn_verify(ssm_state, kq, v_f32, decay, beta_f32, kqdot, rows)
             if return_f32:
                 return out.reshape(batch * tokens, *out.shape[2:])
             return out.to(mixed_qkv.dtype).reshape(1, batch * tokens, *out.shape[2:])
@@ -285,14 +279,12 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         query, key, value = self.rearrange_mixed_qkv(conv.reshape(batch * tokens, -1))
         if hpu_gdn_tpc.STATE_KV:
             # One TPC pass per request and head: the state stays in VLM across the T tokens.
-            pool_rows = ssm_state.shape[0]
             qk = _l2norm_last_dim(torch.stack((query, key)).float())
             out = hpu_gdn_tpc.gdn_tpc_verify(qk[0].view(batch, tokens, -1, self.head_k_dim),
                                              qk[1].view(batch, tokens, -1, self.head_k_dim),
                                              value.view(batch, tokens, -1, self.head_v_dim),
                                              g.view(batch, tokens, -1), beta.view(batch, tokens, -1), ssm_state,
-                                             torch.remainder(load_rows.reshape(-1), pool_rows),
-                                             torch.remainder(store_rows, pool_rows), self.head_k_dim**-0.5,
+                                             load_rows.reshape(-1), store_rows, self.head_k_dim**-0.5,
                                              self.num_v_heads // self.num_k_heads)
             if return_f32:
                 return out.reshape(batch * tokens, *out.shape[2:])

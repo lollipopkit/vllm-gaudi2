@@ -77,17 +77,19 @@ def gdn_tpc_verify(q: torch.Tensor, k: torch.Tensor, value: torch.Tensor, log_de
                    beta: torch.Tensor, pool: torch.Tensor, load_rows: torch.Tensor, store_rows: torch.Tensor,
                    scale: float, heads_per_key: int) -> torch.Tensor:
     """Spec-decode verification of T = 1 + k tokens per request on the KV-major pool (updated in place):
-    the initial state from row load_rows[b], the state after token t into row store_rows[b, t].
+    the initial state from row load_rows[b], the state after token t into row store_rows[b, t]
+    (out-of-range rows clamp to max_slots - 1 sentinel in the kernel).
 
     q/k [B, T, H, K] f32 L2-normalized; value [B, T, HV, V]; log_decay/beta [B, T, HV]; load_rows [B] and
-    store_rows [B, T] already inside the pool. Returns out [B, T, HV, V] f32.
+    store_rows [B, T]. Returns out [B, T, HV, V] f32.
     """
+    del heads_per_key
     q = q * scale
     kq = torch.stack((k, q), dim=3)  # [B, T, H, 2, K]
-    kq_dot = (k * q).sum(-1).repeat_interleave(heads_per_key, dim=2)
-    coeff = torch.stack((torch.exp(log_decay.float()), beta.float(), kq_dot), dim=-1)
-    rows = torch.cat((load_rows.reshape(-1, 1), store_rows), dim=1).to(torch.int32)
-    return torch.ops.custom_op.gdn_verify(pool, kq, value.float(), coeff, rows)
+    kq_dot = (k * q).sum(-1)  # [B, T, H]
+    rows = torch.cat((load_rows.reshape(-1, 1), store_rows), dim=1).to(torch.int32).contiguous()
+    return torch.ops.custom_op.gdn_verify(pool, kq, value.float(), torch.exp(log_decay.float()), beta.float(),
+                                          kq_dot, rows)
 
 
 def packed_decode_kv(packed_qkv: torch.Tensor, log_decay: torch.Tensor, beta: torch.Tensor, pool: torch.Tensor,

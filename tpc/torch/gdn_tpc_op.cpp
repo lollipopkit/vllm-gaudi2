@@ -68,23 +68,25 @@ at::Tensor GdnDecodeMeta(at::Tensor, at::Tensor, at::Tensor value, at::Tensor, a
     return value.new_empty_symint(value.sym_sizes());
 }
 
-at::Tensor GdnVerify(at::Tensor pool, at::Tensor kq, at::Tensor value, at::Tensor coeff, at::Tensor rows)
+at::Tensor GdnVerify(at::Tensor pool, at::Tensor kq, at::Tensor value, at::Tensor decay, at::Tensor beta,
+                     at::Tensor kqdot, at::Tensor rows)
 {
-    for (const auto* t : {&pool, &kq, &value, &coeff})
+    for (const auto* t : {&pool, &kq, &value, &decay, &beta, &kqdot})
         TORCH_CHECK(t->scalar_type() == c10::ScalarType::Float, "gdn_verify expects float32 tensors");
-    TORCH_CHECK(rows.scalar_type() == c10::ScalarType::Int, "rows must be int32");
-    TORCH_CHECK(pool.dim() == 4 && pool.size(2) == 128 && pool.size(3) == 128 && pool.is_contiguous(),
+    TORCH_CHECK(rows.scalar_type() == c10::ScalarType::Int && rows.dim() == 2 && rows.is_contiguous(),
+                "rows must be contiguous 2D int32");
+    TORCH_CHECK(pool.dim() == 4 && pool.size(0) > 0 && pool.size(2) == 128 && pool.size(3) == 128 &&
+                    pool.is_contiguous(),
                 "pool must be a contiguous [slots, HV, 128, 128] tensor");
     TORCH_CHECK(kq.dim() == 5 && kq.size(3) == 2 && kq.size(4) == 128, "kq must be [B, T, H, 2, 128]");
-    TORCH_CHECK(value.dim() == 4 && coeff.dim() == 4 && coeff.size(3) == 3,
-                "value [B, T, HV, 128], coeff [B, T, HV, 3]");
-    TORCH_CHECK(rows.dim() == 2 && rows.size(0) == value.size(0) && rows.size(1) == value.size(1) + 1,
-                "rows must be [B, 1 + T]");
+    TORCH_CHECK(value.dim() == 4 && decay.dim() == 3 && beta.dim() == 3 && kqdot.dim() == 3,
+                "value [B, T, HV, 128], decay/beta [B, T, HV], kqdot [B, T, H]");
+    TORCH_CHECK(rows.size(0) == value.size(0) && rows.size(1) == value.size(1) + 1, "rows must be [B, 1 + T]");
     auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kVerifySchema);
-    return op.execute({pool, kq, value, coeff, rows})[0];
+    return op.execute({pool, kq, value, decay, beta, kqdot, rows})[0];
 }
 
-at::Tensor GdnVerifyMeta(at::Tensor, at::Tensor, at::Tensor value, at::Tensor, at::Tensor)
+at::Tensor GdnVerifyMeta(at::Tensor, at::Tensor, at::Tensor value, at::Tensor, at::Tensor, at::Tensor, at::Tensor)
 {
     return value.new_empty_symint(value.sym_sizes());
 }
@@ -99,9 +101,11 @@ TORCH_LIBRARY_FRAGMENT(custom_op, m)
     m.def("gdn_decode(Tensor pool, Tensor qk, Tensor value, Tensor decay, Tensor beta, Tensor kqdot, Tensor slots, "
           "float scale) -> Tensor");
     // Spec-decode verification of T = 1 + k tokens per request on the same pool: initial state from row
-    // rows[b, 0], the state after token t written to row rows[b, 1 + t]. kq [B, T, H, 2, K]; value
-    // [B, T, HV, V]; coeff [B, T, HV, 3]; rows [B, 1 + T] int32. Returns out [B, T, HV, V].
-    m.def("gdn_verify(Tensor pool, Tensor kq, Tensor value, Tensor coeff, Tensor rows) -> Tensor");
+    // rows[b, 0], the state after token t written to row rows[b, 1 + t] (out-of-range clamped to max_slots - 1).
+    // kq [B, T, H, 2, K] (k, q * scale); value [B, T, HV, V]; decay, beta [B, T, HV]; kqdot [B, T, H];
+    // rows [B, 1 + T] int32. Returns out [B, T, HV, V].
+    m.def("gdn_verify(Tensor pool, Tensor kq, Tensor value, Tensor decay, Tensor beta, Tensor kqdot, Tensor rows) -> "
+          "Tensor");
 }
 TORCH_LIBRARY_IMPL(custom_op, HPU, m)
 {
