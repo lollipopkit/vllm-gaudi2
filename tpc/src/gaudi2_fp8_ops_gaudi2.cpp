@@ -453,9 +453,10 @@ tpc_lib_api::GlueCodeReturn GdnGatedRmsNormF8Gaudi2::GetGcDefinitions(
     out_defs->outputTensorAccessPattern[OUT_SC].mapping[0].allRequired = true;
     Map(out_defs->outputTensorAccessPattern[OUT_SC].mapping[1], 2, 1, 0, 0);
 
-    out_defs->kernel.paramsNr = 2;
+    out_defs->kernel.paramsNr = 3;
     memcpy(&out_defs->kernel.scalarParams[0], &params->eps, sizeof(float));
     memcpy(&out_defs->kernel.scalarParams[1], &params->fp8Max, sizeof(float));
+    out_defs->kernel.scalarParams[2] = params->useSigmoid ? 1 : 0;
 
     return CopyElf(out_defs, &_binary___gdn_gated_rms_norm_f8_gaudi2_o_start,
                    &_binary___gdn_gated_rms_norm_f8_gaudi2_o_end);

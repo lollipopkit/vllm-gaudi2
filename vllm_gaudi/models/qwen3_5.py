@@ -9,7 +9,12 @@ from vllm_gaudi.ops.causal_conv1d_pytorch import (
     hpu_causal_conv1d_fn,
     hpu_causal_conv1d_update,
 )
-from vllm_gaudi.ops.hpu_gaudi2_fp8_tpc import has_gdn_gated_rms_norm_f8, has_gdn_prep_decode
+from vllm_gaudi.ops.hpu_gaudi2_fp8_tpc import (
+    has_gdn_gated_rms_norm_f8,
+    has_gdn_gated_rms_norm_f8_sigmoid,
+    has_gdn_prep_decode,
+    has_gdn_prep_verify,
+)
 from vllm_gaudi.ops.hpu_gdn_pytorch import (
     _l2norm_last_dim,
     hpu_chunk_gated_delta_rule,
@@ -66,7 +71,9 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         self._conv_bias_dummy = None
         self._norm_weight_f32 = None
         self._use_tpc_gdn_prep = False
+        self._use_tpc_gdn_prep_verify = False
         self._use_tpc_gdn_gated_norm = False
+        self._gdn_gated_norm_use_sigmoid = False
         self._ba_consumes_prequant = False
 
         # mamba_chunk_size: use explicit config value or default to 128
@@ -105,15 +112,18 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
             self._conv_bias_dummy = torch.zeros(
                 self.conv_taps.shape[1], dtype=torch.float32, device=self.conv_taps.device
             )
+        self._use_tpc_gdn_prep_verify = self._use_tpc_gdn_prep and has_gdn_prep_verify()
+        norm_act = getattr(self.norm, "activation", "silu")
+        self._gdn_gated_norm_use_sigmoid = (norm_act == "sigmoid")
         self._use_tpc_gdn_gated_norm = (
-            has_gdn_gated_rms_norm_f8()
+            (has_gdn_gated_rms_norm_f8_sigmoid() if self._gdn_gated_norm_use_sigmoid else has_gdn_gated_rms_norm_f8())
             and get_input_quant_key(self.out_proj) == kFp8DynamicTokenSym
             and self.head_v_dim == 128
             and num_v_heads_local <= 128
             and getattr(self.norm, "group_size", None) is None
             and getattr(self.norm, "bias", None) is None
             and getattr(self.norm, "norm_before_gate", True)
-            and getattr(self.norm, "activation", "silu") in ("silu", "swish")
+            and norm_act in ("silu", "swish", "sigmoid")
         )
         if self._use_tpc_gdn_gated_norm:
             self._norm_weight_f32 = self.norm.weight.float().contiguous()
@@ -234,13 +244,12 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         valid = (base_rows.view(-1, 1) >= 0).to(base_rows.dtype)  # arithmetic: HPU miscompiles int where()
         offsets = torch.arange(tokens, device=base_rows.device, dtype=base_rows.dtype) * valid
         store_rows = base_rows.view(-1, 1) + offsets
-        if (self._use_tpc_gdn_prep and hpu_gdn_tpc.STATE_KV and self.conv_taps is not None
+        if (self._use_tpc_gdn_prep_verify and hpu_gdn_tpc.STATE_KV and self.conv_taps is not None
                 and num_accepted is not None
                 and conv_state.ndim == 3 and conv_state.shape[1] == 2 + tokens and conv_state.is_contiguous()
                 and conv_state.dtype == torch.bfloat16 and ssm_state.ndim == 4 and ssm_state.is_contiguous()
                 and ssm_state.dtype == torch.float32 and tuple(ssm_state.shape[2:]) == (128, 128)
-                and mixed_qkv.dtype == torch.bfloat16 and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16
-                and hasattr(torch.ops.custom_op, "gdn_prep_verify")):
+                and mixed_qkv.dtype == torch.bfloat16 and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16):
             pool_rows = ssm_state.shape[0]
             conv_rows = torch.remainder(store_rows[:, -1], conv_state.shape[0]).to(torch.int32).contiguous()
             num_acc_i32 = num_accepted.reshape(-1).to(torch.int32).contiguous()
@@ -294,6 +303,42 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                                   beta.view(batch, tokens, -1), ssm_state, load_rows, store_rows,
                                   scale=self.head_k_dim**-0.5)
         return out.reshape(1, batch * tokens, *out.shape[2:])
+
+    def _run_tpc_gdn_gated_norm_f8(
+        self,
+        x_f32: torch.Tensor,
+        z: torch.Tensor,
+        num_tokens: int,
+        num_v_heads_local: int,
+        hidden_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        z_2d = z.reshape(num_tokens, num_v_heads_local * self.head_v_dim).contiguous()
+        if self._gdn_gated_norm_use_sigmoid:
+            out_f8, out_sc = torch.ops.custom_op.gdn_gated_rms_norm_f8(
+                x_f32,
+                z_2d,
+                self._norm_weight_f32,
+                float(self.norm.eps),
+                float(hpu_ops.FP8_MAX),
+                1,
+            )
+        else:
+            out_f8, out_sc = torch.ops.custom_op.gdn_gated_rms_norm_f8(
+                x_f32,
+                z_2d,
+                self._norm_weight_f32,
+                float(self.norm.eps),
+                float(hpu_ops.FP8_MAX),
+            )
+        qa = QuantizedActivation(
+            data=out_f8,
+            scale=out_sc,
+            orig_dtype=hidden_dtype,
+            orig_shape=(num_tokens, num_v_heads_local * self.head_v_dim),
+            quant_key=kFp8DynamicTokenSym,
+        )
+        output, _ = self.out_proj(qa)
+        return output
 
     def _indexed_decode_kv(self, query, key, value, g, beta, ssm_state, state_indices, store_indices,
                            query_start_loc, num_decodes):
@@ -493,22 +538,9 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                                              store_indices, num_accepted, num_decodes, spec_tokens,
                                              return_f32=use_fused_norm_f8)
                 if use_fused_norm_f8:
-                    z_2d = z.reshape(num_tokens, num_v_heads_local * self.head_v_dim).contiguous()
-                    out_f8, out_sc = torch.ops.custom_op.gdn_gated_rms_norm_f8(
-                        spec_out,
-                        z_2d,
-                        self._norm_weight_f32,
-                        float(self.norm.eps),
-                        float(hpu_ops.FP8_MAX),
+                    output = self._run_tpc_gdn_gated_norm_f8(
+                        spec_out, z, num_tokens, num_v_heads_local, hidden_states.dtype
                     )
-                    qa = QuantizedActivation(
-                        data=out_f8,
-                        scale=out_sc,
-                        orig_dtype=hidden_states.dtype,
-                        orig_shape=(num_tokens, num_v_heads_local * self.head_v_dim),
-                        quant_key=kFp8DynamicTokenSym,
-                    )
-                    output, _ = self.out_proj(qa)
                     return output.view(orig_shape)
                 decode_result = (spec_out, )
             if (decode_result is None and self._use_tpc_gdn_prep and self.conv_taps is not None
@@ -548,22 +580,9 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                     ssm_state, qk, v, decay, beta, kqdot, slots, self.head_k_dim**-0.5
                 )
                 if self._use_tpc_gdn_gated_norm and z.dtype == torch.bfloat16:
-                    z_2d = z.reshape(num_tokens, num_v_heads_local * self.head_v_dim).contiguous()
-                    out_f8, out_sc = torch.ops.custom_op.gdn_gated_rms_norm_f8(
-                        out_f32,
-                        z_2d,
-                        self._norm_weight_f32,
-                        float(self.norm.eps),
-                        float(hpu_ops.FP8_MAX),
+                    output = self._run_tpc_gdn_gated_norm_f8(
+                        out_f32, z, num_tokens, num_v_heads_local, hidden_states.dtype
                     )
-                    qa = QuantizedActivation(
-                        data=out_f8,
-                        scale=out_sc,
-                        orig_dtype=hidden_states.dtype,
-                        orig_shape=(num_tokens, num_v_heads_local * self.head_v_dim),
-                        quant_key=kFp8DynamicTokenSym,
-                    )
-                    output, _ = self.out_proj(qa)
                     return output.view(orig_shape)
                 decode_result = (out_f32.to(hidden_states.dtype).unsqueeze(0), ssm_state)
             if decode_result is None and direct_gdn_state and self.conv_taps is not None:

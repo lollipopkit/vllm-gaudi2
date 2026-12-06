@@ -28,6 +28,7 @@ import vllm_gaudi.extension.ops as hpu_ops
 logger = init_logger(__name__)
 
 _LOADED: bool | None = None
+_HAS_GDN_PREP_VERIFY: bool | None = None
 _HAS_QWEN4_MOE_SOFTMAX_TOPK: bool | None = None
 _SILU_REGISTERED: bool = False
 # Cached as plain ints so torch.compile graphs never read os.environ inside forward().
@@ -167,8 +168,34 @@ def has_gdn_prep_decode() -> bool:
     return gaudi_envs.VLLM_HPU_TPC_GDN_PREP and ensure_gaudi2_fp8_tpc_loaded()
 
 
+def has_gdn_prep_verify() -> bool:
+    global _HAS_GDN_PREP_VERIFY
+    if _HAS_GDN_PREP_VERIFY is not None:
+        return _HAS_GDN_PREP_VERIFY
+    _HAS_GDN_PREP_VERIFY = (
+        gaudi_envs.VLLM_HPU_TPC_GDN_PREP
+        and ensure_gaudi2_fp8_tpc_loaded()
+        and hasattr(torch.ops.custom_op, "gdn_prep_verify")
+        and _gc_kernel_has_guid(b"gdn_prep_verify_gaudi2\x00")
+    )
+    return _HAS_GDN_PREP_VERIFY
+
+
 def has_gdn_gated_rms_norm_f8() -> bool:
     return gaudi_envs.VLLM_HPU_TPC_GDN_GATED_NORM_F8 and ensure_gaudi2_fp8_tpc_loaded()
+
+
+def has_gdn_gated_rms_norm_f8_sigmoid() -> bool:
+    if not has_gdn_gated_rms_norm_f8():
+        return False
+    op = getattr(torch.ops.custom_op, "gdn_gated_rms_norm_f8", None)
+    if op is None:
+        return False
+    try:
+        overload = getattr(op, "default", op)
+        return len(overload._schema.arguments) >= 6
+    except Exception:
+        return False
 
 
 def has_lfm3_short_conv_decode() -> bool:

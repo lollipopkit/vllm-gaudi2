@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+import contextlib
+import math
 import habana_frameworks.torch as htorch
 import torch
 from vllm_gaudi.utils import async_h2d_copy, is_fake_hpu, slot_mapping_dtype
@@ -39,7 +41,7 @@ def _prepare_eagle_decode_inputs_impl(
     valid_mask = (rows < num_valid.view(-1, 1)).to(torch.int32)
     # Invalid rows wrap to total - 1, matching negative index -1 in tensor indexing.
     gather_idx = (valid_mask * (starts + rows) + (1 - valid_mask) * (total - 1)).flatten()
-    last_token_indices = (starts.view(-1) + num_valid - 1).to(torch.long)
+    last_token_indices = starts.view(-1) + num_valid - 1
     target_token_ids = sampled_token_ids.reshape(-1, 1).index_select(0, gather_idx)
     target_positions = (position_ids.index_select(1, gather_idx)
                         if mrope_2d else position_ids.index_select(0, gather_idx))
@@ -49,12 +51,75 @@ def _prepare_eagle_decode_inputs_impl(
     return target_token_ids, target_positions, target_hidden_states, last_token_indices
 
 
+def _advance_eagle_step_attn_impl(
+    block_list: torch.Tensor,
+    block_groups: torch.Tensor,
+    block_usage: torch.Tensor,
+    block_table_dev: torch.Tensor,
+    last_token_indices: torch.Tensor,
+    positions: torch.Tensor,
+    pad_slots: torch.Tensor,
+    num_seq: int,
+    block_size: int,
+    max_model_len: int,
+    pad_block_id: int,
+    slot_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Advance paged-attention metadata by 1 decode token on device (pure int32, zero host sync)."""
+    batch_size = positions.shape[0]
+    device = block_list.device
+    usage_dtype = block_usage.dtype
+    seq_ids = torch.arange(batch_size, dtype=torch.int32, device=device)
+    valid_seq_i32 = (seq_ids < num_seq).to(torch.int32)
+
+    next_pos = positions.to(torch.int32) + 1
+    in_range_i32 = ((next_pos >= 0) & (next_pos < max_model_len)).to(torch.int32)
+    clamped_pos = in_range_i32 * next_pos
+
+    max_cols = block_table_dev.shape[1]
+    blk_idx = (clamped_pos // block_size).clamp(min=0, max=max_cols - 1).to(torch.long).view(batch_size, 1)
+    new_blk_id = block_table_dev.gather(1, blk_idx).view(batch_size).to(torch.int32)
+    new_offset = clamped_pos - (clamped_pos // block_size) * block_size
+    real_slot = new_blk_id * block_size + new_offset
+    write_real_i32 = valid_seq_i32 * in_range_i32
+    step_slot = (write_real_i32 * real_slot + (1 - write_real_i32) * pad_slots).view(batch_size, 1).to(slot_dtype)
+
+    lti = last_token_indices.to(torch.int32).view(1, batch_size)
+    match = (block_groups.to(torch.int32).view(-1, 1) == lti) & (seq_ids.view(1, batch_size) < num_seq)
+    matched_i32 = match.any(dim=1).to(torch.int32)
+    mapped_grp = (match.to(torch.int32) * seq_ids.view(1, batch_size)).sum(dim=1, dtype=torch.int32)
+    kept_groups = matched_i32 * mapped_grp + (1 - matched_i32) * (-1)
+
+    need_inc = ((kept_groups >= 0) & (block_usage > 0) & (block_usage < block_size)).to(usage_dtype)
+    kept_usage = block_usage + need_inc
+
+    is_new_blk_i32 = ((new_offset == 0) & (seq_ids < num_seq) & (in_range_i32 > 0)).to(torch.int32)
+    extra_blk_id = is_new_blk_i32 * new_blk_id + (1 - is_new_blk_i32) * pad_block_id
+    extra_group = is_new_blk_i32 * seq_ids + (1 - is_new_blk_i32) * (-1)
+    # Pad blocks (-1) must keep usage >= 1 so PA softmax never sees an all -inf row (0 * NaN = NaN).
+    extra_usage = torch.ones((batch_size,), dtype=usage_dtype, device=device)
+
+    out_block_list = torch.cat([block_list.to(torch.int32), extra_blk_id], dim=0)
+    out_block_groups = torch.cat([kept_groups, extra_group], dim=0)
+    out_block_usage = torch.cat([kept_usage, extra_usage], dim=0)
+
+    # Build attn_bias [M+B, block_size] and block_mapping [M+B, B] inside the same compiled graph
+    # (matching HPUAttentionMetadataProcessor._set_block_mapping) so HpuModelAdapter.forward skips
+    # a redundant process_metadata launch and HpuQwen4ExpMTP hits _compiled_decode_and_argmax directly.
+    usage_mask = torch.arange(0, block_size, device=device, dtype=torch.int32).unsqueeze(0) >= out_block_usage.unsqueeze(-1)
+    out_attn_bias = torch.zeros_like(usage_mask, dtype=usage_dtype).masked_fill_(usage_mask, -math.inf)
+    out_block_mapping = (out_block_groups.unsqueeze(-1) == seq_ids.unsqueeze(0)).to(usage_dtype)
+    return clamped_pos, out_block_list, out_block_groups, out_block_usage, step_slot, out_block_mapping, out_attn_bias
+
+
 def _model_positions(positions: torch.Tensor, num_tokens: int, model_runner) -> torch.Tensor:
     """mrope models (e.g. Qwen3.5) take [3, num_tokens] positions. Prefill already passes them in that
     form; flat positions of text-only requests share the position across the three sections."""
     if not getattr(model_runner, "uses_mrope", False):
         return positions
     if positions.numel() == 3 * num_tokens:
+        if positions.dim() == 2 and positions.shape[0] == 3 and positions.shape[1] == num_tokens:
+            return positions
         return positions.reshape(3, num_tokens)
     return positions.reshape(1, -1).expand(3, -1)
 
@@ -87,13 +152,22 @@ class HpuEagleProposer(EagleProposer):
                     target_hidden_states)
             assert target_hidden_states.shape[-1] == self.hidden_size
 
-        ret_hidden_states = self.model(
-            input_ids=target_token_ids,
-            positions=_model_positions(target_positions, target_token_ids.numel(), model_runner),
-            hidden_states=target_hidden_states,
-            inputs_embeds=None,
-            attn_metadata=common_attn_metadata,
-        )
+        inner_model = getattr(self.model, "model", self.model)
+        use_fused_k1 = (self.num_speculative_tokens == 1 and last_token_indices.numel() > 0
+                        and getattr(inner_model, "supports_fused_k1_argmax", False))
+        model_kwargs = {
+            "input_ids": target_token_ids,
+            "positions": _model_positions(target_positions, target_token_ids.numel(), model_runner),
+            "hidden_states": target_hidden_states,
+            "inputs_embeds": None,
+            "attn_metadata": common_attn_metadata,
+        }
+        if use_fused_k1:
+            model_kwargs["last_token_indices"] = last_token_indices
+        ret_hidden_states = self.model(**model_kwargs)
+        if (use_fused_k1 and isinstance(ret_hidden_states, torch.Tensor) and ret_hidden_states.dim() == 1
+                and ret_hidden_states.dtype in (torch.int32, torch.int64)):
+            return ret_hidden_states.view(-1, 1)
 
         # All MTP related method names are now unified to "mtp".
         # Multi-stream HC MTP models (e.g. Qwen4ExpMTP) return a
@@ -105,16 +179,31 @@ class HpuEagleProposer(EagleProposer):
             hidden_states = last_hidden_states
         else:
             last_hidden_states, hidden_states = ret_hidden_states
-        last_hidden_states = last_hidden_states.view(-1, last_hidden_states.shape[-1])
-        # prepare_inputs can return an empty (float) index tensor, e.g. for warmup batches without drafts.
-        last_token_indices = last_token_indices.long()
-        sample_hidden_states = last_hidden_states[last_token_indices]
-        logits = self.model.compute_logits(sample_hidden_states)
+        if last_hidden_states.dim() != 2:
+            last_hidden_states = last_hidden_states.view(-1, last_hidden_states.shape[-1])
+        select_and_argmax = getattr(self.model, "select_and_argmax", None)
+        if select_and_argmax is None:
+            inner = getattr(self.model, "model", None)
+            if inner is not None:
+                select_and_argmax = getattr(inner, "select_and_argmax", None)
+        if select_and_argmax is not None and last_token_indices.numel() > 0:
+            draft_token_ids = select_and_argmax(last_hidden_states, last_token_indices)
+            if self.num_speculative_tokens == 1:
+                return draft_token_ids.view(-1, 1)
+        else:
+            # prepare_inputs can return an empty (float) index tensor, e.g. for warmup batches without drafts.
+            if last_token_indices.dtype != torch.long:
+                last_token_indices = last_token_indices.long()
+            sample_hidden_states = last_hidden_states[last_token_indices]
+            logits = self.model.compute_logits(sample_hidden_states)
 
-        # Early exit if there is only one draft token to be generated.
-        if self.num_speculative_tokens == 1:
+            # Early exit if there is only one draft token to be generated.
+            if self.num_speculative_tokens == 1:
+                draft_token_ids = logits.argmax(dim=-1)
+                return draft_token_ids.view(-1, 1)
+
+            # The first draft tokens
             draft_token_ids = logits.argmax(dim=-1)
-            return draft_token_ids.view(-1, 1)
 
         # [num_tokens]; mrope positions [3, num_tokens] share the text position across sections.
         if getattr(model_runner, "uses_mrope", False) and target_positions.numel() == 3 * target_token_ids.numel():
@@ -122,44 +211,71 @@ class HpuEagleProposer(EagleProposer):
         else:
             target_positions = target_positions.view(-1)
         # [batch_size]
-        positions = target_positions[last_token_indices]
+        lti_i32 = last_token_indices.to(torch.int32) if last_token_indices.dtype != torch.int32 else last_token_indices
+        positions = target_positions.index_select(0, lti_i32)
         if self.method == "mtp" and not mtp_returns_tuple:
             hidden_states = target_hidden_states.view(-1, target_hidden_states.shape[-1])
         else:
             hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
 
         # [batch_size, hidden_size]
-        hidden_states = hidden_states[last_token_indices]
+        hidden_states = hidden_states.index_select(0, lti_i32)
 
-        # The first draft tokens
-        draft_token_ids = logits.argmax(dim=-1)
         if draft_token_ids.numel() == 0:
             # Nothing to extend (e.g. warmup batches without drafts); rotary prep cannot take 0 tokens.
             return draft_token_ids.view(0, self.num_speculative_tokens)
         # Generate the remaining draft tokens.
         draft_token_ids_list = [draft_token_ids]
 
-        # Positions used by prepare_attn_metadata needs to be cpu because
-        # compile only mode for warmup will not do any real computations
-        target_positions_cpu = target_positions.cpu()
-        # remainder: warmup runs in compile-only mode, where device index tensors hold garbage.
-        positions_cpu = target_positions_cpu[torch.remainder(last_token_indices.cpu(), target_positions_cpu.numel())]
+        arange_cache = getattr(self, "_step_arange_cache", None)
+        if arange_cache is None:
+            arange_cache = {}
+            self._step_arange_cache = arange_cache
+        arange_key = (batch_size, positions.device)
+        step_arange_i32 = arange_cache.get(arange_key)
+        if step_arange_i32 is None:
+            step_arange_i32 = torch.arange(batch_size, dtype=torch.int32, device=positions.device)
+            arange_cache[arange_key] = step_arange_i32
+
+        can_device_attn = (common_attn_metadata is not None and not common_attn_metadata.is_prompt
+                           and not getattr(model_runner, "use_contiguous_pa", False)
+                           and common_attn_metadata.block_list is not None
+                           and common_attn_metadata.block_groups is not None
+                           and common_attn_metadata.block_usage is not None
+                           and block_table_cpu_tensor.numel() > 0)
+        if can_device_attn:
+            step_attn_md = common_attn_metadata
+            step_group_indices = lti_i32
+            block_table_dev, pad_slots_dev = self._prepare_step_block_table_dev(
+                block_table_cpu_tensor, batch_size, model_runner)
+        else:
+            # Prefill fallback: positions used by prepare_attn_metadata on CPU.
+            target_positions_cpu = target_positions.cpu()
+            positions_cpu = target_positions_cpu[torch.remainder(last_token_indices.cpu().long(),
+                                                                 target_positions_cpu.numel())]
 
         # Decode 1 token each time
-        for token_index in range(self.num_speculative_tokens - 1):
+        num_extra_steps = self.num_speculative_tokens - 1
+        for token_index in range(num_extra_steps):
             # Update the inputs.
             # cast to int32 is crucial when eagle model is compiled.
             # tensor.argmax() returns int64 by default.
             # [batch_size]
             input_ids = draft_token_ids_list[-1].int()
 
-            positions += 1
-            exceeds_max_model_len = positions >= self.max_model_len
-            clamped_positions = torch.where(exceeds_max_model_len, 0, positions)
-
-            # Prepare the attn metadata
-            positions_cpu += 1
-            attn_metadata = self.prepare_attn_metadata(block_table_cpu_tensor, positions_cpu, model_runner)
+            if can_device_attn:
+                clamped_positions, attn_metadata = self._advance_step_attn_metadata_device(
+                    step_attn_md, block_table_dev, pad_slots_dev, step_group_indices, positions,
+                    block_table_cpu_tensor.shape[0], model_runner)
+                positions = clamped_positions
+                step_attn_md = attn_metadata
+                step_group_indices = step_arange_i32
+            else:
+                positions = positions + 1
+                exceeds_max_model_len = positions >= self.max_model_len
+                clamped_positions = torch.where(exceeds_max_model_len, 0, positions)
+                positions_cpu += 1
+                attn_metadata = self.prepare_attn_metadata(block_table_cpu_tensor, positions_cpu, model_runner)
 
             # [batch_size, 1]
             input_ids = input_ids.view(-1, 1)
@@ -169,13 +285,24 @@ class HpuEagleProposer(EagleProposer):
             input_hidden_states = hidden_states.view(-1, 1, hidden_states.shape[-1])
             inputs_embeds = None
 
-            ret_hidden_states = self.model(
-                input_ids=input_ids,
-                positions=_model_positions(input_positions, input_ids.numel(), model_runner),
-                hidden_states=input_hidden_states,
-                inputs_embeds=inputs_embeds,
-                attn_metadata=attn_metadata,
-            )
+            is_last_step = (token_index == num_extra_steps - 1)
+            use_fused_step_argmax = (is_last_step and getattr(inner_model, "supports_fused_k1_argmax", False))
+            step_kwargs = {
+                "input_ids": input_ids,
+                "positions": _model_positions(input_positions, input_ids.numel(), model_runner),
+                "hidden_states": input_hidden_states,
+                "inputs_embeds": inputs_embeds,
+                "attn_metadata": attn_metadata,
+            }
+            if use_fused_step_argmax:
+                step_kwargs["last_token_indices"] = step_arange_i32
+            ret_hidden_states = self.model(**step_kwargs)
+            if (use_fused_step_argmax and isinstance(ret_hidden_states, torch.Tensor)
+                    and ret_hidden_states.dim() == 1
+                    and ret_hidden_states.dtype in (torch.int32, torch.int64)):
+                draft_token_ids_list.append(ret_hidden_states)
+                continue
+
             if self.method == "mtp" and not isinstance(ret_hidden_states, tuple):
                 last_hidden_states = ret_hidden_states
                 hidden_states = ret_hidden_states
@@ -189,13 +316,132 @@ class HpuEagleProposer(EagleProposer):
             hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
 
             hidden_states = hidden_states[:batch_size]
-            logits = self.model.compute_logits(last_hidden_states[:batch_size])
-            draft_token_ids = logits.argmax(dim=-1)
+            if select_and_argmax is not None:
+                draft_token_ids = select_and_argmax(last_hidden_states, step_arange_i32)
+            else:
+                logits = self.model.compute_logits(last_hidden_states[:batch_size])
+                draft_token_ids = logits.argmax(dim=-1)
             draft_token_ids_list.append(draft_token_ids)
 
         # [batch_size, num_speculative_tokens]
         draft_token_ids = torch.stack(draft_token_ids_list, dim=1)
         return draft_token_ids
+
+    def _prepare_step_block_table_dev(
+        self,
+        block_table_cpu_tensor: torch.Tensor,
+        batch_size: int,
+        model_runner,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        num_seq, max_cols = block_table_cpu_tensor.shape
+        bt_cpu = torch.full((batch_size, max_cols), model_runner._PAD_BLOCK_ID, dtype=torch.int32)
+        if num_seq > 0:
+            bt_slice = block_table_cpu_tensor[:num_seq].to(torch.int32, copy=True)
+            defrag = getattr(model_runner, "defragmenter", None)
+            if defrag is not None and defrag.enabled:
+                bt_slice.apply_(defrag.resolve)
+            bt_cpu[:num_seq] = bt_slice
+        bt_dev = async_h2d_copy(bt_cpu, device=self.device)
+
+        pad_cache = getattr(self, "_step_pad_slots_cache", None)
+        if pad_cache is None:
+            pad_cache = {}
+            self._step_pad_slots_cache = pad_cache
+        block_size = getattr(model_runner, "attn_block_size", model_runner.block_size)
+        pad_key = (batch_size, model_runner._PAD_SLOT_ID, block_size)
+        pad_slots_dev = pad_cache.get(pad_key)
+        if pad_slots_dev is None:
+            dummy_slots = pad_slot_cycle(model_runner._PAD_SLOT_ID, block_size)
+            pad_slots_cpu = torch.tensor([next(dummy_slots) for _ in range(batch_size)], dtype=torch.int32)
+            pad_slots_dev = async_h2d_copy(pad_slots_cpu, device=self.device)
+            pad_cache[pad_key] = pad_slots_dev
+        return bt_dev, pad_slots_dev
+
+    def _advance_step_attn_metadata_device(
+        self,
+        prev_attn_metadata,
+        block_table_dev: torch.Tensor,
+        pad_slots_dev: torch.Tensor,
+        last_token_indices: torch.Tensor,
+        positions: torch.Tensor,
+        num_seq: int,
+        model_runner,
+    ):
+        block_size = getattr(model_runner, "attn_block_size", model_runner.block_size)
+        s_dtype = slot_mapping_dtype()
+        pad_block_id = int(model_runner._PAD_BLOCK_ID)
+        max_model_len = int(self.max_model_len)
+        bl = prev_attn_metadata.block_list
+        bg = prev_attn_metadata.block_groups
+        bu = prev_attn_metadata.block_usage
+
+        if not self._can_compile_prep(bl.device):
+            clamped_pos, out_bl, out_bg, out_bu, step_slot, out_bm, out_ab = _advance_eagle_step_attn_impl(
+                bl, bg, bu, block_table_dev, last_token_indices, positions, pad_slots_dev,
+                num_seq, block_size, max_model_len, pad_block_id, s_dtype)
+        else:
+            cache = getattr(self, "_advance_step_attn_graphs", None)
+            if cache is None:
+                cache = {}
+                self._advance_step_attn_graphs = cache
+            warmed = getattr(self, "_warmed_advance_step_attn_keys", None)
+            if warmed is None:
+                warmed = set()
+                self._warmed_advance_step_attn_keys = warmed
+            key = (
+                tuple(bl.shape),
+                bl.dtype,
+                bg.dtype,
+                bu.dtype,
+                tuple(block_table_dev.shape),
+                tuple(last_token_indices.shape),
+                last_token_indices.dtype,
+                tuple(positions.shape),
+                positions.dtype,
+                num_seq,
+                block_size,
+                max_model_len,
+                pad_block_id,
+                s_dtype,
+            )
+            fn = cache.get(key)
+            if fn is None:
+                fn = torch.compile(
+                    lambda _bl, _bg, _bu, _bt, _lti, _pos, _ps, _ns=num_seq, _bs=block_size,
+                    _mml=max_model_len, _pbi=pad_block_id, _sd=s_dtype: _advance_eagle_step_attn_impl(
+                        _bl, _bg, _bu, _bt, _lti, _pos, _ps, _ns, _bs, _mml, _pbi, _sd),
+                    backend="hpu_backend",
+                    dynamic=False,
+                )
+                cache[key] = fn
+            skip_now = key in warmed
+            guard_ctx = (torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+                         if skip_now else contextlib.nullcontext())
+            with guard_ctx:
+                clamped_pos, out_bl, out_bg, out_bu, step_slot, out_bm, out_ab = fn(
+                    bl, bg, bu, block_table_dev, last_token_indices, positions, pad_slots_dev)
+            if not skip_now:
+                warmed.add(key)
+
+        attn_metadata = HPUAttentionMetadataV1.make_decode_metadata(
+            block_list=out_bl,
+            block_usage=out_bu,
+            block_groups=out_bg,
+            input_positions=None,
+            slot_mapping=step_slot,
+            block_size=block_size,
+            window_block_list=None,
+            window_block_usage=None,
+            window_block_groups=None,
+            chunked_block_list=None,
+            chunked_block_usage=None,
+            chunked_block_groups=None,
+            qsa_dense_decode_ok=bool(getattr(prev_attn_metadata, "qsa_dense_decode_ok", False)),
+        )
+        if not is_fake_hpu():
+            attn_metadata.block_mapping = out_bm
+            attn_metadata.attn_bias = out_ab
+        return clamped_pos, attn_metadata
 
     def _can_compile_prep(self, device: torch.device) -> bool:
         if device.type != "hpu" or is_fake_hpu() or htorch.utils.internal.is_lazy():
@@ -231,10 +477,20 @@ class HpuEagleProposer(EagleProposer):
             self._prepare_inputs_graphs = cache
         key = (num_seqs, num_rows, sampled_token_ids.dtype)
         fn = cache.get(key)
+        warmed = getattr(self, "_warmed_prepare_inputs_keys", None)
+        if warmed is None:
+            warmed = set()
+            self._warmed_prepare_inputs_keys = warmed
         if fn is None:
             fn = torch.compile(_prepare_eagle_indices_impl, backend="hpu_backend", dynamic=False)
             cache[key] = fn
-        hidden_states_indices, last_token_indices = fn(sampled_token_ids)
+        skip_now = key in warmed
+        guard_ctx = (torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+                     if skip_now else contextlib.nullcontext())
+        with guard_ctx:
+            hidden_states_indices, last_token_indices = fn(sampled_token_ids)
+        if not skip_now:
+            warmed.add(key)
         return common_attn_metadata, hidden_states_indices, last_token_indices
 
     def prepare_decode_inputs(
@@ -283,6 +539,10 @@ class HpuEagleProposer(EagleProposer):
             mrope_2d,
         )
         fn = cache.get(key)
+        warmed = getattr(self, "_warmed_prepare_decode_inputs_keys", None)
+        if warmed is None:
+            warmed = set()
+            self._warmed_prepare_decode_inputs_keys = warmed
         if fn is None:
             fn = torch.compile(
                 lambda s, p, h, _m=mrope_2d: _prepare_eagle_decode_inputs_impl(s, p, h, _m),
@@ -290,8 +550,14 @@ class HpuEagleProposer(EagleProposer):
                 dynamic=False,
             )
             cache[key] = fn
-        target_token_ids, target_positions, target_hidden_states, last_token_indices = fn(
-            sampled_token_ids, position_ids, hidden_states)
+        skip_now = key in warmed
+        guard_ctx = (torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+                     if skip_now else contextlib.nullcontext())
+        with guard_ctx:
+            target_token_ids, target_positions, target_hidden_states, last_token_indices = fn(
+                sampled_token_ids, position_ids, hidden_states)
+        if not skip_now:
+            warmed.add(key)
         return (common_attn_metadata, target_token_ids, target_positions, target_hidden_states,
                 last_token_indices)
 

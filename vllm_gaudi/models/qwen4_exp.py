@@ -1488,19 +1488,17 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
         # indexer_budget (2048) tokens, QSA selects 100% of tokens, so HPU
         # native flat_pa is mathematically exact with zero host syncs.
         raw_md = md.raw_attn_metadata
-        dense_ok = (
-            self.max_model_len <= self.indexer.token_topk
-            or md.qsa_dense_decode_ok
-            or (raw_md.block_list is not None
-                and int(raw_md.block_list.shape[0]) * md.block_size <= self.indexer.token_topk)
-        )
         can_dense_pa = (
             not md.is_prompt
             and raw_md.block_list is not None
             and raw_md.block_mapping is not None
             and raw_md.attn_bias is not None
             and raw_md.block_groups is not None
-            and dense_ok
+            and (
+                self.max_model_len <= self.indexer.token_topk
+                or md.qsa_dense_decode_ok
+                or int(raw_md.block_list.shape[0]) * md.block_size <= self.indexer.token_topk
+            )
         )
         if can_dense_pa:
             kc, vc = self.kv_cache
@@ -2597,6 +2595,8 @@ class HpuQwen4ExpDecodeEntryGroup(nn.Module):
             if self._return_multi_hidden:
                 return sample_hidden, multi_hidden, None, ple_gated
             return sample_hidden, None, None, ple_gated
+        if injection is not None:
+            injection = injection.contiguous()
         return hidden_states, block_output, injection, ple_gated
 
 
@@ -2637,6 +2637,8 @@ class HpuQwen4ExpDecodeLayerGroup(nn.Module):
             if self._return_multi_hidden:
                 return sample_hidden, multi_hidden, None
             return sample_hidden, None, None
+        if injection is not None:
+            injection = injection.contiguous()
         return hidden_states, block_output, injection
 
 
@@ -3902,9 +3904,49 @@ class HpuQwen4ExpMultiTokenPredictor(nn.Module):
         )
         return sample_hidden, multi_hidden
 
+    def _forward_prefill_compiled(
+        self,
+        flat_input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_flat: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        inputs_embeds = self.embed_input_ids(flat_input_ids)
+        inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
+        inputs_embeds = self.fc_embedding(inputs_embeds)
+
+        num_tokens = hidden_flat.shape[0]
+        hidden_norm = self.pre_fc_norm_hidden(hidden_flat)
+        hidden_branches = self.fc_hidden(hidden_norm.view(num_tokens * self.hc_count, self.hidden_size)).view(
+            num_tokens, self.hc_count, self.hidden_size
+        )
+        hidden_states = (inputs_embeds.unsqueeze(-2) + hidden_branches).flatten(-2)
+
+        layer = self.layers[0]
+        hidden_states, block_output, injection = layer(
+            hidden_states=hidden_states,
+            prev_block_output=None,
+            prev_injection=None,
+            positions=positions,
+            ple_md=None,
+            input_ids=None,
+            is_decode=False,
+        )
+        multi_hidden, sample_hidden, _ = self.hyper_connection_mixer.combine_and_mix(
+            hidden_states, block_output, injection
+        )
+        return sample_hidden, multi_hidden
+
     def compile_hpu_decode_graph(self, compile_fn) -> bool:
         if getattr(self, "_compiled_decode_step", None) is not None:
             return True
+        # Compile per-layer fallback for multimodal / multi-layer prefill without
+        # replacing self.layers[i], so _forward_decode_compiled traces raw modules.
+        if getattr(self, "_compiled_prefill_layers", None) is None:
+            object.__setattr__(
+                self,
+                "_compiled_prefill_layers",
+                tuple(compile_fn(layer) for layer in self.layers),
+            )
         if self.num_mtp_layers != 1:
             return False
         object.__setattr__(
@@ -3912,7 +3954,43 @@ class HpuQwen4ExpMultiTokenPredictor(nn.Module):
             "_compiled_decode_step",
             compile_fn(self._forward_decode_compiled),
         )
+        object.__setattr__(
+            self,
+            "_compiled_prefill_step",
+            compile_fn(self._forward_prefill_compiled),
+        )
         return True
+
+    def _get_decode_compiled_key(
+        self,
+        num_tokens: int,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_flat: torch.Tensor,
+    ) -> tuple[Any, ...] | None:
+        md = _get_hpu_metadata(num_tokens)
+        if md is None or md.is_prompt:
+            return None
+        raw_md = md.raw_attn_metadata
+        dense_ok = (
+            md.qsa_dense_decode_ok
+            or (raw_md.block_list is not None
+                and int(raw_md.block_list.shape[0]) * md.block_size <= self._qsa_token_topk)
+        )
+        if not (dense_ok and raw_md.block_list is not None and raw_md.block_mapping is not None
+                and raw_md.attn_bias is not None and raw_md.block_groups is not None):
+            return None
+        return (
+            num_tokens,
+            int(raw_md.block_list.shape[0]),
+            tuple(raw_md.attn_bias.shape),
+            True,
+            getattr(raw_md, "decode_total_seq_lens_tensor", None) is not None,
+            tuple(positions.shape),
+            positions.dtype,
+            input_ids.dtype,
+            hidden_flat.dtype,
+        )
 
     def forward(
         self,
@@ -3935,37 +4013,23 @@ class HpuQwen4ExpMultiTokenPredictor(nn.Module):
 
         compiled_step = getattr(self, "_compiled_decode_step", None)
         if compiled_step is not None and inputs_embeds is None and input_ids is not None:
-            md = _get_hpu_metadata(num_tokens)
-            if md is not None and not md.is_prompt:
-                raw_md = md.raw_attn_metadata
-                dense_ok = (
-                    md.qsa_dense_decode_ok
-                    or (raw_md.block_list is not None
-                        and int(raw_md.block_list.shape[0]) * md.block_size <= self._qsa_token_topk)
+            dec_key = self._get_decode_compiled_key(num_tokens, input_ids, positions, hidden_flat)
+            if dec_key is not None:
+                skip_now = self._skip_decode_guards and dec_key in self._warmed_decode_keys
+                guard_ctx = (
+                    torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+                    if skip_now
+                    else contextlib.nullcontext()
                 )
-                if dense_ok and raw_md.block_list is not None and raw_md.block_mapping is not None:
-                    dec_key = (
-                        num_tokens,
-                        int(raw_md.block_list.shape[0]),
-                        tuple(raw_md.attn_bias.shape) if raw_md.attn_bias is not None else (),
-                        raw_md.block_groups is not None,
-                        getattr(raw_md, "decode_total_seq_lens_tensor", None) is not None,
-                        tuple(positions.shape),
-                        positions.dtype,
-                        input_ids.dtype,
-                        hidden_flat.dtype,
-                    )
-                    skip_now = self._skip_decode_guards and dec_key in self._warmed_decode_keys
-                    guard_ctx = (
-                        torch.compiler.set_stance(skip_guard_eval_unsafe=True)
-                        if skip_now
-                        else contextlib.nullcontext()
-                    )
-                    with guard_ctx:
-                        out = compiled_step(input_ids.reshape(-1), positions, hidden_flat)
-                    if not skip_now:
-                        self._warmed_decode_keys.add(dec_key)
-                    return out
+                with guard_ctx:
+                    out = compiled_step(input_ids.reshape(-1), positions, hidden_flat)
+                if not skip_now:
+                    self._warmed_decode_keys.add(dec_key)
+                return out
+
+        compiled_prefill = getattr(self, "_compiled_prefill_step", None)
+        if compiled_prefill is not None and inputs_embeds is None and input_ids is not None:
+            return compiled_prefill(input_ids.reshape(-1), positions, hidden_flat)
 
         if inputs_embeds is None:
             assert input_ids is not None
@@ -3982,7 +4046,9 @@ class HpuQwen4ExpMultiTokenPredictor(nn.Module):
         )
         hidden_states = (inputs_embeds.unsqueeze(-2) + hidden_branches).flatten(-2)
 
-        layer = self.layers[spec_step_idx % self.num_mtp_layers]
+        compiled_layers = getattr(self, "_compiled_prefill_layers", None)
+        layer_idx = spec_step_idx % self.num_mtp_layers
+        layer = compiled_layers[layer_idx] if compiled_layers is not None else self.layers[layer_idx]
         hidden_states, block_output, injection = layer(
             hidden_states=hidden_states,
             prev_block_output=None,
@@ -3990,6 +4056,7 @@ class HpuQwen4ExpMultiTokenPredictor(nn.Module):
             positions=positions,
             ple_md=None,
             input_ids=None,
+            is_decode=False,
         )
         multi_hidden, sample_hidden, _ = self.hyper_connection_mixer.combine_and_mix(
             hidden_states, block_output, injection
@@ -3999,6 +4066,8 @@ class HpuQwen4ExpMultiTokenPredictor(nn.Module):
 
 class HpuQwen4ExpMTP(nn.Module):
     """HPU Qwen4Exp MTP draft model for native 1-layer speculative decoding."""
+
+    supports_fused_k1_argmax = True
 
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -4029,9 +4098,28 @@ class HpuQwen4ExpMTP(nn.Module):
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
         self.logits_processor = LogitsProcessor(int(config.vocab_size))
+        self._warmed_argmax_keys: set[tuple[Any, ...]] = set()
+        self._warmed_decode_argmax_keys: set[tuple[Any, ...]] = set()
+        self._skip_decode_guards: bool = (
+            os.environ.get("VLLM_HPU_QWEN4_SKIP_DECODE_GUARDS", "1") != "0"
+        )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
+
+    def _forward_decode_and_argmax_impl(
+        self,
+        flat_input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_flat: torch.Tensor,
+        last_token_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        sample_hidden, _ = self.model._forward_decode_compiled(
+            flat_input_ids, positions, hidden_flat
+        )
+        selected = sample_hidden.index_select(0, last_token_indices)
+        logits = self.logits_processor(self.lm_head, selected)
+        return logits.argmax(dim=-1)
 
     def forward(
         self,
@@ -4041,8 +4129,37 @@ class HpuQwen4ExpMTP(nn.Module):
         intermediate_tensors: Any = None,
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
+        last_token_indices: torch.Tensor | None = None,
         **kwargs: Any,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
+        if (last_token_indices is not None and last_token_indices.numel() > 0
+                and hidden_states is not None and inputs_embeds is None and input_ids is not None):
+            compiled_fused = getattr(self, "_compiled_decode_and_argmax", None)
+            if compiled_fused is not None:
+                hc_dim = self.model.hc_count * self.model.hidden_size
+                hidden_flat = hidden_states.reshape(-1, hc_dim)
+                num_tokens = int(hidden_flat.shape[0])
+                pos = positions
+                if pos.dim() == 2 and pos.shape[0] != 3:
+                    pos = pos.reshape(-1)
+                elif pos.dim() > 2:
+                    pos = pos.reshape(-1)
+                dec_key = self.model._get_decode_compiled_key(num_tokens, input_ids, pos, hidden_flat)
+                if dec_key is not None:
+                    if last_token_indices.dtype not in (torch.int32, torch.int64):
+                        last_token_indices = last_token_indices.to(torch.int32)
+                    fused_key = (dec_key, tuple(last_token_indices.shape), last_token_indices.dtype)
+                    skip_now = self._skip_decode_guards and fused_key in self._warmed_decode_argmax_keys
+                    guard_ctx = (
+                        torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+                        if skip_now
+                        else contextlib.nullcontext()
+                    )
+                    with guard_ctx:
+                        out = compiled_fused(input_ids.reshape(-1), pos, hidden_flat, last_token_indices)
+                    if not skip_now:
+                        self._warmed_decode_argmax_keys.add(fused_key)
+                    return out
         return self.model(
             input_ids=input_ids,
             positions=positions,
@@ -4059,11 +4176,61 @@ class HpuQwen4ExpMTP(nn.Module):
     ) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def _select_and_argmax_impl(
+        self,
+        hidden_states: torch.Tensor,
+        last_token_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        sample_hidden = hidden_states.index_select(0, last_token_indices)
+        logits = self.logits_processor(self.lm_head, sample_hidden)
+        return logits.argmax(dim=-1)
+
+    def select_and_argmax(
+        self,
+        hidden_states: torch.Tensor,
+        last_token_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        if last_token_indices.dtype not in (torch.int32, torch.int64):
+            last_token_indices = last_token_indices.to(torch.int32)
+        compiled_fn = getattr(self, "_compiled_select_and_argmax", None)
+        if compiled_fn is not None and last_token_indices.numel() > 0:
+            key = (
+                tuple(hidden_states.shape),
+                hidden_states.dtype,
+                tuple(last_token_indices.shape),
+                last_token_indices.dtype,
+            )
+            skip_now = self._skip_decode_guards and key in self._warmed_argmax_keys
+            guard_ctx = (
+                torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+                if skip_now
+                else contextlib.nullcontext()
+            )
+            with guard_ctx:
+                out = compiled_fn(hidden_states, last_token_indices)
+            if not skip_now:
+                self._warmed_argmax_keys.add(key)
+            return out
+        return self._select_and_argmax_impl(hidden_states, last_token_indices)
+
     def process_weights_after_loading(self) -> None:
         self.model.process_weights_after_loading()
 
     def compile_hpu_decode_graph(self, compile_fn) -> bool:
-        return self.model.compile_hpu_decode_graph(compile_fn)
+        compiled = self.model.compile_hpu_decode_graph(compile_fn)
+        if getattr(self, "_compiled_select_and_argmax", None) is None:
+            object.__setattr__(
+                self,
+                "_compiled_select_and_argmax",
+                compile_fn(self._select_and_argmax_impl),
+            )
+        if compiled and getattr(self, "_compiled_decode_and_argmax", None) is None:
+            object.__setattr__(
+                self,
+                "_compiled_decode_and_argmax",
+                compile_fn(self._forward_decode_and_argmax_impl),
+            )
+        return compiled
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         remapped: list[tuple[str, torch.Tensor]] = []

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// Fused Qwen3.8 post-GDN Gated RMSNorm + Per-Row FP8 E4M3 Dynamic Quantization for Gaudi2 TPC:
-// Consumes the FP32 [B, HV=48, D=128] output of gdn_decode directly (zero BF16 round-trip), applies
-// per-head RMSNorm(x, eps) * weight * SiLU(z), computes per-row amax across all HV*D=6144 elements,
-// and writes natural-order FP8 E4M3 + scale directly for out_proj fp8_gemm_v2.
+// Fused Qwen3.8/Qwen4 post-GDN Gated RMSNorm + Per-Row FP8 E4M3 Dynamic Quantization for Gaudi2 TPC:
+// Consumes the FP32 [B, HV, D=128] output of gdn_decode/gdn_verify directly (zero BF16 round-trip), applies
+// per-head RMSNorm(x, eps) * weight * gate(z) where gate(z) is SiLU(z) (use_sigmoid=0) or sigmoid(z)
+// (use_sigmoid=1), computes per-row amax across all HV*D elements, and writes natural-order FP8 E4M3 +
+// scale directly for out_proj fp8_gemm_v2.
 //
 // Zero SFU LUTs -> full 64 KiB VLM available (supports up to HV=128). Processes 2 value heads per
-// iteration, evaluating silu_fast_bf16_x4(z0..z3) BEFORE loading x0..x3 to eliminate VRF spills,
+// iteration, evaluating sigmoid_or_silu_fast_bf16_x4(z0..z3) BEFORE loading x0..x3 to eliminate VRF spills,
 // packing 128 BF16 elements per VLM slot with 128-wide BF16 amax tracking and 4-way quantize store.
 //
 // Tensors (TPC dim order, dim0 fastest):
@@ -21,7 +22,7 @@
 #define GDN_MAX_VHEADS 128
 __local__ bfloat128 g_gated_bf16[GDN_MAX_VHEADS];
 
-void main(tensor x, tensor z, tensor weight, tensor out_f8, tensor out_sc, float eps, float fp8_max)
+void main(tensor x, tensor z, tensor weight, tensor out_f8, tensor out_sc, float eps, float fp8_max, int use_sigmoid)
 {
     const int HV = get_dim_size(x, 1);
     const int HV2 = HV & ~1;
@@ -43,13 +44,13 @@ void main(tensor x, tensor z, tensor weight, tensor out_f8, tensor out_sc, float
 
         for (int h = 0; h < HV2; h += 2)
         {
-            // Evaluate 4-way pipelined SiLU(z) first while x0..x3 are not live -> zero VRF spills.
+            // Evaluate 4-way pipelined gate(z) first while x0..x3 are not live -> zero VRF spills.
             const float64 z0 = ld_bf16_as_f32(zc0, z);
             const float64 z1 = ld_bf16_as_f32(zc1, z);
             const float64 z2 = ld_bf16_as_f32(zc2, z);
             const float64 z3 = ld_bf16_as_f32(zc3, z);
             zc0[0] += 256; zc1[0] += 256; zc2[0] += 256; zc3[0] += 256;
-            const float64_quad_t sz = silu_fast_bf16_x4(z0, z1, z2, z3);
+            const float64_quad_t sz = sigmoid_or_silu_fast_bf16_x4(z0, z1, z2, z3, use_sigmoid);
 
             int5 xa0 = {0, h, b, 0, 0}, xa1 = {64, h, b, 0, 0};
             int5 xb0 = {0, h + 1, b, 0, 0}, xb1 = {64, h + 1, b, 0, 0};
@@ -76,7 +77,8 @@ void main(tensor x, tensor z, tensor weight, tensor out_f8, tensor out_sc, float
         if (HV & 1)
         {
             const int h = HV2;
-            const float64_pair_t sz = silu_fast_bf16_x2(ld_bf16_as_f32(zc0, z), ld_bf16_as_f32(zc1, z));
+            const float64_pair_t sz =
+                sigmoid_or_silu_fast_bf16_x2(ld_bf16_as_f32(zc0, z), ld_bf16_as_f32(zc1, z), use_sigmoid);
             int5 xa0 = {0, h, b, 0, 0}, xa1 = {64, h, b, 0, 0};
             const float64 x0 = v_f32_ld_tnsr_b(xa0, x);
             const float64 x1 = v_f32_ld_tnsr_b(xa1, x);

@@ -111,8 +111,9 @@ static inline float64 silu_fast_bf16(float64 x)
     return v_f32_mov_vb((float64)0.0f, 0, x * y, under, 0);
 }
 
-// 4-vector interleaved BF16-precision zero-LUT SiLU: hides Gaudi2 4-6 cycle VPU latency (~3x faster).
-static inline float64_quad_t silu_fast_bf16_x4(float64 x0, float64 x1, float64 x2, float64 x3)
+// 4-vector interleaved BF16-precision zero-LUT sigmoid or SiLU: hides Gaudi2 4-6 cycle VPU latency (~3x faster).
+static inline float64_quad_t sigmoid_or_silu_fast_bf16_x4(float64 x0, float64 x1, float64 x2, float64 x3,
+                                                          int use_sigmoid)
 {
     const float64 xc0 = v_f32_min_b(v_f32_max_b(-x0, -87.0f), 87.0f);
     const float64 xc1 = v_f32_min_b(v_f32_max_b(-x1, -87.0f), 87.0f);
@@ -193,20 +194,34 @@ static inline float64_quad_t silu_fast_bf16_x4(float64 x0, float64 x1, float64 x
     const float64 f_3 = v_f32_mac_b(d3, y3, (float64)2.0f, SW_NEG);
     y0 = y0 * f_0; y1 = y1 * f_1; y2 = y2 * f_2; y3 = y3 * f_3;
 
+    float64 g0 = y0, g1 = y1, g2 = y2, g3 = y3;
+    if (!use_sigmoid)
+    {
+        g0 = x0 * y0;
+        g1 = x1 * y1;
+        g2 = x2 * y2;
+        g3 = x3 * y3;
+    }
+
     const bool64 u0 = v_f32_cmp_less_b(x0, -87.0f);
     const bool64 u1 = v_f32_cmp_less_b(x1, -87.0f);
     const bool64 u2 = v_f32_cmp_less_b(x2, -87.0f);
     const bool64 u3 = v_f32_cmp_less_b(x3, -87.0f);
     float64_quad_t out = {
-        v_f32_mov_vb((float64)0.0f, 0, x0 * y0, u0, 0),
-        v_f32_mov_vb((float64)0.0f, 0, x1 * y1, u1, 0),
-        v_f32_mov_vb((float64)0.0f, 0, x2 * y2, u2, 0),
-        v_f32_mov_vb((float64)0.0f, 0, x3 * y3, u3, 0),
+        v_f32_mov_vb((float64)0.0f, 0, g0, u0, 0),
+        v_f32_mov_vb((float64)0.0f, 0, g1, u1, 0),
+        v_f32_mov_vb((float64)0.0f, 0, g2, u2, 0),
+        v_f32_mov_vb((float64)0.0f, 0, g3, u3, 0),
     };
     return out;
 }
 
-static inline float64_pair_t silu_fast_bf16_x2(float64 x0, float64 x1)
+static inline float64_quad_t silu_fast_bf16_x4(float64 x0, float64 x1, float64 x2, float64 x3)
+{
+    return sigmoid_or_silu_fast_bf16_x4(x0, x1, x2, x3, 0);
+}
+
+static inline float64_pair_t sigmoid_or_silu_fast_bf16_x2(float64 x0, float64 x1, int use_sigmoid)
 {
     const float64 xc0 = v_f32_min_b(v_f32_max_b(-x0, -87.0f), 87.0f);
     const float64 xc1 = v_f32_min_b(v_f32_max_b(-x1, -87.0f), 87.0f);
@@ -247,13 +262,25 @@ static inline float64_pair_t silu_fast_bf16_x2(float64 x0, float64 x1)
     y0 = y0 * v_f32_mac_b(d0, y0, (float64)2.0f, SW_NEG);
     y1 = y1 * v_f32_mac_b(d1, y1, (float64)2.0f, SW_NEG);
 
+    float64 g0 = y0, g1 = y1;
+    if (!use_sigmoid)
+    {
+        g0 = x0 * y0;
+        g1 = x1 * y1;
+    }
+
     const bool64 u0 = v_f32_cmp_less_b(x0, -87.0f);
     const bool64 u1 = v_f32_cmp_less_b(x1, -87.0f);
     float64_pair_t out = {
-        v_f32_mov_vb((float64)0.0f, 0, x0 * y0, u0, 0),
-        v_f32_mov_vb((float64)0.0f, 0, x1 * y1, u1, 0),
+        v_f32_mov_vb((float64)0.0f, 0, g0, u0, 0),
+        v_f32_mov_vb((float64)0.0f, 0, g1, u1, 0),
     };
     return out;
+}
+
+static inline float64_pair_t silu_fast_bf16_x2(float64 x0, float64 x1)
+{
+    return sigmoid_or_silu_fast_bf16_x2(x0, x1, 0);
 }
 
 // Convert two 64-lane FP32 vectors once to BF16 and merge into a single 128-lane bfloat128 slot.

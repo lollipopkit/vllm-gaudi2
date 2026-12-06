@@ -106,6 +106,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_lay
 from vllm.model_executor.models.interfaces_base import (VllmModelForPooling, is_pooling_model, is_text_generation_model)
 from vllm.tasks import GenerationTask, PoolingTask, SupportedTask
 from vllm.v1.worker.utils import (AttentionGroup, prepare_kernel_block_sizes, sanity_check_mm_encoder_outputs)
+from vllm_gaudi.v1._vendored.sample.logits_processor.builtin import MinTokensLogitsProcessor
 from vllm_gaudi.v1._vendored.sample.rejection_sampler import PLACEHOLDER_TOKEN_ID, RejectionSampler
 from vllm_gaudi.v1._vendored.spec_decode.eagle import EagleProposer
 from vllm_gaudi.v1._vendored.spec_decode.metadata import SpecDecodeMetadata
@@ -1035,6 +1036,27 @@ def _fused_async_spec_gdn_prep_impl(
     )
 
 
+def _fast_greedy_rejection_sample_impl(
+    logits: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    num_drafts: torch.Tensor,
+    num_seqs: int,
+    max_spec_len: int,
+) -> torch.Tensor:
+    """Single-graph greedy rejection sampling over static [B*(K+1), V] logits (no fp32 cast/clone)."""
+    all_tokens = logits.argmax(dim=-1).view(num_seqs, max_spec_len + 1).to(torch.int32)
+    drafts = draft_token_ids.view(num_seqs, max_spec_len).to(torch.int32)
+    if max_spec_len == 1:
+        kept_i32 = ((drafts == all_tokens[:, :1]) & (num_drafts > 0)).to(torch.int32)
+        col1 = kept_i32 * all_tokens[:, 1:] + (1 - kept_i32) * PLACEHOLDER_TOKEN_ID
+        return torch.cat([all_tokens[:, :1], col1], dim=1)
+    positions = torch.arange(max_spec_len + 1, dtype=torch.int32, device=logits.device).view(1, -1)
+    kept = (drafts == all_tokens[:, :max_spec_len]) & (positions[:, :-1] < num_drafts)
+    num_accepted = torch.cumprod(kept.to(torch.int32), dim=1).sum(dim=1, keepdim=True, dtype=torch.int32)
+    valid_i32 = (positions <= num_accepted).to(torch.int32)
+    return valid_i32 * all_tokens + (1 - valid_i32) * PLACEHOLDER_TOKEN_ID
+
+
 def ensure_multi_token_decodes_last(b: InputBatch, scheduled_tokens: Mapping[str, int]) -> None:
     """Within the decode region, sort single-token decodes before multi-token ones.
 
@@ -1431,6 +1453,7 @@ class HpuModelAdapter(torch.nn.Module, HpuKVConnectorModelRunnerMixin):
         self.interleaved_sliding_window = (is_interleaved(vllm_config.model_config.hf_text_config)
                                            and self.sliding_window)
         self.metadata_processor = HPUAttentionMetadataProcessor(vllm_config)
+        self._last_processed_attn_metadata = None
 
         # for DP
         self.dummy_num_input_tokens = -1
@@ -1497,10 +1520,21 @@ class HpuModelAdapter(torch.nn.Module, HpuKVConnectorModelRunnerMixin):
         input_ids = kwargs['input_ids']
         model_has_chunked_attention = kwargs.pop('model_has_chunked_attention', False)
         if 'attn_metadata' in kwargs and not self.pooling_model:
-            kwargs['attn_metadata'] = self.metadata_processor.process_metadata(kwargs['attn_metadata'],
-                                                                               input_ids.size(0), input_ids.size(1),
-                                                                               input_ids.device, self.dtype,
-                                                                               model_has_chunked_attention)
+            raw_attn_md = kwargs['attn_metadata']
+            already_processed_decode = (raw_attn_md is not None and not raw_attn_md.is_prompt
+                                        and getattr(raw_attn_md, 'block_mapping', None) is not None
+                                        and getattr(raw_attn_md, 'attn_bias', None) is not None
+                                        and not model_has_chunked_attention
+                                        and not self.interleaved_sliding_window)
+            if not already_processed_decode:
+                raw_slot_mapping = getattr(raw_attn_md, 'slot_mapping', None) if raw_attn_md is not None else None
+                processed_md = self.metadata_processor.process_metadata(raw_attn_md, input_ids.size(0),
+                                                                        input_ids.size(1), input_ids.device,
+                                                                        self.dtype, model_has_chunked_attention)
+                kwargs['attn_metadata'] = processed_md
+                if (processed_md is not None and not processed_md.is_prompt and not model_has_chunked_attention
+                        and not self.interleaved_sliding_window):
+                    self._last_processed_attn_metadata = (raw_slot_mapping, input_ids.size(0), processed_md)
         # Avoid 0/1 size specialization on block_list dim 0 for MoE models.
         # Must be outside compiled regions — mark_unbacked is a forbidden callable.
         if self.flatten_input:
@@ -2099,8 +2133,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.use_async_spec_decode = (self.use_async_scheduling and self.speculative_config is not None
                                       and not self.use_async_spec)
         assert not self.use_async_spec_decode or (self.speculative_config.use_eagle()
-                                                  and self.speculative_config.num_speculative_tokens == 1), \
-            "Async scheduling supports speculative decoding only with DFlash or one draft token of an EAGLE-style drafter."
+                                                  and self.speculative_config.num_speculative_tokens <= 2), \
+            "Async scheduling supports speculative decoding only with DFlash or 1-2 draft tokens of an EAGLE-style drafter."
         assert not (self.use_async_spec_decode and self.use_contiguous_pa), \
             "Async scheduling with speculative decoding requires VLLM_CONTIGUOUS_PA=false."
         self.mem_margin = None
@@ -2174,9 +2208,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self._cached_sampling_metadata: dict[tuple, SamplingMetadata] = {}
         self._spec_decode_inputs_cache: dict[tuple, tuple] = {}
         self._async_spec_prep_graphs: dict[tuple, Callable] = {}
+        self._warmed_async_spec_prep_keys: set[tuple] = set()
         self._shift_pa_graphs: dict[tuple, Callable] = {}
+        self._warmed_shift_pa_keys: set[tuple] = set()
         self._async_spec_shift_graphs: dict[tuple, Callable] = {}
         self._scatter_async_spec_graphs: dict[tuple, Callable] = {}
+        self._fast_greedy_rej_graphs: dict[tuple, Callable] = {}
+        self._warmed_fast_greedy_rej_keys: set[tuple] = set()
+        self._spec_num_drafts_device_cache: dict[tuple, torch.Tensor] = {}
         # WA for chunked attention support
         self.model_has_chunked_attention = False
         self.is_causal = False
@@ -2730,7 +2769,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 dynamic=False,
             )
             self._shift_pa_graphs[key] = fn
-        return fn(block_ends_base, block_groups_base, last_block_usage, row_shifts)
+        skip_now = key in self._warmed_shift_pa_keys
+        guard_ctx = (torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+                     if skip_now else contextlib.nullcontext())
+        with guard_ctx:
+            out = fn(block_ends_base, block_groups_base, last_block_usage, row_shifts)
+        if not skip_now:
+            self._warmed_shift_pa_keys.add(key)
+        return out
 
     def _run_fused_async_spec_gdn_prep(
         self,
@@ -2778,8 +2824,81 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 dynamic=False,
             )
             self._async_spec_prep_graphs[key] = fn
-        return fn(meta_t, prev_nv_src, prev_token_ids, drafts, host_token_ids, positions_in, slot_variants,
-                  store_indices, target_logits_indices_plus1)
+        skip_now = key in self._warmed_async_spec_prep_keys
+        guard_ctx = (torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+                     if skip_now else contextlib.nullcontext())
+        with guard_ctx:
+            out = fn(meta_t, prev_nv_src, prev_token_ids, drafts, host_token_ids, positions_in, slot_variants,
+                     store_indices, target_logits_indices_plus1)
+        if not skip_now:
+            self._warmed_async_spec_prep_keys.add(key)
+        return out
+
+    def _fast_greedy_rejection_sample(
+        self,
+        spec_decode_metadata: SpecDecodeMetadata,
+        logits: torch.Tensor,
+        sampling_metadata: SamplingMetadata,
+    ) -> Optional[torch.Tensor]:
+        has_active_non_argmax_lp = any(
+            (bool(getattr(p, "min_toks", True)) if isinstance(p, MinTokensLogitsProcessor) else True)
+            for p in sampling_metadata.logitsprocs.non_argmax_invariant
+        )
+        if (not self._can_compile_prep_graph() or logits.device.type != "hpu"
+                or not sampling_metadata.all_greedy or not sampling_metadata.no_penalties
+                or bool(sampling_metadata.bad_words_token_ids)
+                or sampling_metadata.allowed_token_ids_mask is not None
+                or sampling_metadata.max_num_logprobs is not None
+                or has_active_non_argmax_lp
+                or getattr(self.rejection_sampler, "synthetic_mode", False)
+                or getattr(self.rejection_sampler, "use_fly", False)):
+            return None
+        num_draft_tokens = spec_decode_metadata.num_draft_tokens
+        num_seqs = len(num_draft_tokens)
+        if num_seqs <= 0 or logits.dim() != 2 or (logits.shape[0] % num_seqs) != 0:
+            return None
+        max_spec_len = logits.shape[0] // num_seqs - 1
+        draft_token_ids = spec_decode_metadata.draft_token_ids
+        if max_spec_len < 1 or draft_token_ids.numel() != num_seqs * max_spec_len:
+            return None
+
+        nd_key = tuple(num_draft_tokens)
+        num_drafts_dev = self._spec_num_drafts_device_cache.get(nd_key)
+        if num_drafts_dev is None:
+            num_drafts_dev = async_h2d_copy(
+                torch.tensor(num_draft_tokens, dtype=torch.int32).view(num_seqs, 1),
+                device=logits.device,
+            )
+            if not self.warmup_mode:
+                if len(self._spec_num_drafts_device_cache) >= 64:
+                    self._spec_num_drafts_device_cache.clear()
+                self._spec_num_drafts_device_cache[nd_key] = num_drafts_dev
+
+        key = (
+            tuple(logits.shape),
+            logits.dtype,
+            tuple(draft_token_ids.shape),
+            draft_token_ids.dtype,
+            num_seqs,
+            max_spec_len,
+        )
+        fn = self._fast_greedy_rej_graphs.get(key)
+        if fn is None:
+            fn = torch.compile(
+                lambda l, d, nd, _ns=num_seqs, _msl=max_spec_len: _fast_greedy_rejection_sample_impl(
+                    l, d, nd, _ns, _msl),
+                backend="hpu_backend",
+                dynamic=False,
+            )
+            self._fast_greedy_rej_graphs[key] = fn
+        skip_now = key in self._warmed_fast_greedy_rej_keys
+        guard_ctx = (torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+                     if skip_now else contextlib.nullcontext())
+        with guard_ctx:
+            out = fn(logits, draft_token_ids, num_drafts_dev)
+        if not skip_now:
+            self._warmed_fast_greedy_rej_keys.add(key)
+        return out
 
     @staticmethod
     def _as_spec_rows(token_ids: torch.Tensor, num_rows: int, width: int) -> torch.Tensor:
@@ -6938,18 +7057,26 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                 grammar_output, logits_device,
                                 self._spec_decode_logits_rows(pd_info.decode_req_ids, spec_decode_metadata))
                         # Handling spec decode sampling.
-                        if hasattr(self.sampler, 'topk_topp_sampler'):
-                            self.sampler.topk_topp_sampler.hpu_topk_cap = hpu_sampler.topk_cap(self.input_batch)
-                        sampler_output = self.rejection_sampler(
+                        fast_sampled_ids = self._fast_greedy_rejection_sample(
                             spec_decode_metadata,
-                            None,  # draft_probs
                             logits_device,
                             sampling_metadata,
                         )
-                        sampled_token_ids = sampler_output.sampled_token_ids
-                        if sampler_output.logprobs_tensors is not None:
-                            spec_logprobs = (list(pd_info.decode_req_ids), sampler_output.logprobs_tensors,
-                                             sampled_token_ids)
+                        if fast_sampled_ids is not None:
+                            sampled_token_ids = fast_sampled_ids
+                        else:
+                            if hasattr(self.sampler, 'topk_topp_sampler'):
+                                self.sampler.topk_topp_sampler.hpu_topk_cap = hpu_sampler.topk_cap(self.input_batch)
+                            sampler_output = self.rejection_sampler(
+                                spec_decode_metadata,
+                                None,  # draft_probs
+                                logits_device,
+                                sampling_metadata,
+                            )
+                            sampled_token_ids = sampler_output.sampled_token_ids
+                            if sampler_output.logprobs_tensors is not None:
+                                spec_logprobs = (list(pd_info.decode_req_ids), sampler_output.logprobs_tensors,
+                                                 sampled_token_ids)
                         if async_spec_step:
                             # Tokens stay on device; the host takes them at the start of the next step.
                             async_spec_decode_rows = sampled_token_ids[:num_decodes]
@@ -7534,10 +7661,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 # per step for one decoder layer. Mamba2 hybrid drafters use _maybe_compile_drafter below.
                 drafter_model = getattr(getattr(self, "drafter", None), "model", None)
                 if drafter_model is not None and not self._mamba_spec_decode:
-                    # The drafter's adapter runs its own metadata processing per step (the async DFlash step is
-                    # host-bound): compile it like the target's.
-                    self._compile_methods(drafter_model)
-                    self._regional_compilation(drafter_model)
+                    drafter_inner = (drafter_model.model if isinstance(drafter_model, HpuModelAdapter)
+                                     else drafter_model)
+                    if not hasattr(drafter_inner, "compile_hpu_decode_graph"):
+                        # The drafter's adapter runs its own metadata processing per step (the async DFlash step is
+                        # host-bound): compile it like the target's.
+                        self._compile_methods(drafter_model)
+                        self._regional_compilation(drafter_model)
                 if hasattr(getattr(self, "drafter", None), "compile_regions"):
                     self.drafter.compile_regions(
                         functools.partial(self._compile, fullgraph=False, static_modules=True))
@@ -10260,14 +10390,22 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         common_attn_metadata = decode_data.attn_metadata
         position_ids = decode_data.position_ids
-        if (not (self.use_aux_hidden_state_outputs and aux_hidden_states is not None)
-                and hasattr(self.drafter, "prepare_decode_inputs")):
+        prep_hidden = hidden_states
+        can_use_fused_prep = hasattr(self.drafter, "prepare_decode_inputs")
+        if self.use_aux_hidden_state_outputs and aux_hidden_states is not None:
+            if isinstance(aux_hidden_states, (list, tuple)) and len(aux_hidden_states) == 1:
+                prep_hidden = aux_hidden_states[0]
+            elif isinstance(aux_hidden_states, torch.Tensor):
+                prep_hidden = aux_hidden_states
+            else:
+                can_use_fused_prep = False
+        if can_use_fused_prep:
             (common_attn_metadata, target_token_ids, target_positions, target_hidden_states,
              last_token_indices) = self.drafter.prepare_decode_inputs(common_attn_metadata,
                                                                       decode_data.spec_decode_metadata,
                                                                       decode_sampled_token_ids_tensor,
                                                                       position_ids,
-                                                                      hidden_states,
+                                                                      prep_hidden,
                                                                       uses_mrope=self.uses_mrope)
         else:
             common_attn_metadata, hidden_states_indices, last_token_indices = \
@@ -10287,6 +10425,15 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
             if target_hidden_states.dim() == 2:
                 target_hidden_states = target_hidden_states.unsqueeze(1)
+        last_proc = getattr(self.model, "_last_processed_attn_metadata", None)
+        if (last_proc is not None and common_attn_metadata is not None and not common_attn_metadata.is_prompt
+                and not self.model_has_chunked_attention
+                and not getattr(self.drafter.model, "interleaved_sliding_window", False)
+                and getattr(self.drafter.model, "dtype", self.model.dtype) == self.model.dtype):
+            proc_slot, proc_bs, proc_md = last_proc
+            if (proc_slot is not None and proc_slot is common_attn_metadata.slot_mapping
+                    and proc_bs == target_token_ids.size(0)):
+                common_attn_metadata = proc_md
         draft_token_ids = self.drafter.propose(target_token_ids, target_positions, target_hidden_states,
                                                last_token_indices, common_attn_metadata, decode_block_table, self)
 

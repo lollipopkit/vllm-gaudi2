@@ -593,12 +593,12 @@ int TestGdnPrepDecode(int H, int HV, int B, int hasBias, int convColOffset, int 
     return ok ? 0 : 1;
 }
 
-int TestGdnGatedRmsNormF8(int HV, int B)
+int TestGdnGatedRmsNormF8(int HV, int B, int useSigmoid = 0)
 {
     const int D = 128;
     const float eps = 1e-6f;
     const float fp8Max = 240.0f;
-    std::mt19937 rng(4000 + HV * 7 + B * 13);
+    std::mt19937 rng(4000 + HV * 7 + B * 13 + useSigmoid * 31);
     std::normal_distribution<float> nd(0.0f, 1.5f);
 
     const uint64_t xSz[] = {(uint64_t)D, (uint64_t)HV, (uint64_t)B};
@@ -614,6 +614,10 @@ int TestGdnGatedRmsNormF8(int HV, int B)
 
     for (size_t i = 0; i < (size_t)D * HV * B; i++) x.Data()[i] = nd(rng);
     for (size_t i = 0; i < (size_t)D * HV * B; i++) z.Data()[i] = floatToBf16(nd(rng) * 2.0f);
+    // Exercise extreme gate clamping and zero point in both SiLU and sigmoid modes.
+    z.Data()[0] = floatToBf16(-100.0f);
+    z.Data()[1] = floatToBf16(100.0f);
+    z.Data()[2] = floatToBf16(0.0f);
     for (int d = 0; d < D; d++) w.Data()[d] = 0.8f + 0.3f * nd(rng);
 
     tpc_lib_api::HabanaKernelParams in = {};
@@ -633,7 +637,7 @@ int TestGdnGatedRmsNormF8(int HV, int B)
     Describe(&outs[0], tpc_lib_api::DATA_F8_143, outF8);
     Describe(&outs[1], tpc_lib_api::DATA_F32, outSc);
 
-    GdnGatedRmsNormF8Gaudi2::Params p = {eps, fp8Max};
+    GdnGatedRmsNormF8Gaudi2::Params p = {eps, fp8Max, useSigmoid};
     in.nodeParams.nodeParams = &p;
     in.nodeParams.nodeParamsSize = sizeof(p);
     inst.inputTensorAccessPattern = inAp.data();
@@ -670,7 +674,8 @@ int TestGdnGatedRmsNormF8(int HV, int B)
                 const int idx = h * D + d;
                 const double xv = x.Data()[((size_t)b * HV + h) * D + d];
                 const double zv = bf16ToFloat(z.Data()[(size_t)b * HV * D + idx]);
-                const double val = ((xv * rstd) * w.Data()[d]) * RefSilu(zv);
+                const double gate = useSigmoid ? RefSigmoid(zv) : RefSilu(zv);
+                const double val = ((xv * rstd) * w.Data()[d]) * gate;
                 y[idx] = bf16ToFloat(floatToBf16((float)val));
                 amax = std::max(amax, std::fabs(y[idx]));
                 refY = std::max(refY, std::fabs(y[idx]));
@@ -687,8 +692,8 @@ int TestGdnGatedRmsNormF8(int HV, int B)
     }
     const double rF8 = errF8 / std::max(refY, 1e-12);
     const bool ok = rF8 < 0.07 && errSc < 1e-2;
-    printf("gdn_gated_rms_norm_f8(HV=%d,B=%d) | cyc=%u | f8=%.4f sc=%.2e -> %s\n", HV, B, cyc, rF8, errSc,
-           ok ? "PASS" : "FAIL");
+    printf("gdn_gated_rms_norm_f8(HV=%d,B=%d,sig=%d) | cyc=%u | f8=%.4f sc=%.2e -> %s\n", HV, B, useSigmoid, cyc, rF8,
+           errSc, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 
@@ -1080,10 +1085,15 @@ int main()
     rc |= TestGdnPrepDecode(16, 48, 2, 0, 0, 1, false);
     rc |= TestGdnPrepDecode(4, 12, 3, 1, 1, 2, true);   // permuted + sentinel (-1)
 
-    rc |= TestGdnGatedRmsNormF8(1, 2);    // min HV
-    rc |= TestGdnGatedRmsNormF8(48, 2);
-    rc |= TestGdnGatedRmsNormF8(5, 2);    // odd HV tail
-    rc |= TestGdnGatedRmsNormF8(128, 1);  // max HV
+    rc |= TestGdnGatedRmsNormF8(1, 2, 0);    // min HV, silu
+    rc |= TestGdnGatedRmsNormF8(48, 2, 0);   // Qwen3.5 HV=48, silu
+    rc |= TestGdnGatedRmsNormF8(5, 2, 0);    // odd HV tail, silu
+    rc |= TestGdnGatedRmsNormF8(128, 1, 0);  // max HV, silu
+    rc |= TestGdnGatedRmsNormF8(32, 1, 1);   // Qwen4 HV=32 B=1, sigmoid
+    rc |= TestGdnGatedRmsNormF8(32, 2, 1);   // Qwen4 HV=32 B=2, sigmoid
+    rc |= TestGdnGatedRmsNormF8(32, 4, 1);   // Qwen4 HV=32 B=4, sigmoid
+    rc |= TestGdnGatedRmsNormF8(32, 8, 1);   // Qwen4 HV=32 B=8, sigmoid
+    rc |= TestGdnGatedRmsNormF8(5, 2, 1);    // odd HV tail, sigmoid
 
     rc |= TestLfm3ShortConvDecode(2048, 3, 7, 6, 0);
     rc |= TestLfm3ShortConvDecode(256, 2, 4, 6, 1);

@@ -364,7 +364,9 @@ class HpuPlatform(Platform):
         spec_config = vllm_config.speculative_config
         if spec_config is not None and vllm_config.scheduler_config.async_scheduling and not (
                 spec_config.use_dflash() or (cls._async_spec_decode_enabled(vllm_config) and spec_config.use_eagle()
-                                             and spec_config.num_speculative_tokens == 1)):
+                                             and (spec_config.num_speculative_tokens == 1
+                                                  or (is_qwen4_hybrid_model(vllm_config.model_config)
+                                                      and spec_config.num_speculative_tokens <= 2)))):
             vllm_config.scheduler_config.async_scheduling = False
         # Since the Model Runner V1 removal (vLLM aac1b2a4f3) vLLM enables async scheduling for pipeline
         # parallelism too; the HPU runner does not support that combination.

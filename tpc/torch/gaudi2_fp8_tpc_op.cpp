@@ -154,6 +154,7 @@ std::shared_ptr<void> FillGdnGatedRmsF8Params(const at::Stack& inputs, size_t& s
     HPU_PARAMS_STUB(GdnGatedRmsNormF8Params);
     params->eps = static_cast<float>(inputs[3].toDouble());
     params->fp8Max = static_cast<float>(inputs[4].toDouble());
+    params->useSigmoid = inputs[5].toInt() != 0 ? 1 : 0;
     return params;
 }
 
@@ -517,7 +518,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> GdnPrepVe
 }
 
 std::tuple<at::Tensor, at::Tensor> GdnGatedRmsNormF8(at::Tensor x, at::Tensor z, at::Tensor weight, double eps,
-                                                     double fp8_max)
+                                                     double fp8_max, int64_t use_sigmoid)
 {
     TORCH_CHECK(x.dim() == 3 && x.is_contiguous() && x.size(2) == 128 && x.scalar_type() == c10::ScalarType::Float,
                 "x must be contiguous [B, HV, 128] float32");
@@ -530,12 +531,13 @@ std::tuple<at::Tensor, at::Tensor> GdnGatedRmsNormF8(at::Tensor x, at::Tensor z,
                     z.size(1) == x.size(1) * 128,
                 "x and z shapes must match with B > 0 and HV in (0, 128]");
     TORCH_CHECK(IsPosFinite(eps) && IsPosFinite(fp8_max), "eps and fp8_max must be positive finite");
+    const int64_t use_sig = use_sigmoid != 0 ? 1 : 0;
     auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kGdnGatedRmsF8Schema);
-    auto outs = op.execute({x, z, weight, eps, fp8_max});
+    auto outs = op.execute({x, z, weight, eps, fp8_max, use_sig});
     return {outs[0], outs[1]};
 }
 
-std::tuple<at::Tensor, at::Tensor> GdnGatedRmsNormF8Meta(at::Tensor, at::Tensor z, at::Tensor, double, double)
+std::tuple<at::Tensor, at::Tensor> GdnGatedRmsNormF8Meta(at::Tensor, at::Tensor z, at::Tensor, double, double, int64_t)
 {
     const auto b = z.sym_size(0), d = z.sym_size(1);
     return {z.new_empty_symint({b, d}, z.options().dtype(c10::ScalarType::Float8_e4m3fn)),
@@ -691,7 +693,8 @@ TORCH_LIBRARY_FRAGMENT(custom_op, m)
     m.def("gdn_prep_decode(Tensor packed_qkv, Tensor a_in, Tensor b_in, Tensor neg_exp_A, Tensor dt_bias, "
           "Tensor conv_state, Tensor conv_taps, Tensor conv_bias, Tensor slots, int conv_col_offset, "
           "int has_bias) -> (Tensor, Tensor, Tensor, Tensor, Tensor)");
-    m.def("gdn_gated_rms_norm_f8(Tensor x, Tensor z, Tensor weight, float eps, float fp8_max) -> (Tensor, Tensor)");
+    m.def("gdn_gated_rms_norm_f8(Tensor x, Tensor z, Tensor weight, float eps, float fp8_max, int use_sigmoid=0) -> "
+          "(Tensor, Tensor)");
     m.def("lfm3_short_conv_decode(Tensor bcx, Tensor conv_state, Tensor load_idx, Tensor taps, Tensor bias, "
           "int has_bias) -> (Tensor, Tensor)");
     m.def("qwen4_hc_combine_norm(Tensor residual, Tensor block_output, Tensor injection, Tensor norm_w, "

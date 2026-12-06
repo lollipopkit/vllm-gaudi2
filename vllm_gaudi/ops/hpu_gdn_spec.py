@@ -37,8 +37,10 @@ def hpu_causal_conv1d_update_spec(
     if conv_state.shape[1] != hist + T - 1:
         raise ValueError(f"conv_state width {conv_state.shape[1]} != (K - 1) + k = {hist + T - 1}")
     work_dtype = conv_state.dtype
-    slots = torch.remainder(state_indices.reshape(-1).long(), conv_state.shape[0])
-    cols = (num_accepted.reshape(-1, 1).long() - 1) + torch.arange(hist, device=x.device)
+    # Wrap -1 padding in native int32 before widening: HPU torch.compile miscompiles -1-padded int32->int64 casts.
+    slots = torch.remainder(state_indices.reshape(-1).to(torch.int32), conv_state.shape[0]).long()
+    cols = ((num_accepted.reshape(-1, 1).to(torch.int32) - 1) +
+            torch.arange(hist, device=x.device, dtype=torch.int32)).long()
     window = conv_state[slots.unsqueeze(1), cols]  # [B, K - 1, D]
     seq = torch.cat([window, x.to(work_dtype)], dim=1).transpose(1, 2)  # [B, D, K - 1 + T]
     out = _depthwise_conv1d_tpc(seq, weight.to(work_dtype), bias.to(work_dtype) if bias is not None else None)
@@ -69,7 +71,8 @@ def hpu_gdn_spec_verify(
     B, T, H, Kdim = q.shape
     HV = v.shape[2]
     rows = ssm_state.shape[0]
-    h = ssm_state.index_select(0, torch.remainder(load_rows.reshape(-1).long(), rows)).to(_GDN_COMPUTE_DTYPE)
+    load_safe = torch.remainder(load_rows.reshape(-1).to(torch.int32), rows).long()
+    h = ssm_state.index_select(0, load_safe).to(_GDN_COMPUTE_DTYPE)
     qf, kf = q.to(_GDN_COMPUTE_DTYPE), k.to(_GDN_COMPUTE_DTYPE)
     if use_qk_l2norm:
         qf, kf = _l2norm_last_dim(qf), _l2norm_last_dim(kf)
@@ -85,5 +88,6 @@ def hpu_gdn_spec_verify(
         outs.append(out_t)
         states.append(h)
     new_states = torch.stack(states, dim=1).reshape(B * T, *h.shape[1:]).to(ssm_state.dtype)
-    ssm_state.index_copy_(0, torch.remainder(store_rows.reshape(-1).long(), rows), new_states)
+    store_safe = torch.remainder(store_rows.reshape(-1).to(torch.int32), rows).long()
+    ssm_state.index_copy_(0, store_safe, new_states)
     return torch.stack(outs, dim=1).to(v.dtype)

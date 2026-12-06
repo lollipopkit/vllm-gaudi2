@@ -25,6 +25,7 @@ struct GdnGatedRmsNormF8Params
 {
     float eps;
     float fp8Max;
+    int useSigmoid;
 };
 
 struct Lfm3ShortConvDecodeParams
