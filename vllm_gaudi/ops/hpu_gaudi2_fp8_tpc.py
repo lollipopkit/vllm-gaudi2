@@ -30,6 +30,7 @@ logger = init_logger(__name__)
 _LOADED: bool | None = None
 _HAS_GDN_PREP_VERIFY: bool | None = None
 _HAS_QWEN4_MOE_SOFTMAX_TOPK: bool | None = None
+_HAS_QWEN4_QSA_INDEXER_PREP: bool | None = None
 _SILU_REGISTERED: bool = False
 # Cached as plain ints so torch.compile graphs never read os.environ inside forward().
 _MIN_ROWS: int = gaudi_envs.VLLM_HPU_GAUDI2_FP8_TPC_MIN_ROWS
@@ -240,6 +241,19 @@ def has_qwen4_moe_softmax_topk() -> bool:
         and _gc_kernel_has_guid(b"qwen4_moe_softmax_topk_gaudi2\x00")
     )
     return _HAS_QWEN4_MOE_SOFTMAX_TOPK
+
+
+def has_qwen4_qsa_indexer_prep() -> bool:
+    global _HAS_QWEN4_QSA_INDEXER_PREP
+    if _HAS_QWEN4_QSA_INDEXER_PREP is not None:
+        return _HAS_QWEN4_QSA_INDEXER_PREP
+    _HAS_QWEN4_QSA_INDEXER_PREP = (
+        os.environ.get("VLLM_HPU_QWEN4_TPC_QSA_INDEXER", "1") != "0"
+        and ensure_gaudi2_fp8_tpc_loaded()
+        and hasattr(torch.ops.custom_op, "qwen4_qsa_indexer_prep")
+        and _gc_kernel_has_guid(b"qwen4_qsa_indexer_prep_gaudi2\x00")
+    )
+    return _HAS_QWEN4_QSA_INDEXER_PREP
 
 
 def _silu_mul_f8_supported(act_fn: torch.nn.Module, x: torch.Tensor, linear: LinearBase) -> bool:

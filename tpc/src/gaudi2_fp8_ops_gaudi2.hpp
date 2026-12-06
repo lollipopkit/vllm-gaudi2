@@ -2,7 +2,21 @@
 #pragma once
 
 #include "gaudi2_fp8_ops_params.hpp"
+#ifndef GAUDI2_FP8_OPS_PARAMS_ONLY
 #include "tpc_kernel_lib_interface.h"
+#endif
+
+namespace gaudi2_fp8_params
+{
+struct Qwen4QsaIndexerPrepParams
+{
+    float eps;
+    int attnBlockSize;
+    int padSlotStart;
+};
+}  // namespace gaudi2_fp8_params
+
+#ifndef GAUDI2_FP8_OPS_PARAMS_ONLY
 
 class Gaudi2AddRmsNormF8Gaudi2
 {
@@ -135,3 +149,18 @@ public:
     tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
                                                  tpc_lib_api::HabanaKernelInstantiation* out_defs);
 };
+
+class Qwen4QsaIndexerPrepGaudi2
+{
+public:
+    static constexpr const char* kGuid = "qwen4_qsa_indexer_prep_gaudi2";
+    static constexpr int kHeadDim = 128;
+    static constexpr int kRingCap = 8;
+    static constexpr int kRotaryDim = 64;
+    using Params = gaudi2_fp8_params::Qwen4QsaIndexerPrepParams;
+
+    tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out_defs);
+};
+#endif

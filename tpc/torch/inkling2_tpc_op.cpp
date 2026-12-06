@@ -53,6 +53,8 @@ constexpr const char* kQwen4W4A8W13Schema = "custom_op::qwen4_moe_w4a8_w13";
 constexpr const char* kQwen4W4A8W13Guid = "qwen4_moe_w4a8_w13_gaudi2";
 constexpr const char* kQwen4W4A8W2Schema = "custom_op::qwen4_moe_w4a8_w2";
 constexpr const char* kQwen4W4A8W2Guid = "qwen4_moe_w4a8_w2_gaudi2";
+constexpr const char* kQwen4MoeTopkSumSchema = "custom_op::qwen4_moe_topk_sum_bf16";
+constexpr const char* kQwen4MoeTopkSumGuid = "qwen4_moe_topk_sum_bf16_gaudi2";
 
 using W13Params = inkling2_tpc::MoeW13Params;
 using GroupExpertsParams = inkling2_tpc::MoeGroupExpertsParams;
@@ -179,6 +181,12 @@ std::shared_ptr<void> FillQwen4W4A8W2Params(const at::Stack& inputs, size_t& siz
     params->lut[2] = static_cast<int32_t>(static_cast<uint32_t>(inputs[8].toInt()));
     params->lut[3] = static_cast<int32_t>(static_cast<uint32_t>(inputs[9].toInt()));
     return params;
+}
+
+habana::PartialOutputMetaDataVector Qwen4MoeTopkSumOutputMeta(const at::Stack& inputs)
+{
+    const auto partial = inputs[0].toTensor();  // [M, topK, H]
+    return {{c10::ScalarType::BFloat16, {partial.size(0), partial.size(2)}}};
 }
 
 std::shared_ptr<void> FillNoParams(const at::Stack&, size_t& size)
@@ -437,6 +445,8 @@ bool Register()
                                             FillQwen4W4A8W13Params);
     habana::custom_op::registerUserCustomOp(kQwen4W4A8W2Schema, kQwen4W4A8W2Guid, Qwen4W4A8W2OutputMeta,
                                             FillQwen4W4A8W2Params);
+    habana::custom_op::registerUserCustomOp(kQwen4MoeTopkSumSchema, kQwen4MoeTopkSumGuid, Qwen4MoeTopkSumOutputMeta,
+                                            FillNoParams);
     return true;
 }
 
@@ -799,6 +809,24 @@ at::Tensor Qwen4MoeW4A8W2Meta(at::Tensor act_i32, at::Tensor, at::Tensor w2_w4_p
     const auto total = act_i32.sym_size(0) * act_i32.sym_size(1) * w2_w4_packed.sym_size(1);
     return w2_w4_packed.new_empty_symint({total, 256}, w2_w4_packed.options().dtype(c10::ScalarType::BFloat16));
 }
+
+at::Tensor Qwen4MoeTopkSumBf16(at::Tensor partial_bf16)
+{
+    TORCH_CHECK(partial_bf16.dim() == 3 && partial_bf16.is_contiguous() &&
+                    partial_bf16.scalar_type() == c10::ScalarType::BFloat16,
+                "qwen4_moe_topk_sum_bf16 expects contiguous 3D bfloat16 [M, topK, H]");
+    TORCH_CHECK(partial_bf16.size(0) > 0 && partial_bf16.size(1) >= 1 && partial_bf16.size(1) <= 16 &&
+                    partial_bf16.size(2) > 0 && (partial_bf16.size(2) % 256) == 0,
+                "qwen4_moe_topk_sum_bf16 expects M >= 1, 1 <= topK <= 16, and H > 0 divisible by 256");
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kQwen4MoeTopkSumSchema);
+    return op.execute({partial_bf16})[0];
+}
+
+at::Tensor Qwen4MoeTopkSumBf16Meta(at::Tensor partial_bf16)
+{
+    return partial_bf16.new_empty_symint({partial_bf16.sym_size(0), partial_bf16.sym_size(2)},
+                                         partial_bf16.options().dtype(c10::ScalarType::BFloat16));
+}
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(custom_op, m)
@@ -849,6 +877,7 @@ TORCH_LIBRARY_FRAGMENT(custom_op, m)
           "int lut2, int lut3) -> (Tensor, Tensor)");
     m.def("qwen4_moe_w4a8_w2(Tensor act_i32, Tensor act_scale, Tensor w2_w4_packed, Tensor s2_packed, "
           "Tensor group_meta, Tensor group_count, int lut0, int lut1, int lut2, int lut3) -> Tensor");
+    m.def("qwen4_moe_topk_sum_bf16(Tensor partial_bf16) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(custom_op, HPU, m)
 {
@@ -872,6 +901,7 @@ TORCH_LIBRARY_IMPL(custom_op, HPU, m)
     m.impl("inkling2_moe_sum_sconv_pack_decode", MoeSumSconvPackDecode);
     m.impl("qwen4_moe_w4a8_w13", Qwen4MoeW4A8W13);
     m.impl("qwen4_moe_w4a8_w2", Qwen4MoeW4A8W2);
+    m.impl("qwen4_moe_topk_sum_bf16", Qwen4MoeTopkSumBf16);
 }
 TORCH_LIBRARY_IMPL(custom_op, Meta, m)
 {
@@ -895,6 +925,7 @@ TORCH_LIBRARY_IMPL(custom_op, Meta, m)
     m.impl("inkling2_moe_sum_sconv_pack_decode", MoeSumSconvPackDecodeMeta);
     m.impl("qwen4_moe_w4a8_w13", Qwen4MoeW4A8W13Meta);
     m.impl("qwen4_moe_w4a8_w2", Qwen4MoeW4A8W2Meta);
+    m.impl("qwen4_moe_topk_sum_bf16", Qwen4MoeTopkSumBf16Meta);
 }
 
 static const bool kRegistered = Register();

@@ -2,6 +2,7 @@
 // Glue code for Qwen4 W4A8 MoE Gaudi2 TPC kernels:
 //   - qwen4_moe_w4a8_w13_gaudi2: expert-grouped W4A8 w13 GEMV + zero-LUT SwiGLU + compact FP8 quant
 //   - qwen4_moe_w4a8_w2_gaudi2:  expert-grouped W4A8 w2 GEMV -> BF16
+//   - qwen4_moe_topk_sum_bf16_gaudi2: fused BF16 MoE top-k reduction -> BF16
 #pragma once
 
 #include <cstdint>
@@ -60,6 +61,15 @@ class Qwen4MoeW4A8W2Gaudi2
 public:
     static constexpr const char* kGuid = "qwen4_moe_w4a8_w2_gaudi2";
     using Params = qwen4_w4a8_tpc::W2Params;
+    tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out_defs);
+};
+
+class Qwen4MoeTopkSumBf16Gaudi2
+{
+public:
+    static constexpr const char* kGuid = "qwen4_moe_topk_sum_bf16_gaudi2";
     tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);
     tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
                                                  tpc_lib_api::HabanaKernelInstantiation* out_defs);

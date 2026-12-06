@@ -69,7 +69,8 @@ def _advance_eagle_step_attn_impl(
     max_model_len: int,
     pad_block_id: int,
     slot_dtype: torch.dtype,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+           torch.Tensor]:
     """Advance paged-attention metadata by 1 decode token on device (pure int32, zero host sync)."""
     batch_size = positions.shape[0]
     device = block_list.device
@@ -80,6 +81,9 @@ def _advance_eagle_step_attn_impl(
     next_pos = positions.to(torch.int32) + 1
     in_range_i32 = ((next_pos >= 0) & (next_pos < max_model_len)).to(torch.int32)
     clamped_pos = in_range_i32 * next_pos
+    # Keep out-of-range positions pinned at max_model_len (not 0) across multi-step drafts (k >= 3)
+    # so subsequent draft steps do not wrap 0 -> 1 and clobber slot 1 of block 0.
+    next_pos_track = next_pos.clamp(max=max_model_len)
 
     max_cols = block_table_dev.shape[1]
     blk_idx = (clamped_pos // block_size).clamp(min=0, max=max_cols - 1).to(torch.long).view(batch_size, 1)
@@ -91,11 +95,13 @@ def _advance_eagle_step_attn_impl(
 
     lti = last_token_indices.to(torch.int32).view(1, batch_size)
     match = (block_groups.to(torch.int32).view(-1, 1) == lti) & (seq_ids.view(1, batch_size) < num_seq)
+    match_i32 = match.to(torch.int32)
     matched_i32 = match.any(dim=1).to(torch.int32)
-    mapped_grp = (match.to(torch.int32) * seq_ids.view(1, batch_size)).sum(dim=1, dtype=torch.int32)
+    mapped_grp = (match_i32 * seq_ids.view(1, batch_size)).sum(dim=1, dtype=torch.int32)
     kept_groups = matched_i32 * mapped_grp + (1 - matched_i32) * (-1)
+    kept_in_range = (match_i32 * in_range_i32.view(1, batch_size)).sum(dim=1, dtype=torch.int32) > 0
 
-    need_inc = ((kept_groups >= 0) & (block_usage > 0) & (block_usage < block_size)).to(usage_dtype)
+    need_inc = (kept_in_range & (kept_groups >= 0) & (block_usage > 0) & (block_usage < block_size)).to(usage_dtype)
     kept_usage = block_usage + need_inc
 
     is_new_blk_i32 = ((new_offset == 0) & (seq_ids < num_seq) & (in_range_i32 > 0)).to(torch.int32)
@@ -114,7 +120,7 @@ def _advance_eagle_step_attn_impl(
     usage_mask = torch.arange(0, block_size, device=device, dtype=torch.int32).unsqueeze(0) >= out_block_usage.unsqueeze(-1)
     out_attn_bias = torch.zeros_like(usage_mask, dtype=usage_dtype).masked_fill_(usage_mask, -math.inf)
     out_block_mapping = (out_block_groups.unsqueeze(-1) == seq_ids.unsqueeze(0)).to(usage_dtype)
-    return clamped_pos, out_block_list, out_block_groups, out_block_usage, step_slot, out_block_mapping, out_attn_bias
+    return next_pos_track, clamped_pos, out_block_list, out_block_groups, out_block_usage, step_slot, out_block_mapping, out_attn_bias
 
 
 def _model_positions(positions: torch.Tensor, num_tokens: int, model_runner) -> torch.Tensor:
@@ -234,13 +240,16 @@ class HpuEagleProposer(EagleProposer):
 
         inner_model = getattr(self.model, "model", self.model)
         prepared_step_bt: tuple[torch.Tensor, torch.Tensor] | None = None
+        is_qwen4_exp = bool(getattr(model_runner, "is_qwen4_exp", False))
+        req_qsa_cols = (int(getattr(common_attn_metadata, "qsa_max_blocks", 0) or 0)
+                        if (is_qwen4_exp and common_attn_metadata is not None) else 0)
         if (common_attn_metadata is not None and not common_attn_metadata.is_prompt
-                and getattr(model_runner, "is_qwen4_exp", False)
+                and is_qwen4_exp
                 and block_table_cpu_tensor.numel() > 0):
             cur_qsa_bt = getattr(common_attn_metadata, "qsa_block_table_dev", None)
-            if cur_qsa_bt is None or cur_qsa_bt.shape[0] != batch_size:
+            if cur_qsa_bt is None or cur_qsa_bt.shape[0] != batch_size or cur_qsa_bt.shape[1] < req_qsa_cols:
                 prepared_step_bt = self._prepare_step_block_table_dev(
-                    block_table_cpu_tensor, batch_size, model_runner)
+                    block_table_cpu_tensor, batch_size, model_runner, min_cols=req_qsa_cols)
                 if hasattr(common_attn_metadata, "_replace"):
                     common_attn_metadata = common_attn_metadata._replace(
                         qsa_block_table_dev=prepared_step_bt[0])
@@ -362,7 +371,12 @@ class HpuEagleProposer(EagleProposer):
                 block_table_dev, pad_slots_dev = prepared_step_bt
             else:
                 block_table_dev, pad_slots_dev = self._prepare_step_block_table_dev(
-                    block_table_cpu_tensor, batch_size, model_runner)
+                    block_table_cpu_tensor,
+                    batch_size,
+                    model_runner,
+                    min_cols=req_qsa_cols,
+                    existing_bt=getattr(common_attn_metadata, "qsa_block_table_dev", None),
+                )
         else:
             # Prefill fallback: positions used by prepare_attn_metadata on CPU.
             if used_fused_step_next:
@@ -383,10 +397,10 @@ class HpuEagleProposer(EagleProposer):
             input_ids = last_draft if last_draft.dtype == torch.int32 else last_draft.int()
 
             if can_device_attn:
-                clamped_positions, attn_metadata = self._advance_step_attn_metadata_device(
+                next_positions, clamped_positions, attn_metadata = self._advance_step_attn_metadata_device(
                     step_attn_md, block_table_dev, pad_slots_dev, step_group_indices, positions,
                     block_table_cpu_tensor.shape[0], model_runner)
-                positions = clamped_positions
+                positions = next_positions
                 step_attn_md = attn_metadata
                 step_group_indices = step_arange_i32
             else:
@@ -460,16 +474,23 @@ class HpuEagleProposer(EagleProposer):
         block_table_cpu_tensor: torch.Tensor,
         batch_size: int,
         model_runner,
+        min_cols: int = 0,
+        existing_bt: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        num_seq, max_cols = block_table_cpu_tensor.shape
+        num_seq, src_cols = block_table_cpu_tensor.shape
+        max_cols = max(src_cols, min_cols)
         defrag = getattr(model_runner, "defragmenter", None)
         defrag_active = bool(defrag is not None and defrag.enabled and getattr(defrag, "fwd_mapping_table", None))
         pa_cache_key = getattr(model_runner, "_decode_pa_cache_key", None)
         pa_cache = getattr(model_runner, "_decode_pa_cache", None)
 
         bt_dev = None
+        if (existing_bt is not None and existing_bt.shape == (batch_size, max_cols)
+                and existing_bt.device == self.device):
+            bt_dev = existing_bt
+
         cur_bt_nb = None
-        if not defrag_active and pa_cache_key is not None:
+        if bt_dev is None and not defrag_active and pa_cache_key is not None:
             input_batch = getattr(model_runner, "input_batch", None)
             if input_batch is not None and hasattr(model_runner, "_get_attention_group_id_for_hybrid"):
                 attn_grp = model_runner._get_attention_group_id_for_hybrid()
@@ -496,7 +517,7 @@ class HpuEagleProposer(EagleProposer):
                 bt_slice = block_table_cpu_tensor[:num_seq].to(torch.int32, copy=True)
                 if defrag_active:
                     bt_slice.apply_(defrag.resolve)
-                bt_cpu[:num_seq] = bt_slice
+                bt_cpu[:num_seq, :src_cols] = bt_slice
             bt_dev = async_h2d_copy(bt_cpu, device=self.device)
             if not defrag_active and pa_cache_key is not None:
                 self._step_bt_cache = ((pa_cache_key, batch_size, max_cols, cur_bt_nb), bt_dev)
@@ -539,9 +560,10 @@ class HpuEagleProposer(EagleProposer):
         bu = prev_attn_metadata.block_usage
 
         if not self._can_compile_prep(bl.device):
-            clamped_pos, out_bl, out_bg, out_bu, step_slot, out_bm, out_ab = _advance_eagle_step_attn_impl(
-                bl, bg, bu, block_table_dev, last_token_indices, positions, pad_slots_dev,
-                num_seq, block_size, max_model_len, pad_block_id, s_dtype)
+            next_pos_track, clamped_pos, out_bl, out_bg, out_bu, step_slot, out_bm, out_ab = (
+                _advance_eagle_step_attn_impl(
+                    bl, bg, bu, block_table_dev, last_token_indices, positions, pad_slots_dev,
+                    num_seq, block_size, max_model_len, pad_block_id, s_dtype))
         else:
             cache = getattr(self, "_advance_step_attn_graphs", None)
             if cache is None:
@@ -581,7 +603,7 @@ class HpuEagleProposer(EagleProposer):
             guard_ctx = (torch.compiler.set_stance(skip_guard_eval_unsafe=True)
                          if skip_now else contextlib.nullcontext())
             with guard_ctx:
-                clamped_pos, out_bl, out_bg, out_bu, step_slot, out_bm, out_ab = fn(
+                next_pos_track, clamped_pos, out_bl, out_bg, out_bu, step_slot, out_bm, out_ab = fn(
                     bl, bg, bu, block_table_dev, last_token_indices, positions, pad_slots_dev)
             if not skip_now:
                 warmed.add(key)
@@ -608,7 +630,7 @@ class HpuEagleProposer(EagleProposer):
         if not is_fake_hpu():
             attn_metadata.block_mapping = out_bm
             attn_metadata.attn_bias = out_ab
-        return clamped_pos, attn_metadata
+        return next_pos_track, clamped_pos, attn_metadata
 
     def _can_compile_prep(self, device: torch.device) -> bool:
         if device.type != "hpu" or is_fake_hpu() or htorch.utils.internal.is_lazy():
@@ -785,14 +807,15 @@ class HpuEagleProposer(EagleProposer):
 
         qsa_block_table_dev = None
         if is_qwen4 and block_table_cpu_tensor.numel() > 0:
-            max_cols = block_table_cpu_tensor.shape[1]
+            src_cols = block_table_cpu_tensor.shape[1]
+            max_cols = max(src_cols, qsa_max_blocks)
             bt_cpu = torch.full((batch_size, max_cols), model_runner._PAD_BLOCK_ID, dtype=torch.int32)
             if num_seq > 0:
                 bt_slice = block_table_cpu_tensor[:num_seq].to(torch.int32, copy=True)
                 defrag = getattr(model_runner, "defragmenter", None)
                 if defrag is not None and defrag.enabled and getattr(defrag, "fwd_mapping_table", None):
                     bt_slice.apply_(defrag.resolve)
-                bt_cpu[:num_seq] = bt_slice
+                bt_cpu[:num_seq, :src_cols] = bt_slice
             qsa_block_table_dev = async_h2d_copy(bt_cpu, device=self.device)
 
         # Compute slot mapping in [batch_size, 1] shape
@@ -800,7 +823,8 @@ class HpuEagleProposer(EagleProposer):
         block_numbers = clamped_positions // block_size
 
         # Limit with num_seq because block_table_cpu_tensor is in the shape [num_seq, x]
-        block_numbers = block_numbers.to(torch.int64)[:num_seq]
+        max_bt_col = max(0, block_table_cpu_tensor.shape[1] - 1)
+        block_numbers = block_numbers.to(torch.int64)[:num_seq].clamp(min=0, max=max_bt_col)
         block_ids = torch.ones((batch_size, 1), dtype=torch.int32) * model_runner._PAD_BLOCK_ID
         block_ids[:num_seq] = block_table_cpu_tensor.gather(dim=1, index=block_numbers)
         # Needs to be resolved by defragmenter

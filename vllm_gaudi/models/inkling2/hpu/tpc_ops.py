@@ -15,6 +15,7 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 _LOADED: bool | None = None
+_HAS_MOE_TOPK_SUM: bool | None = None
 
 _REQUIRED_OPS = (
     "inkling2_moe_w13_situ_f8",
@@ -115,6 +116,23 @@ def has_tpc_moe_grouped() -> bool:
     return _env_enabled("INKLING2_TPC_MOE_GROUPED") and has_tpc_moe()
 
 
+def _gc_kernel_has_guid(guid: bytes) -> bool:
+    gc_path = os.environ.get("GC_KERNEL_PATH", "").strip()
+    if not gc_path:
+        return False
+    for entry in gc_path.split(":"):
+        if not entry or not os.path.isfile(entry):
+            continue
+        if "gaudi2_tpc_proxy" not in entry and "gaudi2_tpc_kernels" not in entry:
+            continue
+        try:
+            if guid in Path(entry).read_bytes():
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def has_tpc_w4a8_moe() -> bool:
     return (
         _env_enabled("INKLING2_TPC_W4A8_MOE", "1")
@@ -122,6 +140,19 @@ def has_tpc_w4a8_moe() -> bool:
         and hasattr(torch.ops.custom_op, "qwen4_moe_w4a8_w13")
         and hasattr(torch.ops.custom_op, "qwen4_moe_w4a8_w2")
     )
+
+
+def has_tpc_moe_topk_sum() -> bool:
+    global _HAS_MOE_TOPK_SUM
+    if _HAS_MOE_TOPK_SUM is not None:
+        return _HAS_MOE_TOPK_SUM
+    _HAS_MOE_TOPK_SUM = (
+        _env_enabled("INKLING2_TPC_MOE_TOPK_SUM", "1")
+        and has_tpc_moe()
+        and hasattr(torch.ops.custom_op, "qwen4_moe_topk_sum_bf16")
+        and _gc_kernel_has_guid(b"qwen4_moe_topk_sum_bf16_gaudi2\x00")
+    )
+    return _HAS_MOE_TOPK_SUM
 
 
 def has_tpc_attn_res() -> bool:

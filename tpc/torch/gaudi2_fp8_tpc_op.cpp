@@ -7,7 +7,8 @@
 #include <cmath>
 #include <tuple>
 
-#include "gaudi2_fp8_ops_params.hpp"
+#define GAUDI2_FP8_OPS_PARAMS_ONLY
+#include "gaudi2_fp8_ops_gaudi2.hpp"
 #include "hpu_custom_op_pt2.h"
 
 namespace
@@ -48,6 +49,9 @@ constexpr const char* kQwen4MoeSoftmaxTopkGuid = "qwen4_moe_softmax_topk_gaudi2"
 constexpr const char* kGdnPrepVerifySchema = "custom_op::gdn_prep_verify";
 constexpr const char* kGdnPrepVerifyGuid = "gdn_prep_verify_gaudi2";
 
+constexpr const char* kQwen4QsaIndexerPrepSchema = "custom_op::qwen4_qsa_indexer_prep";
+constexpr const char* kQwen4QsaIndexerPrepGuid = "qwen4_qsa_indexer_prep_gaudi2";
+
 constexpr int64_t kMaxRmsNormDim = 12288;
 constexpr int64_t kMaxSiluMulDim = 28672;
 constexpr int64_t kMaxGdnValueHeads = 128;
@@ -61,6 +65,7 @@ using gaudi2_fp8_params::Qwen4HcCombineNormParams;
 using gaudi2_fp8_params::Qwen4HcGateMixF8Params;
 using gaudi2_fp8_params::Qwen4HcGateMixParams;
 using gaudi2_fp8_params::Qwen4MoeSoftmaxTopkParams;
+using gaudi2_fp8_params::Qwen4QsaIndexerPrepParams;
 using gaudi2_fp8_params::SiluMulF8Params;
 
 inline bool IsPosFinite(double v)
@@ -263,6 +268,25 @@ std::shared_ptr<void> FillGdnPrepVerifyParams(const at::Stack& inputs, size_t& s
     return params;
 }
 
+habana::PartialOutputMetaDataVector Qwen4QsaIndexerPrepOutputMeta(const at::Stack& inputs)
+{
+    const auto raw_k = inputs[0].toTensor();  // [B, T, 128]
+    const int64_t b = raw_k.size(0);
+    const int64_t t = raw_k.size(1);
+    return {{c10::ScalarType::Int, {b * t}},
+            {c10::ScalarType::Int, {b}},
+            {c10::ScalarType::BFloat16, {b, 128}}};
+}
+
+std::shared_ptr<void> FillQwen4QsaIndexerPrepParams(const at::Stack& inputs, size_t& size)
+{
+    HPU_PARAMS_STUB(Qwen4QsaIndexerPrepParams);
+    params->eps = static_cast<float>(inputs[6].toDouble());
+    params->attnBlockSize = static_cast<int>(inputs[7].toInt());
+    params->padSlotStart = static_cast<int>(inputs[8].toInt());
+    return params;
+}
+
 bool Register()
 {
     habana::custom_op::registerUserCustomOp(kAddRmsNormF8Schema, kAddRmsNormF8Guid, AddRmsNormF8OutputMeta,
@@ -288,6 +312,8 @@ bool Register()
                                             Qwen4MoeSoftmaxTopkOutputMeta, FillQwen4MoeSoftmaxTopkParams);
     habana::custom_op::registerUserCustomOp(kGdnPrepVerifySchema, kGdnPrepVerifyGuid, GdnPrepVerifyOutputMeta,
                                             FillGdnPrepVerifyParams);
+    habana::custom_op::registerUserCustomOp(kQwen4QsaIndexerPrepSchema, kQwen4QsaIndexerPrepGuid,
+                                            Qwen4QsaIndexerPrepOutputMeta, FillQwen4QsaIndexerPrepParams);
     return true;
 }
 
@@ -679,6 +705,54 @@ std::tuple<at::Tensor, at::Tensor> Qwen4MoeSoftmaxTopkMeta(at::Tensor logits, in
     return {logits.new_empty_symint({b, top_k}, logits.options().dtype(c10::ScalarType::Int)),
             logits.new_empty_symint({b, top_k}, logits.options().dtype(c10::ScalarType::Float))};
 }
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> Qwen4QsaIndexerPrep(
+    at::Tensor raw_k, at::Tensor raw_key_ring, at::Tensor slot_mapping_bt, at::Tensor pos_bt,
+    at::Tensor norm_weight, at::Tensor cos_sin_cache, double eps, int64_t attn_block_size, int64_t pad_slot_start)
+{
+    TORCH_CHECK(raw_k.dim() == 3 && raw_key_ring.dim() == 3 && slot_mapping_bt.dim() == 2 && pos_bt.dim() == 2 &&
+                    norm_weight.dim() == 1 && cos_sin_cache.dim() == 2,
+                "qwen4_qsa_indexer_prep tensor rank mismatch");
+    TORCH_CHECK(raw_k.is_contiguous() && raw_key_ring.is_contiguous() && slot_mapping_bt.is_contiguous() &&
+                    pos_bt.is_contiguous() && norm_weight.is_contiguous() && cos_sin_cache.is_contiguous(),
+                "qwen4_qsa_indexer_prep requires contiguous tensors");
+    TORCH_CHECK(raw_k.scalar_type() == c10::ScalarType::BFloat16 &&
+                    raw_key_ring.scalar_type() == c10::ScalarType::BFloat16 &&
+                    norm_weight.scalar_type() == c10::ScalarType::BFloat16 &&
+                    cos_sin_cache.scalar_type() == c10::ScalarType::BFloat16,
+                "qwen4_qsa_indexer_prep expects bf16 raw_k, raw_key_ring, norm_weight, cos_sin_cache");
+    TORCH_CHECK(slot_mapping_bt.scalar_type() == c10::ScalarType::Int &&
+                    pos_bt.scalar_type() == c10::ScalarType::Int,
+                "qwen4_qsa_indexer_prep expects int32 slot_mapping_bt and pos_bt");
+    const int64_t b = raw_k.size(0);
+    const int64_t t = raw_k.size(1);
+    const int64_t total_blocks = raw_key_ring.size(0);
+    TORCH_CHECK(b > 0 && t >= 1 && t <= 4 && raw_k.size(2) == 128 && total_blocks >= 2 &&
+                    raw_key_ring.size(1) == 8 && raw_key_ring.size(2) == 128 &&
+                    slot_mapping_bt.size(0) == b && slot_mapping_bt.size(1) == t &&
+                    pos_bt.size(0) == b && pos_bt.size(1) == t &&
+                    norm_weight.size(0) == 128 && cos_sin_cache.size(0) > 0 && cos_sin_cache.size(1) == 64,
+                "qwen4_qsa_indexer_prep input shapes are incompatible");
+    TORCH_CHECK(IsPosFinite(eps) && attn_block_size > 0 && (attn_block_size % 8) == 0 && pad_slot_start >= 0 &&
+                    pad_slot_start <= total_blocks * attn_block_size,
+                "qwen4_qsa_indexer_prep invalid eps, attn_block_size, or pad_slot_start");
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kQwen4QsaIndexerPrepSchema);
+    auto outs = op.execute({raw_k, raw_key_ring, slot_mapping_bt, pos_bt, norm_weight, cos_sin_cache,
+                            eps, attn_block_size, pad_slot_start});
+    return {outs[0], outs[1], outs[2]};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> Qwen4QsaIndexerPrepMeta(
+    at::Tensor raw_k, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, double, int64_t, int64_t)
+{
+    const auto b = raw_k.sym_size(0);
+    const auto t = raw_k.sym_size(1);
+    auto i32_opts = raw_k.options().dtype(c10::ScalarType::Int);
+    auto bf16_opts = raw_k.options().dtype(c10::ScalarType::BFloat16);
+    return {raw_k.new_empty_symint({b * t}, i32_opts),
+            raw_k.new_empty_symint({b}, i32_opts),
+            raw_k.new_empty_symint({b, 128}, bf16_opts)};
+}
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(custom_op, m)
@@ -705,6 +779,9 @@ TORCH_LIBRARY_FRAGMENT(custom_op, m)
     m.def("gdn_prep_verify(Tensor packed_qkv, Tensor a_in, Tensor b_in, Tensor neg_exp_A, Tensor dt_bias, "
           "Tensor conv_state, Tensor conv_taps, Tensor conv_bias, Tensor conv_rows, Tensor num_accepted, "
           "float scale, int has_bias) -> (Tensor, Tensor, Tensor, Tensor, Tensor)");
+    m.def("qwen4_qsa_indexer_prep(Tensor raw_k, Tensor raw_key_ring, Tensor slot_mapping_bt, Tensor pos_bt, "
+          "Tensor norm_weight, Tensor cos_sin_cache, float eps, int attn_block_size, int pad_slot_start) -> "
+          "(Tensor, Tensor, Tensor)");
 }
 TORCH_LIBRARY_IMPL(custom_op, HPU, m)
 {
@@ -720,6 +797,7 @@ TORCH_LIBRARY_IMPL(custom_op, HPU, m)
     m.impl("qwen4_hc_gate_mix", Qwen4HcGateMix);
     m.impl("qwen4_hc_gate_mix_f8", Qwen4HcGateMixF8);
     m.impl("qwen4_moe_softmax_topk", Qwen4MoeSoftmaxTopk);
+    m.impl("qwen4_qsa_indexer_prep", Qwen4QsaIndexerPrep);
 }
 TORCH_LIBRARY_IMPL(custom_op, Meta, m)
 {
@@ -735,6 +813,7 @@ TORCH_LIBRARY_IMPL(custom_op, Meta, m)
     m.impl("qwen4_hc_gate_mix", Qwen4HcGateMixMeta);
     m.impl("qwen4_hc_gate_mix_f8", Qwen4HcGateMixF8Meta);
     m.impl("qwen4_moe_softmax_topk", Qwen4MoeSoftmaxTopkMeta);
+    m.impl("qwen4_qsa_indexer_prep", Qwen4QsaIndexerPrepMeta);
 }
 
 static const bool kRegistered = Register();

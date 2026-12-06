@@ -41,6 +41,8 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 _TPC_MOE_MAX_DRAWS = max(128, min(1024, int(os.environ.get("VLLM_HPU_TPC_MOE_MAX_DRAWS", "1024"))))
+_W4A8_DIRECT_B1 = os.environ.get("VLLM_HPU_QWEN4_W4A8_DIRECT_B1", "1") != "0"
+_W4A8_DUMMY_GROUP_COUNT_CACHE: dict[torch.device, torch.Tensor] = {}
 _W4A8_LOGGED = False
 
 
@@ -284,6 +286,8 @@ def can_pack_tpc_swiglu_fp8_moe(layer) -> bool:
 
 def pack_tpc_swiglu_fp8_moe_weights(layer) -> bool:
     """Repack per-channel FP8 MoE weights in-place for zero-copy Gaudi2 TPC SwiGLU GEMV."""
+    from vllm_gaudi.models.inkling2.hpu.tpc_ops import has_tpc_moe_grouped, has_tpc_moe_topk_sum
+
     if not can_pack_tpc_swiglu_fp8_moe(layer):
         return False
     e, two_i, h = layer.w13_weight.shape
@@ -329,6 +333,8 @@ def pack_tpc_swiglu_fp8_moe_weights(layer) -> bool:
     layer.register_buffer("_tpc_w2_packed", w2_p, persistent=False)
     layer.register_buffer("_tpc_s2_packed", s2_p, persistent=False)
     layer._tpc_moe_meta = (e, inter, h)
+    layer._use_tpc_moe_grouped = has_tpc_moe_grouped()
+    layer._use_tpc_moe_topk_sum = has_tpc_moe_topk_sum()
     layer.w2_weight.data = layer.w2_weight.data.new_empty((0,))
     layer.w2_weight_scale_inv.data = layer.w2_weight_scale_inv.data.new_empty((0,))
     if hasattr(layer, "moe_op"):
@@ -376,6 +382,8 @@ def can_pack_tpc_w4a8_moe(layer) -> bool:
 
 def pack_tpc_w4a8_moe_weights(layer) -> bool:
     """Online-quantize FP8 (block-128 or per-channel) MoE weights in 32-expert chunks into W4A8 TPC layout."""
+    from vllm_gaudi.models.inkling2.hpu.tpc_ops import has_tpc_moe_grouped, has_tpc_moe_topk_sum
+
     global _W4A8_LOGGED
     if not can_pack_tpc_w4a8_moe(layer):
         return False
@@ -445,11 +453,20 @@ def pack_tpc_w4a8_moe_weights(layer) -> bool:
 
     layer.register_buffer("_tpc_w2_packed", w2_packed, persistent=False)
     layer.register_buffer("_tpc_s2_packed", s2_packed, persistent=False)
+    layer.register_buffer(
+        "_tpc_dummy_group_count",
+        torch.zeros(2, dtype=torch.int32, device=device),
+        persistent=False,
+    )
+    has_topk_sum = has_tpc_moe_topk_sum()
     layer._tpc_moe_meta = (e, inter, h)
     layer._tpc_w4a8_lut = _W4A8_FP4_E2M1_LUT if mode == "fp4_g128" else _W4A8_INT4_LUT
     layer._tpc_w4a8_mode = mode
     layer._use_tpc_swiglu_moe = True
     layer._use_tpc_w4a8_moe = True
+    layer._use_tpc_moe_grouped = has_tpc_moe_grouped()
+    layer._use_tpc_moe_topk_sum = has_topk_sum
+    layer._use_tpc_w4a8_direct_b1 = _W4A8_DIRECT_B1 and has_topk_sum
     layer.w2_weight.data = layer.w2_weight.data.new_empty((0,))
     layer.w2_weight_scale_inv.data = layer.w2_weight_scale_inv.data.new_empty((0,))
     layer.moe_op = None
@@ -470,8 +487,6 @@ def _tpc_swiglu_fp8_moe_chunk(
     prequant_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Zero-copy indirect FP8 SwiGLU MoE via Gaudi2 TPC kernels for M * topk <= _TPC_MOE_MAX_DRAWS."""
-    from vllm_gaudi.models.inkling2.hpu.tpc_ops import has_tpc_moe_grouped
-
     num_experts, inter, hidden = layer._tpc_moe_meta
     m = x_chunk.shape[0]
     topk = topk_ids.shape[-1]
@@ -504,9 +519,18 @@ def _tpc_swiglu_fp8_moe_chunk(
 
     if getattr(layer, "_use_tpc_w4a8_moe", False):
         lut0, lut1, lut2, lut3 = layer._tpc_w4a8_lut
-        group_meta, group_count = torch.ops.custom_op.inkling2_moe_group_experts(
-            local_ids, num_experts, n_groups, hidden // 256
-        )
+        if m == 1 and getattr(layer, "_use_tpc_w4a8_direct_b1", False):
+            group_meta = local_ids
+            group_count = getattr(layer, "_tpc_dummy_group_count", None)
+            if group_count is None or group_count.device != local_ids.device:
+                group_count = _W4A8_DUMMY_GROUP_COUNT_CACHE.get(local_ids.device)
+                if group_count is None:
+                    group_count = torch.zeros(2, dtype=torch.int32, device=local_ids.device)
+                    _W4A8_DUMMY_GROUP_COUNT_CACHE[local_ids.device] = group_count
+        else:
+            group_meta, group_count = torch.ops.custom_op.inkling2_moe_group_experts(
+                local_ids, num_experts, n_groups, hidden // 256
+            )
         act_f8, act_sc = torch.ops.custom_op.qwen4_moe_w4a8_w13(
             x_q_i32,
             x_sc_1d,
@@ -533,7 +557,7 @@ def _tpc_swiglu_fp8_moe_chunk(
             lut2,
             lut3,
         )
-    elif m >= 2 and m * topk <= _TPC_MOE_MAX_DRAWS and has_tpc_moe_grouped():
+    elif m >= 2 and m * topk <= _TPC_MOE_MAX_DRAWS and getattr(layer, "_use_tpc_moe_grouped", False):
         group_meta, group_count = torch.ops.custom_op.inkling2_moe_group_experts(
             local_ids, num_experts, n_groups, hidden // 256
         )
@@ -576,6 +600,13 @@ def _tpc_swiglu_fp8_moe_chunk(
             layer._tpc_s2_packed,
             local_ids,
         )
+    if (
+        x_chunk.dtype == torch.bfloat16
+        and 1 <= topk <= 16
+        and hidden % 256 == 0
+        and getattr(layer, "_use_tpc_moe_topk_sum", False)
+    ):
+        return torch.ops.custom_op.qwen4_moe_topk_sum_bf16(partial.view(m, topk, hidden))
     return partial.view(m, topk, hidden).float().sum(dim=1).to(x_chunk.dtype)
 
 

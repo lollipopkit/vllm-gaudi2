@@ -16,6 +16,7 @@
 //   s13_packed   [2*I, nWGroups, E] f32           (nWGroups = 1 for per-channel, or K/128 for group-128)
 //   topk_weights [K_top, B] f32
 //   group_meta   [128, 8] i32                     (from inkling2_moe_group_experts_gaudi2)
+//                or [K_top, 1] i32                (direct B == 1 mode: local expert ids)
 //   group_count  [2] i32
 //   act_f8       [128, nBlks * K_top * B] f8_143
 //   act_scale    [nBlks * K_top * B] f32
@@ -61,7 +62,6 @@ void main(tensor x_i32, tensor x_scale, tensor w13_w4_tiled, tensor s13_packed,
           float fp8_max, int lut0, int lut1, int lut2, int lut3, int num_cores)
 {
     (void)group_count;
-    (void)num_cores;
     const int K4 = get_dim_size(x_i32, 0);
     const int nBlks = get_dim_size(w13_w4_tiled, 2);
     const int nWGroups = get_dim_size(s13_packed, 1);
@@ -69,11 +69,22 @@ void main(tensor x_i32, tensor x_scale, tensor w13_w4_tiled, tensor s13_packed,
     const int5 is_start = get_index_space_offset();
     const int5 is_end = get_index_space_size() + is_start;
 
-    // O(1) startup: read precomputed cost-weighted tile interval [w0_idx, w1_idx) from row 6.
-    int5 b0c = {is_start[0], 6, 0, 0, 0};
-    int5 b1c = {is_end[0], 6, 0, 0, 0};
-    const int w0_idx = s_i32_ld_g((__global__ int*)gen_addr(b0c, group_meta));
-    const int w1_idx = s_i32_ld_g((__global__ int*)gen_addr(b1c, group_meta));
+    const int direct_b1 = (get_dim_size(group_meta, 1) == 1);
+    int w0_idx, w1_idx;
+    if (direct_b1)
+    {
+        const int total_tiles = topK * nBlks;
+        w0_idx = (is_start[0] * total_tiles) / num_cores;
+        w1_idx = (is_end[0] * total_tiles) / num_cores;
+    }
+    else
+    {
+        // O(1) startup: read precomputed cost-weighted tile interval [w0_idx, w1_idx) from row 6.
+        int5 b0c = {is_start[0], 6, 0, 0, 0};
+        int5 b1c = {is_end[0], 6, 0, 0, 0};
+        w0_idx = s_i32_ld_g((__global__ int*)gen_addr(b0c, group_meta));
+        w1_idx = s_i32_ld_g((__global__ int*)gen_addr(b1c, group_meta));
+    }
     if (w0_idx >= w1_idx)
         return;
 
@@ -103,14 +114,31 @@ void main(tensor x_i32, tensor x_scale, tensor w13_w4_tiled, tensor s13_packed,
         {
             int5 mc = {g, 0, 0, 0, 0};
             g_e = s_i32_ld_g((__global__ int*)gen_addr(mc, group_meta));
-            mc[1] = 1;
-            g_cnt = s_i32_ld_g((__global__ int*)gen_addr(mc, group_meta));
+            if (direct_b1)
+            {
+                g_cnt = 1;
+            }
+            else
+            {
+                mc[1] = 1;
+                g_cnt = s_i32_ld_g((__global__ int*)gen_addr(mc, group_meta));
+            }
             for (int j = 0; j < g_cnt; j++)
             {
-                mc[1] = 2 + j;
-                const int rs = s_i32_ld_g((__global__ int*)gen_addr(mc, group_meta));
-                const int b = rs / topK;
-                const int slot = rs % topK;
+                int rs, b, slot;
+                if (direct_b1)
+                {
+                    rs = g;
+                    b = 0;
+                    slot = g;
+                }
+                else
+                {
+                    mc[1] = 2 + j;
+                    rs = s_i32_ld_g((__global__ int*)gen_addr(mc, group_meta));
+                    b = rs / topK;
+                    slot = rs % topK;
+                }
                 g_rs[j] = rs;
                 int5 wc = {slot, b, 0, 0, 0};
                 g_gamma[j] = s_f32_ld_g((__global__ float*)gen_addr(wc, topk_weights));
@@ -164,10 +192,14 @@ void main(tensor x_i32, tensor x_scale, tensor w13_w4_tiled, tensor s13_packed,
         int5 wc0 = {0, 0, blk, e, 0};
         int5 wc1 = {0, 1, blk, e, 0};
 
-        for (int j = 0; j < g_cnt; j++)
+        const int pc_single = (nWGroups == 1) && (g_cnt == 1);
+        if (!pc_single)
         {
-            g_tot[j][0] = 0.0f; g_tot[j][1] = 0.0f;
-            g_tot[j][2] = 0.0f; g_tot[j][3] = 0.0f;
+            for (int j = 0; j < g_cnt; j++)
+            {
+                g_tot[j][0] = 0.0f; g_tot[j][1] = 0.0f;
+                g_tot[j][2] = 0.0f; g_tot[j][3] = 0.0f;
+            }
         }
 
         for (int kg = 0; kg < nWGroups; kg++)
@@ -252,10 +284,23 @@ void main(tensor x_i32, tensor x_scale, tensor w13_w4_tiled, tensor s13_packed,
                     acc3 = v_f8_mac_acc32_b(w.w3, bits_to_f8(xw >> 24), acc3);
                     wc0[1] += 2; wc1[1] += 2;
                 }
-                g_tot[0][0] = v_f32_mac_b((acc0.v1 + acc1.v1) + (acc2.v1 + acc3.v1), sge, g_tot[0][0]);
-                g_tot[0][1] = v_f32_mac_b((acc0.v2 + acc1.v2) + (acc2.v2 + acc3.v2), sgo, g_tot[0][1]);
-                g_tot[0][2] = v_f32_mac_b((acc0.v3 + acc1.v3) + (acc2.v3 + acc3.v3), sue, g_tot[0][2]);
-                g_tot[0][3] = v_f32_mac_b((acc0.v4 + acc1.v4) + (acc2.v4 + acc3.v4), suo, g_tot[0][3]);
+                if (pc_single)
+                {
+                    const float xsc = g_xsc[0];
+                    epilogue_swiglu_store_one(((acc0.v1 + acc1.v1) + (acc2.v1 + acc3.v1)) * (sge * xsc),
+                                              ((acc0.v2 + acc1.v2) + (acc2.v2 + acc3.v2)) * (sgo * xsc),
+                                              ((acc0.v3 + acc1.v3) + (acc2.v3 + acc3.v3)) * (sue * xsc),
+                                              ((acc0.v4 + acc1.v4) + (acc2.v4 + acc3.v4)) * (suo * xsc),
+                                              g_gamma[0], fp8_max, inv_fp8_max,
+                                              xmasks, g_rs[0] * nBlks + blk, act_f8, act_scale);
+                }
+                else
+                {
+                    g_tot[0][0] = v_f32_mac_b((acc0.v1 + acc1.v1) + (acc2.v1 + acc3.v1), sge, g_tot[0][0]);
+                    g_tot[0][1] = v_f32_mac_b((acc0.v2 + acc1.v2) + (acc2.v2 + acc3.v2), sgo, g_tot[0][1]);
+                    g_tot[0][2] = v_f32_mac_b((acc0.v3 + acc1.v3) + (acc2.v3 + acc3.v3), sue, g_tot[0][2]);
+                    g_tot[0][3] = v_f32_mac_b((acc0.v4 + acc1.v4) + (acc2.v4 + acc3.v4), suo, g_tot[0][3]);
+                }
             }
             else if (g_cnt == 2)
             {
@@ -403,14 +448,17 @@ void main(tensor x_i32, tensor x_scale, tensor w13_w4_tiled, tensor s13_packed,
             }
         }
 
-        #pragma clang loop unroll(disable)
-        for (int j = 0; j < g_cnt; j++)
+        if (!pc_single)
         {
-            const float xsc = g_xsc[j];
-            epilogue_swiglu_store_one(g_tot[j][0] * xsc, g_tot[j][1] * xsc,
-                                      g_tot[j][2] * xsc, g_tot[j][3] * xsc,
-                                      g_gamma[j], fp8_max, inv_fp8_max,
-                                      xmasks, g_rs[j] * nBlks + blk, act_f8, act_scale);
+            #pragma clang loop unroll(disable)
+            for (int j = 0; j < g_cnt; j++)
+            {
+                const float xsc = g_xsc[j];
+                epilogue_swiglu_store_one(g_tot[j][0] * xsc, g_tot[j][1] * xsc,
+                                          g_tot[j][2] * xsc, g_tot[j][3] * xsc,
+                                          g_gamma[j], fp8_max, inv_fp8_max,
+                                          xmasks, g_rs[j] * nBlks + blk, act_f8, act_scale);
+            }
         }
 
         blk++;

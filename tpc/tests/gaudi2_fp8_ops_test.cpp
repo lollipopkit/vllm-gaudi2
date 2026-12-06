@@ -1049,6 +1049,280 @@ int TestQwen4MoeSoftmaxTopk(int E, int topK, int B, bool isBf16)
            isBf16 ? "bf16" : "f32", cyc, idErr, maxWtErr, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
+
+int TestQwen4QsaIndexerPrep(int B, int T, int totalBlocks, int attnBlockSize)
+{
+    const int headDim = 128;
+    const int ringCap = 8;
+    const int rotaryDim = 64;
+    const int maxPos = 512;
+    const int groupsPerBlock = attnBlockSize / 4;
+    const int totalGroups = totalBlocks * groupsPerBlock;
+    const int padBlock = totalBlocks - 1;
+    const int padGroup = padBlock * groupsPerBlock;
+    const int padSlotStart = padBlock * attnBlockSize;
+    const float eps = 1e-6f;
+
+    const uint64_t rawKSz[] = {(uint64_t)headDim, (uint64_t)T, (uint64_t)B};
+    const uint64_t ringSz[] = {(uint64_t)headDim, (uint64_t)ringCap, (uint64_t)totalBlocks};
+    const uint64_t btSz[] = {(uint64_t)T, (uint64_t)B};
+    const uint64_t nwSz[] = {(uint64_t)headDim};
+    const uint64_t csSz[] = {(uint64_t)rotaryDim, (uint64_t)maxPos};
+    const uint64_t ringIdxSz[] = {(uint64_t)(B * T)};
+    const uint64_t ccIdxSz[] = {(uint64_t)B};
+    const uint64_t pooledSz[] = {(uint64_t)headDim, (uint64_t)B};
+
+    test::Tensor<uint16_t, 3> rawK(rawKSz);
+    test::Tensor<uint16_t, 3> rawKeyRing(ringSz);
+    test::Tensor<int32_t, 2> slotMap(btSz);
+    test::Tensor<int32_t, 2> posBt(btSz);
+    test::Tensor<uint16_t, 1> normWeight(nwSz);
+    test::Tensor<uint16_t, 2> cosSinCache(csSz);
+    test::Tensor<int32_t, 1> outRingIdx(ringIdxSz);
+    test::Tensor<int32_t, 1> outCcIdx(ccIdxSz);
+    test::Tensor<uint16_t, 2> outPooled(pooledSz);
+
+    std::mt19937 rng(9100 + B * 31 + T * 7);
+    std::normal_distribution<float> nd(0.0f, 1.2f);
+    for (int i = 0; i < B * T * headDim; i++)
+        rawK.Data()[i] = FloatToBf16Rhne(nd(rng));
+    for (int i = 0; i < totalBlocks * ringCap * headDim; i++)
+        rawKeyRing.Data()[i] = FloatToBf16Rhne(nd(rng));
+    for (int d = 0; d < headDim; d++)
+        normWeight.Data()[d] = FloatToBf16Rhne(0.1f * nd(rng));
+    for (int p = 0; p < maxPos; p++)
+    {
+        for (int i = 0; i < 32; i++)
+        {
+            const double angle = (double)p / std::pow(10000.0, (2.0 * i) / (double)rotaryDim);
+            cosSinCache.Data()[(size_t)p * rotaryDim + i] = FloatToBf16Rhne((float)std::cos(angle));
+            cosSinCache.Data()[(size_t)p * rotaryDim + 32 + i] = FloatToBf16Rhne((float)std::sin(angle));
+        }
+    }
+
+    // Construct diverse slot/pos patterns covering commits, non-commits, 127->128 block straddling,
+    // full in-step 4-token commit, invalid/pad slots, and clamped positions. Each request owns
+    // disjoint physical blocks (2*b, 2*b+1) so ring writes never collide across requests.
+    for (int b = 0; b < B; b++)
+    {
+        const int blkA = 2 * b;
+        const int blkB = 2 * b + 1;
+        const int mode = b % 6;
+        for (int t = 0; t < T; t++)
+        {
+            int sm = 0;
+            int pos = 20 + b * 7 + t;
+            if (mode == 0)
+            {
+                // Commit at t = T - 1 (last token hits grp_rem == 3), mixing ring history + in-step tokens
+                // (all 4 tokens in-step when T == 4).
+                const int endSlot = blkA * attnBlockSize + 7;  // grp_rem == 3, commit_half == 4
+                sm = endSlot - (T - 1 - t);
+                pos = 3 + t;
+            }
+            else if (mode == 1)
+            {
+                // Non-commit (grp_rem stays in {0, 1, 2} when T <= 3; for T == 4 use invalid slot at grp_rem == 3).
+                if (T == 4 && t == 3)
+                    sm = -1;
+                else
+                    sm = blkA * attnBlockSize + t;
+                pos = 16 + t;
+            }
+            else if (mode == 2)
+            {
+                // 127 -> 128 block boundary straddle: commit at slot 127 of blkA, then jump to blkB slot 0!
+                const int commitAt = (T >= 2) ? 1 : 0;
+                if (t <= commitAt)
+                    sm = blkA * attnBlockSize + (attnBlockSize - 1) - (commitAt - t);
+                else
+                    sm = blkB * attnBlockSize + (t - commitAt - 1);
+                pos = 127 - (commitAt - t);
+            }
+            else if (mode == 3)
+            {
+                // Commit at t = 0 (grp_rem == 3 -> 3 prior tokens from raw_key_ring, 1 from raw_k[0]),
+                // with subsequent t > 0 writing to the opposite half of the 8-slot ring, and pos < 3 -> clamp 0.
+                const int base = blkA * attnBlockSize + 3;  // grp_rem == 3, commit_half == 0
+                sm = base + t;
+                pos = 2 + t;
+            }
+            else if (mode == 4)
+            {
+                // Pad/invalid slots: mix of -1 and >= padSlotStart (never commits).
+                sm = (t & 1) ? -1 : (padSlotStart + t);
+                pos = 40 + t;
+            }
+            else
+            {
+                // Commit at t = T - 1 with pos >= maxPos + 3 (verifies upper clamp to maxPos - 1).
+                const int endSlot = blkA * attnBlockSize + 15;  // grp_rem == 3, commit_half == 4
+                sm = endSlot - (T - 1 - t);
+                pos = maxPos + 5 + t;
+            }
+            slotMap.Data()[(size_t)b * T + t] = sm;
+            posBt.Data()[(size_t)b * T + t] = pos;
+        }
+    }
+
+    tpc_lib_api::HabanaKernelParams in = {};
+    tpc_lib_api::HabanaKernelInstantiation inst = {};
+    std::vector<tpc_lib_api::Tensor> ins(6), outs(3);
+    std::vector<tpc_lib_api::TensorAccessPattern> iap(6), oap(3);
+    std::vector<char> elf(1 << 20);
+    in.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+    in.maxAvailableTpc = 24;
+    strcpy(in.guid.name, Qwen4QsaIndexerPrepGaudi2::kGuid);
+    in.inputTensors = ins.data();
+    in.inputTensorNr = 6;
+    in.outputTensors = outs.data();
+    in.outputTensorNr = 3;
+    Describe(&ins[0], tpc_lib_api::DATA_BF16, rawK);
+    Describe(&ins[1], tpc_lib_api::DATA_BF16, rawKeyRing);
+    Describe(&ins[2], tpc_lib_api::DATA_I32, slotMap);
+    Describe(&ins[3], tpc_lib_api::DATA_I32, posBt);
+    Describe(&ins[4], tpc_lib_api::DATA_BF16, normWeight);
+    Describe(&ins[5], tpc_lib_api::DATA_BF16, cosSinCache);
+    Describe(&outs[0], tpc_lib_api::DATA_I32, outRingIdx);
+    Describe(&outs[1], tpc_lib_api::DATA_I32, outCcIdx);
+    Describe(&outs[2], tpc_lib_api::DATA_BF16, outPooled);
+    Qwen4QsaIndexerPrepGaudi2::Params p = {eps, attnBlockSize, padSlotStart};
+    in.nodeParams.nodeParams = &p;
+    in.nodeParams.nodeParamsSize = sizeof(p);
+    inst.inputTensorAccessPattern = iap.data();
+    inst.outputTensorAccessPattern = oap.data();
+    inst.kernel.kernelElf = elf.data();
+    inst.kernel.elfSize = elf.size();
+    if (InstantiateTpcKernel(&in, &inst) != tpc_lib_api::GLUE_SUCCESS)
+    {
+        printf("qwen4_qsa_indexer_prep glue failed (B=%d,T=%d)\n", B, T);
+        return 1;
+    }
+
+    std::vector<TensorDesc2> descs = {
+        rawK.GetTensorDescriptor(),        rawKeyRing.GetTensorDescriptor(), slotMap.GetTensorDescriptor(),
+        posBt.GetTensorDescriptor(),       normWeight.GetTensorDescriptor(), cosSinCache.GetTensorDescriptor(),
+        outRingIdx.GetTensorDescriptor(),  outCcIdx.GetTensorDescriptor(),   outPooled.GetTensorDescriptor(),
+    };
+    VPEStats st;
+    const unsigned cyc = tpc_tests::RunSimulation(in, inst, descs, st);
+
+    // Exact CPU reference matching ring_flat.index_copy_ -> ring_flat.index_select -> mean -> GemmaRMSNorm -> RoPE.
+    std::vector<uint16_t> ringAfter(rawKeyRing.Data(), rawKeyRing.Data() + (size_t)totalBlocks * ringCap * headDim);
+    std::vector<int32_t> refRingIdx((size_t)B * T, 0);
+    std::vector<int32_t> refCcIdx((size_t)B, 0);
+    std::vector<int> refCommitFound(B, 0), refCommitBlk(B, padBlock), refCommitHalf(B, 0), refCommitFpos(B, 0);
+
+    for (int b = 0; b < B; b++)
+    {
+        refCcIdx[b] = std::min(totalGroups - 1, padGroup + (b % groupsPerBlock));
+        for (int t = 0; t < T; t++)
+        {
+            const int sm = slotMap.Data()[(size_t)b * T + t];
+            const int pos = posBt.Data()[(size_t)b * T + t];
+            const bool valid = (sm >= 0 && sm < padSlotStart);
+            int rIdx = 0;
+            if (valid)
+            {
+                const int pb = std::min(totalBlocks - 1, sm / attnBlockSize);
+                const int pg = std::min(totalGroups - 1, sm >> 2);
+                const int rr = sm & 7;
+                const int gr = sm & 3;
+                rIdx = pb * 8 + rr;
+                if (gr == 3)
+                {
+                    refCommitFound[b] = 1;
+                    refCommitBlk[b] = pb;
+                    refCcIdx[b] = pg;
+                    refCommitHalf[b] = (pg & 1) * 4;
+                    refCommitFpos[b] = std::max(0, std::min(maxPos - 1, pos - 3));
+                }
+            }
+            else
+            {
+                rIdx = padBlock * 8 + ((b * T + t) & 7);
+            }
+            refRingIdx[(size_t)b * T + t] = rIdx;
+            // Apply this step's ring write into ringAfter (matches ring_flat.index_copy_).
+            const uint16_t* srcK = &rawK.Data()[((size_t)b * T + t) * headDim];
+            uint16_t* dstR = &ringAfter[(size_t)rIdx * headDim];
+            memcpy(dstR, srcK, sizeof(uint16_t) * headDim);
+        }
+    }
+
+    int ringErr = 0, ccErr = 0, zeroErr = 0, maxUlp = 0;
+    double maxErr = 0.0, maxRef = 0.0;
+    for (int i = 0; i < B * T; i++)
+        if (outRingIdx.Data()[i] != refRingIdx[i])
+            ringErr++;
+    for (int b = 0; b < B; b++)
+    {
+        if (outCcIdx.Data()[b] != refCcIdx[b])
+            ccErr++;
+        if (!refCommitFound[b])
+        {
+            for (int d = 0; d < headDim; d++)
+                if (outPooled.Data()[(size_t)b * headDim + d] != 0)
+                    zeroErr++;
+            continue;
+        }
+        double meanBf[128];
+        double sumSq = 0.0;
+        for (int d = 0; d < headDim; d++)
+        {
+            float s = 0.0f;
+            for (int m = 0; m < 4; m++)
+            {
+                const size_t rSlot = (size_t)refCommitBlk[b] * ringCap + (size_t)(refCommitHalf[b] + m);
+                s += bf16ToFloat(ringAfter[rSlot * headDim + d]);
+            }
+            const float mv = bf16ToFloat(FloatToBf16Rhne(s * 0.25f));
+            meanBf[d] = mv;
+            sumSq += (double)mv * (double)mv;
+        }
+        const double invRms = 1.0 / std::sqrt(sumSq / 128.0 + (double)eps);
+        double normY[128];
+        for (int d = 0; d < headDim; d++)
+        {
+            const double w = 1.0 + (double)bf16ToFloat(normWeight.Data()[d]);
+            normY[d] = bf16ToFloat(FloatToBf16Rhne((float)(meanBf[d] * invRms * w)));
+        }
+        const uint16_t* csRow = &cosSinCache.Data()[(size_t)refCommitFpos[b] * rotaryDim];
+        for (int d = 0; d < headDim; d++)
+        {
+            double refVal = normY[d];
+            if (d < 32)
+            {
+                const double c = bf16ToFloat(csRow[d]);
+                const double s = bf16ToFloat(csRow[32 + d]);
+                refVal = normY[d] * c - normY[32 + d] * s;
+            }
+            else if (d < 64)
+            {
+                const int j = d - 32;
+                const double c = bf16ToFloat(csRow[j]);
+                const double s = bf16ToFloat(csRow[32 + j]);
+                refVal = normY[j] * s + normY[32 + j] * c;
+            }
+            const uint16_t refBf = FloatToBf16Rhne((float)refVal);
+            const uint16_t gotBf = outPooled.Data()[(size_t)b * headDim + d];
+            const double rF = bf16ToFloat(refBf);
+            const double gF = bf16ToFloat(gotBf);
+            maxErr = std::max(maxErr, std::fabs(gF - rF));
+            maxRef = std::max(maxRef, std::fabs(rF));
+            if ((refBf & 0x8000u) == (gotBf & 0x8000u))
+                maxUlp = std::max(maxUlp, std::abs((int)gotBf - (int)refBf));
+            else if (std::fabs(gF - rF) > 1e-4)
+                maxUlp = std::max(maxUlp, 2);
+        }
+    }
+
+    const double rel = maxErr / std::max(maxRef, 1e-12);
+    const bool ok = (ringErr == 0) && (ccErr == 0) && (zeroErr == 0) && (maxUlp <= 1) && (rel < 1e-2);
+    printf("qwen4_qsa_indexer_prep(B=%d,T=%d) | cyc=%u | ring_err=%d cc_err=%d zero_err=%d max_ulp=%d rel=%.2e -> %s\n",
+           B, T, cyc, ringErr, ccErr, zeroErr, maxUlp, rel, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
 }  // namespace
 
 int main()
@@ -1108,5 +1382,10 @@ int main()
     rc |= TestQwen4MoeSoftmaxTopk(256, 8, 4, true);   // Qwen4 BF16 B=4
     rc |= TestQwen4MoeSoftmaxTopk(256, 8, 8, true);   // Qwen4 BF16 B=8
     rc |= TestQwen4MoeSoftmaxTopk(256, 8, 4, false);  // Qwen4 F32 B=4
+
+    rc |= TestQwen4QsaIndexerPrep(6, 1, 14, 128);  // T=1 (non-spec / MTP draft)
+    rc |= TestQwen4QsaIndexerPrep(6, 2, 14, 128);  // T=2 (k=1 verify)
+    rc |= TestQwen4QsaIndexerPrep(6, 3, 14, 128);  // T=3 (k=2 verify + 127->128 straddle)
+    rc |= TestQwen4QsaIndexerPrep(8, 4, 18, 128);  // T=4 (k=3 verify + 127->128 straddle)
     return rc;
 }

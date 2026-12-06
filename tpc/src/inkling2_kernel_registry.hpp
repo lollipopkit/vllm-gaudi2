@@ -27,6 +27,7 @@
     X(Qwen4HcGateMixGaudi2)                     \
     X(Qwen4HcGateMixF8Gaudi2)                   \
     X(Qwen4MoeSoftmaxTopkGaudi2)                \
+    X(Qwen4QsaIndexerPrepGaudi2)                \
     X(Inkling2MoeW13SituGaudi2)                 \
     X(Inkling2MoeW2Gaudi2)                      \
     X(Inkling2AttnResNormBf16Gaudi2)            \
@@ -45,7 +46,8 @@
     X(Inkling2MoeW13GroupedGaudi2)              \
     X(Inkling2MoeW2GroupedGaudi2)               \
     X(Qwen4MoeW4A8W13Gaudi2)                    \
-    X(Qwen4MoeW4A8W2Gaudi2)
+    X(Qwen4MoeW4A8W2Gaudi2)                     \
+    X(Qwen4MoeTopkSumBf16Gaudi2)
 
 namespace gaudi2_tpc_registry
 {

@@ -5085,6 +5085,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                   if (self.speculative_config is not None and self.speculative_config.num_speculative_tokens)
                   else 0)
         max_seq_len = int(total_seq_lens_per_req.max()) if total_seq_lens_per_req.size else 0
+        # total_seq_lens_per_req already includes the T = spec_k + 1 verify tokens; adding
+        # + spec_k covers all subsequent MTP draft steps (up to total_seq_lens + spec_k - 1)
+        # so qsa_dense_decode_ok and qsa_max_blocks never change mid-draft.
         qsa_dense_decode_ok = (
             self.max_model_len <= self._qwen4_indexer_budget
             or (max_seq_len + spec_k) <= self._qwen4_indexer_budget
@@ -5158,6 +5161,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             and pa_cache_steady.get('block_table_dev') is not None
             and pa_cache_steady.get('pad_slots_dev') is not None
             and pa_cache_steady['block_table_dev'].shape[0] == padded_batch_size
+            and (not self.is_qwen4_exp or pa_cache_steady['block_table_dev'].shape[1] >= qsa_max_blocks)
             and pa_cache_steady['pad_slots_dev'].shape[0] == padded_batch_size * num_tokens
             and not self.interleaved_sliding_window
             and async_spec_shift
@@ -5641,13 +5645,18 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             block_logical_idx_device = pa_cache.get('block_logical_idx_device')
             if self.is_qwen4_exp:
                 qsa_block_table_dev = pa_cache.get('block_table_dev')
+                if (qsa_block_table_dev is not None
+                        and (qsa_block_table_dev.shape[0] != padded_batch_size
+                             or qsa_block_table_dev.shape[1] < qsa_max_blocks)):
+                    qsa_block_table_dev = None
                 if qsa_block_table_dev is None and num_decodes > 0 and block_table_cpu_tensor.numel() > 0:
-                    bt_max_cols = block_table_cpu_tensor.shape[1]
+                    bt_src_cols = block_table_cpu_tensor.shape[1]
+                    bt_max_cols = max(bt_src_cols, qsa_max_blocks)
                     bt_cpu = torch.full((padded_batch_size, bt_max_cols), self._PAD_BLOCK_ID, dtype=torch.int32)
                     bt_slice = block_table_cpu_tensor[:num_decodes].to(torch.int32, copy=True)
                     if defrag_active:
                         bt_slice.apply_(self._resolve_block)
-                    bt_cpu[:num_decodes] = bt_slice
+                    bt_cpu[:num_decodes, :bt_src_cols] = bt_slice
                     qsa_block_table_dev = async_h2d_copy(bt_cpu, device=self.device)
             if async_spec_shift:
                 assert last_block_usage_device is not None
@@ -5808,12 +5817,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                      or (can_save_pa_cache and (self.use_async_spec_decode or self.speculative_config is not None)))
             )
             if need_bt_dev:
-                bt_max_cols = block_table_cpu_tensor.shape[1]
+                bt_src_cols = block_table_cpu_tensor.shape[1]
+                bt_max_cols = max(bt_src_cols, qsa_max_blocks) if self.is_qwen4_exp else bt_src_cols
                 bt_cpu = torch.full((padded_batch_size, bt_max_cols), self._PAD_BLOCK_ID, dtype=torch.int32)
                 bt_slice = block_table_cpu_tensor[:num_decodes].to(torch.int32, copy=True)
                 if defrag_active:
                     bt_slice.apply_(self._resolve_block)
-                bt_cpu[:num_decodes] = bt_slice
+                bt_cpu[:num_decodes, :bt_src_cols] = bt_slice
                 block_table_dev = async_h2d_copy(bt_cpu, device=self.device)
             if self.is_qwen4_exp:
                 qsa_block_table_dev = block_table_dev
@@ -8711,6 +8721,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     ctx_tokens = (None if self.use_contiguous_pa else self._spec_warmup_ctx_tokens(
                         batch_size, num_blocks))
                     decode_num_tokens = rows_per_req
+                if not is_prompt and self.is_qwen4_exp:
+                    dense_blks_per_row = self._qwen4_indexer_budget // self.attn_block_size + 1
+                    if num_blocks > dense_blks_per_row * max(1, batch_size):
+                        sparse_ctx = self._qwen4_sparse_warmup_ctx_tokens(32, decode_num_tokens)
+                        if sparse_ctx is not None:
+                            ctx_tokens = sparse_ctx
                 self.graphed_buckets.add(graphed_bucket)
                 if developer_settings:
                     self.log_warmup(phase, idx, num_candidates, batch_size, seq_len, num_blocks)
@@ -8757,7 +8773,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             if total_tokens_for_blocks > self.max_model_len:
                 total_tokens_for_blocks = self.max_model_len
 
-        prompt_token_ids = list(range(total_tokens))
+        vocab_size = self.model_config.get_vocab_size()
+        prompt_token_ids = list(range(total_tokens)) if total_tokens <= vocab_size else [0] * total_tokens
         num_blocks = round_up(total_tokens_for_blocks, self.block_size) // self.block_size
 
         req_id = f'{len(requests)}'
@@ -8920,6 +8937,34 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         seed = getattr(manager, "seed_decode_buckets", None) or manager.decode_buckets
         return {bs for bs, _, _ in seed if bs <= self.input_batch.max_num_reqs}
 
+    def _qwen4_sparse_warmup_ctx_tokens(self, target_qsa_blocks: int, decode_num_tokens: int) -> Optional[int]:
+        """Return a dummy decode context length that hits qsa_dense_decode_ok=False and
+        qsa_max_blocks=target_qsa_blocks (accounting for spec_k and lookahead tokens)."""
+        if self.max_model_len <= self._qwen4_indexer_budget:
+            return None
+        block_size = self.attn_block_size
+        spec_k = (int(self.speculative_config.num_speculative_tokens)
+                  if (self.speculative_config is not None and self.speculative_config.num_speculative_tokens)
+                  else 0)
+        min_eff_len = max(self._qwen4_indexer_budget + 1, (target_qsa_blocks // 2) * block_size + 1)
+        if min_eff_len > self.max_model_len:
+            return None
+        target_eff_len = min(target_qsa_blocks * block_size, self.max_model_len)
+        ctx_tokens = max(min_eff_len, target_eff_len) - decode_num_tokens - spec_k
+        lookahead = int(getattr(self.vllm_config, "num_lookahead_tokens", 0) or 0)
+        max_ctx = self.max_model_len - max(decode_num_tokens, lookahead, 1)
+        ctx_tokens = min(ctx_tokens, max_ctx)
+        if ctx_tokens < 1:
+            return None
+        eff_len = min(ctx_tokens + decode_num_tokens + spec_k, self.max_model_len)
+        if eff_len <= self._qwen4_indexer_budget:
+            return None
+        raw_blks = max(1, (eff_len + block_size - 1) // block_size)
+        actual_qsa_blks = max(16, 1 << (raw_blks - 1).bit_length())
+        if actual_qsa_blks != target_qsa_blocks:
+            return None
+        return ctx_tokens
+
     def _spec_warmup_ctx_tokens(self, rows: int, num_blocks: int) -> int:
         """Context length of the dummy requests of a spec decode warmup step that lands in the (rows,
         num_blocks) bucket: the verify rows' block lists (one per row, non-contiguous count) add up to at most
@@ -9004,7 +9049,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             # initialize_kv_cache aligns attn page size to mamba page size,
             # causing warmup to record wrong num_blocks otherwise.
             decode_block_size = self.attn_block_size
-            if self.use_contiguous_pa:
+            if self.use_contiguous_pa and not (self.is_qwen4_exp and decode_ctx_tokens is not None):
                 # For sliding window models, each dummy sequence needs at least
                 # sliding_block_size blocks to properly warmup the window_block_list
                 # bucket sizes. With force_non_contiguous=True, the bucket is based
@@ -9408,8 +9453,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             audio_tokens = self.mm_budget.mm_max_toks_per_item.get("audio") or 0
             if audio_tokens:
                 torch._dynamo.config.cache_size_limit = max(96, torch._dynamo.config.cache_size_limit)
+                if hasattr(torch._dynamo.config, "recompile_limit"):
+                    torch._dynamo.config.recompile_limit = max(96, torch._dynamo.config.recompile_limit)
                 torch._dynamo.config.accumulated_cache_size_limit = max(
                     768, torch._dynamo.config.accumulated_cache_size_limit)
+                if hasattr(torch._dynamo.config, "accumulated_recompile_limit"):
+                    torch._dynamo.config.accumulated_recompile_limit = max(
+                        768, torch._dynamo.config.accumulated_recompile_limit)
                 num_audio = warmup_audio_encoder(audio_tokens)
                 logger.info("Warmed up %d audio-encoder buckets (up to %d tokens)", num_audio, audio_tokens)
         if warmup_vision_tower is not None and self.mm_budget is not None:
@@ -9730,16 +9780,27 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             max_code_visits = getattr(getattr(self.get_model(), "model", None), "_hpu_max_code_visits", 1)
             if self.compile_config.regional_compilation and max_code_visits > 1:
                 multiplier = max(multiplier, max_code_visits + 5)
+            qsa_sparse_variants = 0
+            if self.is_qwen4_exp:
+                decode_bs_buckets = {bs for bs, _, _ in self.bucketing_manager.decode_buckets}
+                # Reserve headroom for Qwen4's 7 sparse qsa_max_blocks buckets (32..2048) + dense per batch bucket.
+                qsa_sparse_variants = 8 * len(decode_bs_buckets)
             cache_size_limit = max(
                 512 if max_code_visits > 1 else 256,
                 1 + multiplier * (len(self.bucketing_manager.prompt_buckets) +
-                                  len(self.bucketing_manager.decode_buckets) + dsa_variants),
+                                  len(self.bucketing_manager.decode_buckets) + dsa_variants + qsa_sparse_variants),
             )
             torch._dynamo.config.cache_size_limit = max(cache_size_limit, torch._dynamo.config.cache_size_limit)
+            if hasattr(torch._dynamo.config, "recompile_limit"):
+                torch._dynamo.config.recompile_limit = max(cache_size_limit, torch._dynamo.config.recompile_limit)
             # Multiply by 8 to follow the original default ratio between
             # the cache_size_limit and accumulated_cache_size_limit
-            torch._dynamo.config.accumulated_cache_size_limit = max(cache_size_limit * 8,
-                                                                    torch._dynamo.config.accumulated_cache_size_limit)
+            accumulated_limit = cache_size_limit * 8
+            torch._dynamo.config.accumulated_cache_size_limit = max(
+                accumulated_limit, torch._dynamo.config.accumulated_cache_size_limit)
+            if hasattr(torch._dynamo.config, "accumulated_recompile_limit"):
+                torch._dynamo.config.accumulated_recompile_limit = max(
+                    accumulated_limit, torch._dynamo.config.accumulated_recompile_limit)
 
         if self.skip_warmup:
             logger.info("Skipping warmup...")
@@ -9827,6 +9888,33 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     mem_post_decode, decode_batch_seq, decode_captured_all = \
                       self.warmup_graphs(decode_buckets, False, kv_caches)
                     self.log_graph_warmup_summary(decode_buckets, False, mem_post_decode)
+                    if self.is_qwen4_exp and os.environ.get("VLLM_HPU_QWEN4_WARM_ALL_SPARSE_BUCKETS", "0") == "1":
+                        use_compact_spec = (
+                            not self._mamba_spec_decode
+                            and self._gdn_rows_per_req > 1
+                            and (bool(self._compact_gdn_group_ids)
+                                 or (self.speculative_config is not None and self.speculative_config.use_dflash()))
+                        )
+                        sparse_decode_num_tokens = self._gdn_rows_per_req if use_compact_spec else 1
+                        warmed_qsa_buckets: list[int] = []
+                        for target_qsa_blks in (32, 64, 128, 256, 512, 1024, 2048):
+                            sparse_ctx = self._qwen4_sparse_warmup_ctx_tokens(
+                                target_qsa_blks, sparse_decode_num_tokens)
+                            if sparse_ctx is None:
+                                continue
+                            self._prepare_dummy_scenario(
+                                None,
+                                (1, 1, target_qsa_blks * sparse_decode_num_tokens),
+                                decode_ctx_tokens=sparse_ctx,
+                                decode_num_tokens=sparse_decode_num_tokens,
+                            )
+                            warmed_qsa_buckets.append(target_qsa_blks)
+                        if warmed_qsa_buckets:
+                            logger.info(
+                                "Warmed Qwen4 sparse QSA decode buckets (bs=1, tokens=%d): qsa_max_blocks=%s",
+                                sparse_decode_num_tokens,
+                                warmed_qsa_buckets,
+                            )
 
         if can_use_compile_only_mode:
             self._validation_warmup(kv_caches, compile_only_mode_context)

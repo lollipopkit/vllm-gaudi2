@@ -35,6 +35,8 @@ extern unsigned char _binary___qwen4_moe_softmax_topk_gaudi2_o_start;
 extern unsigned char _binary___qwen4_moe_softmax_topk_gaudi2_o_end;
 extern unsigned char _binary___qwen4_moe_softmax_topk_f32_gaudi2_o_start;
 extern unsigned char _binary___qwen4_moe_softmax_topk_f32_gaudi2_o_end;
+extern unsigned char _binary___qwen4_qsa_indexer_prep_gaudi2_o_start;
+extern unsigned char _binary___qwen4_qsa_indexer_prep_gaudi2_o_end;
 
 using inkling2_glue::CopyElf;
 using inkling2_glue::Is;
@@ -906,4 +908,87 @@ tpc_lib_api::GlueCodeReturn GdnPrepVerifyGaudi2::GetGcDefinitions(
 
     return CopyElf(out_defs, &_binary___gdn_prep_verify_gaudi2_o_start,
                    &_binary___gdn_prep_verify_gaudi2_o_end);
+}
+
+// ============================================================================
+// Qwen4QsaIndexerPrepGaudi2
+// ============================================================================
+
+tpc_lib_api::GlueCodeReturn Qwen4QsaIndexerPrepGaudi2::GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME])
+{
+    strcpy(kernelName, kGuid);
+    return tpc_lib_api::GLUE_SUCCESS;
+}
+
+tpc_lib_api::GlueCodeReturn Qwen4QsaIndexerPrepGaudi2::GetGcDefinitions(
+    tpc_lib_api::HabanaKernelParams* in_defs, tpc_lib_api::HabanaKernelInstantiation* out_defs)
+{
+    enum Input { RAW_K = 0, RAW_KEY_RING, SLOT_MAPPING_BT, POS_BT, NORM_WEIGHT, COS_SIN_CACHE, NUM_INPUTS };
+    enum Output { RING_IDX = 0, CC_IDX, POOLED_OUT, NUM_OUTPUTS };
+
+    if (in_defs->inputTensorNr != NUM_INPUTS)
+    {
+        in_defs->inputTensorNr = NUM_INPUTS;
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_COUNT;
+    }
+    if (in_defs->outputTensorNr != NUM_OUTPUTS)
+    {
+        in_defs->outputTensorNr = NUM_OUTPUTS;
+        return tpc_lib_api::GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+    }
+    if (in_defs->nodeParams.nodeParams == nullptr || in_defs->nodeParams.nodeParamsSize < sizeof(Params))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const auto* params = static_cast<const Params*>(in_defs->nodeParams.nodeParams);
+    const uint64_t T = in_defs->inputTensors[RAW_K].geometry.maxSizes[1];
+    const uint64_t B = in_defs->inputTensors[RAW_K].geometry.maxSizes[2];
+    const uint64_t totalBlocks = in_defs->inputTensors[RAW_KEY_RING].geometry.maxSizes[2];
+    const uint64_t maxPos = in_defs->inputTensors[COS_SIN_CACHE].geometry.maxSizes[1];
+
+    if (B == 0 || T == 0 || T > 4 || totalBlocks < 2 || maxPos == 0 || !IsPosFinite(params->eps) ||
+        params->attnBlockSize <= 0 || (params->attnBlockSize % 8) != 0 || params->padSlotStart < 0 ||
+        static_cast<uint64_t>(params->padSlotStart) > totalBlocks * static_cast<uint64_t>(params->attnBlockSize))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const uint64_t rawKSz[] = {kHeadDim, T, B};
+    const uint64_t ringSz[] = {kHeadDim, kRingCap, totalBlocks};
+    const uint64_t btSz[] = {T, B};
+    const uint64_t nwSz[] = {kHeadDim};
+    const uint64_t csSz[] = {kRotaryDim, maxPos};
+    const uint64_t ringIdxSz[] = {B * T};
+    const uint64_t ccIdxSz[] = {B};
+    const uint64_t pooledSz[] = {kHeadDim, B};
+
+    if (!Is(in_defs->inputTensors[RAW_K], tpc_lib_api::DATA_BF16, 3, rawKSz) ||
+        !Is(in_defs->inputTensors[RAW_KEY_RING], tpc_lib_api::DATA_BF16, 3, ringSz) ||
+        !Is(in_defs->inputTensors[SLOT_MAPPING_BT], tpc_lib_api::DATA_I32, 2, btSz) ||
+        !Is(in_defs->inputTensors[POS_BT], tpc_lib_api::DATA_I32, 2, btSz) ||
+        !Is(in_defs->inputTensors[NORM_WEIGHT], tpc_lib_api::DATA_BF16, 1, nwSz) ||
+        !Is(in_defs->inputTensors[COS_SIN_CACHE], tpc_lib_api::DATA_BF16, 2, csSz) ||
+        !Is(in_defs->outputTensors[RING_IDX], tpc_lib_api::DATA_I32, 1, ringIdxSz) ||
+        !Is(in_defs->outputTensors[CC_IDX], tpc_lib_api::DATA_I32, 1, ccIdxSz) ||
+        !Is(in_defs->outputTensors[POOLED_OUT], tpc_lib_api::DATA_BF16, 2, pooledSz))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    out_defs->indexSpaceRank = 1;
+    out_defs->indexSpaceGeometry[0] = B;
+
+    for (unsigned i = 0; i < NUM_INPUTS; i++)
+        out_defs->inputTensorAccessPattern[i].allRequired = true;
+
+    Map(out_defs->outputTensorAccessPattern[RING_IDX].mapping[0], 0, static_cast<float>(T), 0,
+        static_cast<float>(T - 1));
+    Map(out_defs->outputTensorAccessPattern[CC_IDX].mapping[0], 0, 1, 0, 0);
+
+    auto& apOut = out_defs->outputTensorAccessPattern[POOLED_OUT];
+    Map(apOut.mapping[0], 0, 0, 0, kHeadDim - 1);
+    Map(apOut.mapping[1], 0, 1, 0, 0);
+
+    out_defs->kernel.paramsNr = 3;
+    memcpy(&out_defs->kernel.scalarParams[0], &params->eps, sizeof(float));
+    out_defs->kernel.scalarParams[1] = params->attnBlockSize;
+    out_defs->kernel.scalarParams[2] = params->padSlotStart;
+
+    return CopyElf(out_defs, &_binary___qwen4_qsa_indexer_prep_gaudi2_o_start,
+                   &_binary___qwen4_qsa_indexer_prep_gaudi2_o_end);
 }
