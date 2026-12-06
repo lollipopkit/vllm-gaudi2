@@ -32,7 +32,11 @@ black-box op is NOT expected; correctness is assessed via an FP8-ULP bar.
 """
 from __future__ import annotations
 
+import os
+
 import torch
+
+_TPC_MOE_MAX_DRAWS = max(128, min(1024, int(os.environ.get("VLLM_HPU_TPC_MOE_MAX_DRAWS", "1024"))))
 
 
 def _dynamic_quant(data: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -241,7 +245,7 @@ def _tpc_swiglu_fp8_moe_chunk(
     prequant_f8: torch.Tensor | None = None,
     prequant_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Zero-copy indirect FP8 SwiGLU MoE via Gaudi2 TPC kernels for M <= 16."""
+    """Zero-copy indirect FP8 SwiGLU MoE via Gaudi2 TPC kernels for M * topk <= _TPC_MOE_MAX_DRAWS."""
     from vllm_gaudi.models.inkling2.hpu.tpc_ops import has_tpc_moe_grouped
 
     num_experts, inter, hidden = layer._tpc_moe_meta
@@ -274,7 +278,7 @@ def _tpc_swiglu_fp8_moe_chunk(
     x_q_i32 = x_fp8.contiguous().view(torch.int32)
     x_sc_1d = x_sc.reshape(-1).float().contiguous()
 
-    if m >= 2 and m * topk <= 128 and has_tpc_moe_grouped():
+    if m >= 2 and m * topk <= _TPC_MOE_MAX_DRAWS and has_tpc_moe_grouped():
         group_meta, group_count = torch.ops.custom_op.inkling2_moe_group_experts(
             local_ids, num_experts, n_groups, hidden // 256
         )
@@ -328,10 +332,10 @@ def tpc_swiglu_fp8_moe(
     prequant_f8: torch.Tensor | None = None,
     prequant_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Zero-copy indirect FP8 SwiGLU MoE for arbitrary token count (chunks M > 16)."""
+    """Zero-copy indirect FP8 SwiGLU MoE for arbitrary token count (chunks M * topk > _TPC_MOE_MAX_DRAWS)."""
     tokens = x.shape[0]
     topk = topk_ids.shape[-1]
-    max_chunk = max(1, 128 // topk)
+    max_chunk = max(1, _TPC_MOE_MAX_DRAWS // topk)
     if tokens <= max_chunk:
         return _tpc_swiglu_fp8_moe_chunk(
             layer,

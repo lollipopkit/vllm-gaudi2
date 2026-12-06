@@ -1036,6 +1036,108 @@ def _fused_async_spec_gdn_prep_impl(
     )
 
 
+def _fused_async_spec_steady_prep_impl(
+    meta_i32: torch.Tensor,
+    prev_num_valid_src: torch.Tensor,
+    prev_token_ids: torch.Tensor,
+    drafts: torch.Tensor,
+    store_indices: torch.Tensor,
+    target_logits_indices_plus1: torch.Tensor,
+    block_table_dev: torch.Tensor,
+    pad_slots_dev: torch.Tensor,
+    block_ends_base: torch.Tensor,
+    block_groups_base: torch.Tensor,
+    num_decodes: int,
+    num_tokens: int,
+    block_size: int,
+    gdn_rows_per_req: int,
+    uses_mrope: bool,
+    slot_dtype: torch.dtype,
+    usage_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+           torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-H2D steady-state fused device prep for compact-GDN async speculative decode (pure int32)."""
+    batch_size = meta_i32.shape[1]
+    device = meta_i32.device
+    prev_rows = meta_i32[0]
+    prev_num_drafts = meta_i32[1]
+    host_num_valid = meta_i32[2]
+    num_tokens_per_req = meta_i32[3]
+    total_seq_lens = meta_i32[4]
+    context_lens = meta_i32[5]
+
+    in_prev = (prev_rows >= 0).to(torch.int32)
+    safe_rows = prev_rows.clamp(min=0, max=prev_num_valid_src.shape[0] - 1)
+    prev_nv = prev_num_valid_src.index_select(0, safe_rows)
+    delta = in_prev * (prev_num_drafts + 1 - prev_nv)
+    is_zero_drafts = (prev_num_drafts == 0).to(torch.int32)
+    gdn_prev_resume = is_zero_drafts * gdn_rows_per_req + (1 - is_zero_drafts) * prev_nv
+    resume_valid = in_prev * gdn_prev_resume + (1 - in_prev) * host_num_valid
+
+    seq_idx = torch.arange(batch_size, dtype=torch.int32, device=device)
+    is_real_seq = (seq_idx < num_decodes).to(torch.int32)
+    col_idx = torch.arange(num_tokens, dtype=torch.int32, device=device).view(1, num_tokens)
+    unshifted_pos = is_real_seq.view(batch_size, 1) * (context_lens.view(batch_size, 1) + col_idx)
+    shifted_pos = (unshifted_pos - delta.view(batch_size, 1)).clamp(min=0)
+    if uses_mrope:
+        positions_out = shifted_pos.reshape(1, batch_size * num_tokens).expand(3, -1).contiguous()
+    else:
+        positions_out = shifted_pos.reshape(batch_size * num_tokens, 1)
+
+    max_cols = block_table_dev.shape[1]
+    blk_idx_i32 = (shifted_pos // block_size).clamp(min=0, max=max_cols - 1)
+    blk_id = block_table_dev.gather(1, blk_idx_i32.to(torch.long)).to(torch.int32)
+    blk_off = shifted_pos - blk_idx_i32 * block_size
+    real_slot_flat = (blk_id * block_size + blk_off).reshape(batch_size * num_tokens)
+    is_real_row = is_real_seq.view(batch_size, 1).expand(batch_size, num_tokens).reshape(batch_size * num_tokens)
+    slot_i32 = is_real_row * real_slot_flat + (1 - is_real_row) * pad_slots_dev
+    slot_mapping_out = slot_i32.view(batch_size * num_tokens, 1).to(slot_dtype)
+
+    # PA block_ends_base is anchored to the unshifted sequence block count; subtract delta_rows from unshifted usage.
+    unshifted_off = unshifted_pos - (unshifted_pos // block_size) * block_size
+    last_block_usage = is_real_row * (unshifted_off.reshape(batch_size * num_tokens) + 1)
+    delta_rows = delta.view(batch_size, 1).expand(batch_size, num_tokens).reshape(batch_size * num_tokens)
+    row_net = last_block_usage - delta_rows
+    safe_groups = block_groups_base.clamp(min=0, max=row_net.shape[0] - 1)
+    shifted_pa = block_ends_base + row_net.index_select(0, safe_groups)
+    is_valid_blk = block_groups_base >= 0
+    valid_blk_i32 = is_valid_blk.to(torch.int32)
+    block_usage_out = (valid_blk_i32 * (shifted_pa.clamp(min=1, max=block_size) - 1) + 1).to(usage_dtype)
+    keep_blk_i32 = (is_valid_blk & (shifted_pa > 0)).to(torch.int32)
+    block_groups_out = keep_blk_i32 * (block_groups_base + 1) - 1
+
+    safe_tok_rows = prev_rows.clamp(min=0, max=prev_token_ids.shape[0] - 1)
+    last_col = (prev_num_valid_src - 1).clamp(min=0, max=prev_token_ids.shape[1] - 1).to(torch.long).view(-1, 1)
+    last_valid = prev_token_ids.gather(1, last_col).view(-1).to(torch.int32)
+    col0 = (in_prev * last_valid.index_select(0, safe_tok_rows)).unsqueeze(1)
+    safe_draft_rows = prev_rows.clamp(min=0, max=drafts.shape[0] - 1)
+    draft_cols = drafts.index_select(0, safe_draft_rows)[:, :num_tokens - 1].to(torch.int32)
+    k_idx = torch.arange(1, num_tokens, dtype=torch.int32, device=device).view(1, -1)
+    use_draft = ((prev_rows >= 0).view(-1, 1) & (k_idx < num_tokens_per_req.view(-1, 1))).to(torch.int32)
+    rest = use_draft * draft_cols
+    token_ids_out = torch.cat([col0, rest], dim=1).reshape(batch_size * num_tokens, 1)
+    draft_token_ids = token_ids_out.index_select(0, target_logits_indices_plus1)
+
+    valid_store = (store_indices >= 0).to(store_indices.dtype)
+    load_offset = (resume_valid - 1).clamp(min=0).to(store_indices.dtype).view(1, -1)
+    load_indices_out = store_indices + load_offset * valid_store
+
+    decode_total_seq_lens_out = (total_seq_lens - delta.to(total_seq_lens.dtype)).clamp(min=0)
+
+    return (
+        delta,
+        resume_valid,
+        positions_out,
+        slot_mapping_out,
+        token_ids_out,
+        draft_token_ids,
+        load_indices_out,
+        decode_total_seq_lens_out,
+        block_usage_out,
+        block_groups_out,
+    )
+
+
 def _fast_greedy_rejection_sample_impl(
     logits: torch.Tensor,
     draft_token_ids: torch.Tensor,
@@ -2830,6 +2932,78 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         with guard_ctx:
             out = fn(meta_t, prev_nv_src, prev_token_ids, drafts, host_token_ids, positions_in, slot_variants,
                      store_indices, target_logits_indices_plus1)
+        if not skip_now:
+            self._warmed_async_spec_prep_keys.add(key)
+        return out
+
+    def _run_fused_async_spec_steady_prep(
+        self,
+        meta_t: torch.Tensor,
+        prev_nv_src: torch.Tensor,
+        prev_token_ids: torch.Tensor,
+        drafts: torch.Tensor,
+        store_indices: torch.Tensor,
+        target_logits_indices_plus1: torch.Tensor,
+        block_table_dev: torch.Tensor,
+        pad_slots_dev: torch.Tensor,
+        block_ends_base: torch.Tensor,
+        block_groups_base: torch.Tensor,
+        num_decodes: int,
+        num_tokens: int,
+        block_size: int,
+        slot_dtype: torch.dtype,
+    ):
+        gdn_rows_per_req = self._gdn_rows_per_req
+        uses_mrope = bool(self.uses_mrope)
+        usage_dtype = self.model_config.dtype
+        if not self._can_compile_prep_graph() or meta_t.device.type != "hpu":
+            return _fused_async_spec_steady_prep_impl(
+                meta_t, prev_nv_src, prev_token_ids, drafts, store_indices, target_logits_indices_plus1,
+                block_table_dev, pad_slots_dev, block_ends_base, block_groups_base,
+                num_decodes, num_tokens, block_size, gdn_rows_per_req, uses_mrope, slot_dtype, usage_dtype)
+        key = (
+            "steady",
+            num_decodes,
+            int(meta_t.shape[1]),
+            num_tokens,
+            tuple(prev_nv_src.shape),
+            tuple(prev_token_ids.shape),
+            prev_token_ids.dtype,
+            tuple(drafts.shape),
+            drafts.dtype,
+            tuple(store_indices.shape),
+            store_indices.dtype,
+            tuple(target_logits_indices_plus1.shape),
+            target_logits_indices_plus1.dtype,
+            tuple(block_table_dev.shape),
+            tuple(pad_slots_dev.shape),
+            tuple(block_ends_base.shape),
+            tuple(block_groups_base.shape),
+            block_size,
+            gdn_rows_per_req,
+            uses_mrope,
+            slot_dtype,
+            usage_dtype,
+        )
+        fn = self._async_spec_prep_graphs.get(key)
+        if fn is None:
+            fn = torch.compile(
+                lambda m, pnv, pt, dr, si, tli, bt, ps, beb, bgb,
+                _nd=num_decodes, _nt=num_tokens, _bs=block_size, _g=gdn_rows_per_req,
+                _mr=uses_mrope, _sd=slot_dtype, _ud=usage_dtype:
+                _fused_async_spec_steady_prep_impl(
+                    m, pnv, pt, dr, si, tli, bt, ps, beb, bgb,
+                    _nd, _nt, _bs, _g, _mr, _sd, _ud),
+                backend="hpu_backend",
+                dynamic=False,
+            )
+            self._async_spec_prep_graphs[key] = fn
+        skip_now = key in self._warmed_async_spec_prep_keys
+        guard_ctx = (torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+                     if skip_now else contextlib.nullcontext())
+        with guard_ctx:
+            out = fn(meta_t, prev_nv_src, prev_token_ids, drafts, store_indices, target_logits_indices_plus1,
+                     block_table_dev, pad_slots_dev, block_ends_base, block_groups_base)
         if not skip_now:
             self._warmed_async_spec_prep_keys.add(key)
         return out
@@ -4890,7 +5064,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                   num_scheduled_tokens,
                                   context_lens,
                                   block_table_cpu_tensor,
-                                  scheduler_output=None) -> DecodeInputData:
+                                  scheduler_output=None,
+                                  skip_cpu_token_pos: bool = False) -> DecodeInputData:
 
         decode_block_size = self.attn_block_size
 
@@ -4939,6 +5114,189 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         pa_cache_hit = bool(pa_cache_key is not None and self._decode_pa_cache_key == pa_cache_key
                             and self._decode_pa_cache is not None)
 
+        use_spec_decode = (scheduler_output is not None and len(scheduler_output.scheduled_spec_decode_tokens) > 0)
+        async_spec_shift = self._async_spec_shift_active(scheduler_output)
+        self._async_spec_delta = None
+        fast_async_spec_prep = os.environ.get("VLLM_HPU_FAST_ASYNC_SPEC_PREP", "1") != "0"
+        pa_cache_steady = self._decode_pa_cache if pa_cache_hit else None
+        uniform_tokens = (num_tokens > 1 and num_decodes > 0
+                          and all(t == num_tokens for t in num_tokens_per_req[:num_decodes]))
+        use_steady_async_spec_prep = (
+            fast_async_spec_prep
+            and pa_cache_steady is not None
+            and pa_cache_steady.get('block_ends_base_device') is not None
+            and pa_cache_steady.get('block_table_dev') is not None
+            and pa_cache_steady.get('pad_slots_dev') is not None
+            and pa_cache_steady['block_table_dev'].shape[0] == padded_batch_size
+            and pa_cache_steady['pad_slots_dev'].shape[0] == padded_batch_size * num_tokens
+            and not self.interleaved_sliding_window
+            and async_spec_shift
+            and uniform_tokens
+            and use_spec_decode
+            and self.num_mamba_like_layers > 0
+            and self._use_compact_gdn_spec()
+            and not self.use_prefix_caching
+            and not self._mamba_spec_decode
+            and not self.use_async_spec
+            and self._async_spec_prev_num_drafts is not None
+            and self._async_spec_prev_num_valid is not None
+            and self._async_spec_prev_num_valid.shape[0] > 0
+            and self.input_batch.prev_sampled_token_ids is not None
+            and self.input_batch.prev_sampled_token_ids.shape[0] > 0
+            and self.input_batch.prev_sampled_token_ids.shape[1] > 0
+            and self._async_spec_draft_token_ids is not None
+            and self._async_spec_draft_token_ids.shape[0] > 0
+            and self._async_spec_draft_token_ids.shape[1] >= num_tokens - 1
+            and not self.input_batch.prev_sampled_token_ids_invalid_indices
+        )
+        steady_prev_rows: list[int] = []
+        steady_req_ids_dec: list[str] = []
+        if use_steady_async_spec_prep:
+            prev_req_id_to_index = self.input_batch.prev_req_id_to_index or {}
+            steady_req_ids_dec = self.input_batch.req_ids[:num_decodes]
+            steady_prev_rows = [prev_req_id_to_index.get(rid, -1) for rid in steady_req_ids_dec]
+            if not all(r >= 0 for r in steady_prev_rows):
+                use_steady_async_spec_prep = False
+
+        if use_steady_async_spec_prep:
+            assert pa_cache_steady is not None
+            assert self._async_spec_prev_num_drafts is not None and self._async_spec_prev_num_valid is not None
+            assert self.input_batch.prev_sampled_token_ids is not None and self._async_spec_draft_token_ids is not None
+            assert self._PAD_SLOT_ID + decode_block_size < 2**31
+
+            gdn_store_key = ((decode_req_ids_tuple, padded_batch_size, "gdn_spec_store")
+                             if scheduler_output is not None and not self.warmup_mode and not defrag_active else None)
+            store_indices_tensor = (self._decode_mamba_state_cache.get(gdn_store_key)
+                                    if gdn_store_key is not None and not self.batch_changed else None)
+            if store_indices_tensor is None:
+                req_indices_gdn = list(range(num_decodes))
+                zeros_gdn = [0] * num_decodes
+                store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices_gdn,
+                                                                        zeros_gdn,
+                                                                        padded_batch_size,
+                                                                        gdn_rows=zeros_gdn)
+                store_indices_tensor = async_h2d_copy(store_state_indices_cpu, device=self.device)
+                if gdn_store_key is not None:
+                    self._decode_mamba_state_cache[gdn_store_key] = store_indices_tensor
+
+            spec_static = self._get_spec_decode_static_buffers(scheduler_output, padded_batch_size, num_tokens)
+            (num_draft_tokens_list, cu_num_draft_tokens, cu_num_sampled_tokens, logits_indices_cpu,
+             logits_indices_device, target_logits_indices_device, target_logits_indices_plus1_device,
+             bonus_logits_indices_device) = spec_static
+
+            prev_num_drafts = [int(self._async_spec_prev_num_drafts[r]) for r in steady_prev_rows]
+            host_num_valid = [self._gdn_num_accepted.get(rid, self._gdn_rows_per_req) for rid in steady_req_ids_dec]
+            pad_b = padded_batch_size - num_decodes
+            total_seq_lens_list = total_seq_lens_per_req.tolist() + [0] * pad_b
+            context_lens_list = np.asarray(context_lens[:num_decodes], dtype=np.int32).tolist() + [0] * pad_b
+            meta_t = async_h2d_copy(
+                torch.tensor(
+                    [
+                        steady_prev_rows + [-1] * pad_b,
+                        prev_num_drafts + [0] * pad_b,
+                        host_num_valid + [1] * pad_b,
+                        num_tokens_per_req,
+                        total_seq_lens_list,
+                        context_lens_list,
+                    ],
+                    dtype=torch.int32,
+                ),
+                device=self.device,
+            )
+            (
+                delta,
+                resume_valid_prev,
+                positions_device,
+                slot_mapping_device,
+                token_ids_device,
+                fused_draft_token_ids,
+                load_indices_tensor,
+                decode_total_seq_lens_tensor,
+                block_usage_device,
+                block_groups_device,
+            ) = self._run_fused_async_spec_steady_prep(
+                meta_t,
+                self._async_spec_prev_num_valid,
+                self.input_batch.prev_sampled_token_ids,
+                self._async_spec_draft_token_ids,
+                store_indices_tensor,
+                target_logits_indices_plus1_device,
+                pa_cache_steady['block_table_dev'],
+                pa_cache_steady['pad_slots_dev'],
+                pa_cache_steady['block_ends_base_device'],
+                pa_cache_steady['block_groups_device'],
+                num_decodes,
+                num_tokens,
+                decode_block_size,
+                slot_mapping_dtype(),
+            )
+            self._async_spec_delta = delta
+
+            seq_key = (num_decodes, padded_batch_size, num_tokens, tuple(num_tokens_per_req[:num_decodes]), False)
+            cached_seq = self._decode_mamba_seq_cache.get(seq_key)
+            if cached_seq is None:
+                seq_lens_req_cpu = torch.tensor(num_tokens_per_req,
+                                                dtype=torch.int32,
+                                                device='cpu',
+                                                pin_memory=self.pin_memory)
+                query_start_loc_p_cpu = torch.zeros(len(seq_lens_req_cpu) + 1,
+                                                    dtype=torch.int32,
+                                                    device='cpu',
+                                                    pin_memory=self.pin_memory)
+                query_start_loc_p_cpu[1:] = torch.cumsum(seq_lens_req_cpu, dim=0)
+                seq_lens_cpu = torch.ones(padded_batch_size * num_tokens, dtype=torch.int32)
+                seq_lens_tensor = async_h2d_copy(seq_lens_cpu, device=self.device)
+                query_start_loc_p = async_h2d_copy(query_start_loc_p_cpu, dtype=torch.int32)
+                self._decode_mamba_seq_cache[seq_key] = (seq_lens_tensor, query_start_loc_p)
+            else:
+                seq_lens_tensor, query_start_loc_p = cached_seq
+
+            spec_decode_metadata = SpecDecodeMetadata(
+                draft_token_ids=fused_draft_token_ids,
+                num_draft_tokens=num_draft_tokens_list,
+                cu_num_draft_tokens=cu_num_draft_tokens,
+                cu_num_sampled_tokens=cu_num_sampled_tokens,
+                target_logits_indices=target_logits_indices_device,
+                bonus_logits_indices=bonus_logits_indices_device,
+                logits_indices=logits_indices_cpu,
+            )
+            attn_metadata = HPUAttentionMetadataV1.make_decode_metadata(
+                block_list=pa_cache_steady['block_list_device'],
+                block_usage=block_usage_device,
+                block_groups=block_groups_device,
+                input_positions=None,
+                slot_mapping=slot_mapping_device,
+                block_size=decode_block_size,
+                window_block_list=None,
+                window_block_usage=None,
+                window_block_groups=None,
+                chunked_block_list=None,
+                chunked_block_usage=None,
+                chunked_block_groups=None,
+                load_indices_tensor=load_indices_tensor,
+                store_indices_tensor=store_indices_tensor,
+                seq_lens_tensor=seq_lens_tensor,
+                query_start_loc=query_start_loc_p,
+                indexer_block_index=None,
+                direct_gdn_state=False,
+                gdn_num_accepted=resume_valid_prev,
+                block_logical_idx=pa_cache_steady.get('block_logical_idx_device'),
+                mamba_spec_load_indices=None,
+                mamba_spec_store_indices=None,
+                mamba_spec_conv_offsets=None,
+                decode_total_seq_lens_tensor=decode_total_seq_lens_tensor,
+                qsa_dense_decode_ok=(
+                    (int(total_seq_lens_per_req.max()) if total_seq_lens_per_req.size else 0)
+                    <= int(getattr(self.model_config.hf_text_config, "index_topk", 2048))
+                ),
+            )
+            return DecodeInputData(num_decodes=num_decodes,
+                                   token_ids=token_ids_device,
+                                   position_ids=positions_device,
+                                   logits_indices=logits_indices_device,
+                                   attn_metadata=attn_metadata,
+                                   spec_decode_metadata=spec_decode_metadata)
+
         block_tables_list = []
         if not pa_cache_hit:
             block_table_np = block_table_cpu_tensor.numpy()  # numpy rows: a torch getitem per request is slow
@@ -4970,6 +5328,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         positions = torch.zeros((padded_batch_size, num_tokens), dtype=torch.int32)
         if num_tokens == 1:
             positions[:num_decodes, 0] = self.positions_cpu[:num_decodes]
+            padded_index = positions
+            index = positions[:num_decodes]
+        elif skip_cpu_token_pos:
+            base_pos = torch.from_numpy(np.asarray(context_lens[:num_decodes], dtype=np.int32))
+            positions[:num_decodes] = base_pos[:, None] + torch.arange(num_tokens, dtype=torch.int32)[None, :]
             padded_index = positions
             index = positions[:num_decodes]
         else:
@@ -5012,6 +5375,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 for idx, rid in enumerate(self.input_batch.req_ids[:num_decodes])))
         if can_fast_async_tokens:
             token_ids = None
+        elif skip_cpu_token_pos:
+            token_ids = torch.zeros((padded_batch_size, num_tokens), dtype=torch.int32)
         else:
             token_ids = torch.zeros((padded_batch_size, num_tokens), dtype=torch.int32)
             if num_tokens == 1:
@@ -5061,15 +5426,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     torch.arange(n_pad_fill, n_pad_fill + num_pad_tokens, dtype=slot_mapping.dtype) % decode_block_size
                 )
 
-        use_spec_decode = (scheduler_output is not None and len(scheduler_output.scheduled_spec_decode_tokens) > 0)
         # Async scheduling with speculative decoding: the positions above count
         # all drafts of the previous step as accepted, while delta of them (per
         # request, on the device, see _async_spec_shift) were rejected. The
         # device moves every token back by its delta: positions and block usage
         # arithmetically, slots by picking the variant built here for it.
-        async_spec_shift = self._async_spec_shift_active(scheduler_output)
-        # This step's delta, for _copy_mamba_spec_boundary_states_async (None: exact counts).
-        self._async_spec_delta = None
         use_fused_async_gdn_prep = (
             async_spec_shift and num_tokens > 1 and use_spec_decode
             and self.num_mamba_like_layers > 0 and self._use_compact_gdn_spec()
@@ -5395,12 +5756,34 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 chunked_block_groups, device=self.device) if self.model_has_chunked_attention else None
 
             if can_save_pa_cache:
+                block_table_dev = None
+                pad_slots_dev = None
+                bt_num_blocks = None
+                if (self.use_async_spec_decode or self.speculative_config is not None) and num_decodes > 0:
+                    bt_max_cols = block_table_cpu_tensor.shape[1]
+                    bt_cpu = torch.full((padded_batch_size, bt_max_cols), self._PAD_BLOCK_ID, dtype=torch.int32)
+                    bt_slice = block_table_cpu_tensor[:num_decodes].to(torch.int32, copy=True)
+                    if defrag_active:
+                        bt_slice.apply_(self._resolve_block)
+                    bt_cpu[:num_decodes] = bt_slice
+                    block_table_dev = async_h2d_copy(bt_cpu, device=self.device)
+                    if self._PAD_SLOT_ID + decode_block_size < 2**31:
+                        pad_slots_cpu = self._PAD_SLOT_ID + (
+                            (torch.arange(padded_batch_size * num_tokens, dtype=torch.int32)
+                             - num_decodes * num_tokens).clamp(min=0) % decode_block_size
+                        )
+                        pad_slots_dev = async_h2d_copy(pad_slots_cpu, device=self.device)
+                    attn_bt = self.input_batch.block_table[self._get_attention_group_id_for_hybrid()]
+                    bt_num_blocks = tuple(int(x) for x in attn_bt.num_blocks_per_row[:num_decodes])
                 self._decode_pa_cache_key = (decode_req_ids_tuple, padded_batch_size, num_tokens, row_num_blocks_key)
                 self._decode_pa_cache = {
                     'block_list_device': block_list_device,
                     'block_groups_device': block_groups_base_device,
                     'block_ends_base_device': block_ends_base_device,
                     'block_logical_idx_device': block_logical_idx_device,
+                    'block_table_dev': block_table_dev,
+                    'pad_slots_dev': pad_slots_dev,
+                    'bt_num_blocks': bt_num_blocks,
                     'usage_recipe': usage_recipe,
                     'window_block_list_device': window_block_list_device,
                     'window_block_groups_device': window_block_groups_device,
@@ -5776,7 +6159,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
     def _prepare_decode_inputs(self,
                                num_decodes,
                                num_scheduled_tokens,
-                               scheduler_output=None) -> tuple[DecodeInputData, Optional[DecodeInputData]]:
+                               scheduler_output=None,
+                               skip_cpu_token_pos: bool = False) -> tuple[DecodeInputData, Optional[DecodeInputData]]:
         # Decodes run as one single padded batch with shape [batch, 1]
         #
         # We need to set _PAD_SLOT_ID for the padding tokens in the
@@ -5791,9 +6175,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 return DecodeInputData(num_decodes=0), dummy_decode_input_data
             return DecodeInputData(num_decodes=0), None
         return self._create_decode_input_data(
-            num_decodes, num_scheduled_tokens, self.input_batch.num_computed_tokens_cpu[:num_decodes],
+            num_decodes,
+            num_scheduled_tokens,
+            self.input_batch.num_computed_tokens_cpu[:num_decodes],
             self.input_batch.block_table[self._get_attention_group_id_for_hybrid()].get_cpu_tensor(),
-            scheduler_output), None
+            scheduler_output,
+            skip_cpu_token_pos=skip_cpu_token_pos), None
 
     def _create_dummy_decode_input_data(self) -> DecodeInputData:
         # create dummy decode input data with batch size 1
@@ -6016,6 +6403,38 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # self.input_ids_cpu and self.positions_cpu
         req_ids = self.input_batch.req_ids
         tokens = [scheduler_output.num_scheduled_tokens[i] for i in req_ids]
+        if (os.environ.get("VLLM_HPU_FAST_ASYNC_SPEC_PREP", "1") != "0"
+                and num_prefills == 0
+                and num_decodes > 0
+                and len(req_ids) == num_decodes
+                and self.use_async_spec_decode
+                and not self.use_async_spec
+                and not warmup
+                and self.speculative_config is not None
+                and self.speculative_config.num_speculative_tokens > 0
+                and self._async_spec_prev_num_drafts is not None
+                and self._async_spec_prev_num_valid is not None
+                and self._async_spec_prev_num_valid.shape[0] > 0
+                and self.input_batch.prev_sampled_token_ids is not None
+                and self.input_batch.prev_sampled_token_ids.shape[0] > 0
+                and self.input_batch.prev_sampled_token_ids.shape[1] > 0
+                and self._async_spec_draft_token_ids is not None
+                and self._async_spec_draft_token_ids.shape[0] > 0
+                and self._async_spec_draft_token_ids.shape[1] >= self.speculative_config.num_speculative_tokens
+                and not self.input_batch.prev_sampled_token_ids_invalid_indices
+                and self.input_batch.prev_req_id_to_index is not None):
+            expected_tokens = 1 + self.speculative_config.num_speculative_tokens
+            if (total_num_scheduled_tokens == num_decodes * expected_tokens
+                    and all(t == expected_tokens for t in tokens)):
+                prev_map = self.input_batch.prev_req_id_to_index
+                if all(prev_map.get(rid, -1) >= 0 for rid in req_ids):
+                    prefill_inputs = ((PrefillInputData(), None) if self.get_dp_padding(0) == 0 else
+                                      self._prepare_prefill_inputs(0, num_decodes, tokens))
+                    return (prefill_inputs,
+                            self._prepare_decode_inputs(num_decodes,
+                                                        tokens,
+                                                        scheduler_output,
+                                                        skip_cpu_token_pos=True))
         num_scheduled_tokens = np.array(tokens, dtype=np.int32)
         req_indices = np.repeat(self.arange_np[:num_reqs], num_scheduled_tokens)
         positions_np = self.positions_np[:total_num_scheduled_tokens]

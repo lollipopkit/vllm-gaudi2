@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 import contextlib
+import gc
 import math
 import habana_frameworks.torch as htorch
 import torch
+from vllm.logger import init_logger
 from vllm_gaudi.utils import async_h2d_copy, is_fake_hpu, slot_mapping_dtype
 from vllm_gaudi.v1.attention.backends.hpu_attn import HPUAttentionMetadataV1
 from vllm_gaudi.v1.worker.kv_block_layout import pad_slot_cycle
@@ -10,6 +12,8 @@ from vllm.model_executor.models.llama_eagle3 import Eagle3LlamaForCausalLM
 from vllm_gaudi.v1._vendored.sample.rejection_sampler import PLACEHOLDER_TOKEN_ID
 from vllm_gaudi.v1._vendored.spec_decode.eagle import EagleProposer
 from vllm_gaudi.v1._vendored.spec_decode.metadata import SpecDecodeMetadata
+
+logger = init_logger(__name__)
 
 
 def _prepare_eagle_indices_impl(sampled_token_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -126,6 +130,81 @@ def _model_positions(positions: torch.Tensor, num_tokens: int, model_runner) -> 
 
 class HpuEagleProposer(EagleProposer):
 
+    def load_model(self, target_model: torch.nn.Module) -> None:
+        super().load_model(target_model)
+        hf_text_config = getattr(getattr(self.vllm_config, "model_config", None), "hf_text_config", None)
+        wants_mtp_share = (
+            not getattr(hf_text_config, "mtp_use_dedicated_embeddings", False)
+            and (getattr(self.model, "shares_target_embed_and_lm_head", False)
+                 or type(self.model).__name__ == "HpuQwen4ExpMTP")
+        )
+        if not wants_mtp_share:
+            return
+
+        target_lm = (target_model.get_language_model()
+                     if hasattr(target_model, "get_language_model")
+                     else getattr(target_model, "language_model", target_model))
+        target_inner = getattr(target_lm, "model", None)
+        draft_inner = getattr(self.model, "model", None)
+        freed_duplicate = False
+
+        if target_inner is not None and draft_inner is not None:
+            target_embed = getattr(target_inner, "embed_tokens", None)
+            draft_embed = getattr(draft_inner, "embed_tokens", None)
+            if target_embed is not None and draft_embed is not target_embed:
+                can_share_embed = draft_embed is None
+                if not can_share_embed:
+                    tw = getattr(target_embed, "weight", None)
+                    dw = getattr(draft_embed, "weight", None)
+                    can_share_embed = (
+                        isinstance(tw, torch.Tensor) and isinstance(dw, torch.Tensor)
+                        and tw.shape == dw.shape
+                        and type(getattr(target_embed, "quant_method", None))
+                        is type(getattr(draft_embed, "quant_method", None))
+                    )
+                if can_share_embed:
+                    if hasattr(draft_inner, "embed_tokens"):
+                        del draft_inner.embed_tokens
+                    draft_inner.embed_tokens = target_embed
+                    if draft_embed is not None:
+                        del draft_embed
+                        freed_duplicate = True
+                    logger.info("Shared target model embed_tokens with %s.", type(self.model).__name__)
+
+        target_lm_head = getattr(target_lm, "lm_head", None)
+        draft_lm_head = getattr(self.model, "lm_head", None)
+        if target_lm_head is not None and draft_lm_head is not target_lm_head:
+            can_share_head = draft_lm_head is None
+            if not can_share_head:
+                tw = getattr(target_lm_head, "weight", None)
+                dw = getattr(draft_lm_head, "weight", None)
+                can_share_head = (
+                    isinstance(tw, torch.Tensor) and isinstance(dw, torch.Tensor)
+                    and tw.shape == dw.shape
+                    and type(getattr(target_lm_head, "quant_method", None))
+                    is type(getattr(draft_lm_head, "quant_method", None))
+                )
+            if can_share_head:
+                if hasattr(self.model, "lm_head"):
+                    del self.model.lm_head
+                self.model.lm_head = target_lm_head
+                if draft_lm_head is not None:
+                    del draft_lm_head
+                    freed_duplicate = True
+                logger.info("Shared target model lm_head with %s.", type(self.model).__name__)
+
+        if getattr(self.model, "shares_target_embed_and_lm_head", False):
+            if getattr(draft_inner, "embed_tokens", None) is None or getattr(self.model, "lm_head", None) is None:
+                raise RuntimeError(
+                    f"{type(self.model).__name__} expected shared embed_tokens/lm_head from target model "
+                    f"{type(target_model).__name__}, but one or both remained None."
+                )
+
+        if freed_duplicate:
+            gc.collect()
+            if hasattr(torch, "hpu") and hasattr(torch.hpu, "empty_cache"):
+                torch.hpu.empty_cache()
+
     def propose(
         self,
         # [virtual_batch_size, seq_len]
@@ -155,6 +234,8 @@ class HpuEagleProposer(EagleProposer):
         inner_model = getattr(self.model, "model", self.model)
         use_fused_k1 = (self.num_speculative_tokens == 1 and last_token_indices.numel() > 0
                         and getattr(inner_model, "supports_fused_k1_argmax", False))
+        use_fused_step_next = (self.num_speculative_tokens >= 2 and last_token_indices.numel() > 0
+                               and getattr(inner_model, "supports_fused_step_with_next", False))
         model_kwargs = {
             "input_ids": target_token_ids,
             "positions": _model_positions(target_positions, target_token_ids.numel(), model_runner),
@@ -164,62 +245,75 @@ class HpuEagleProposer(EagleProposer):
         }
         if use_fused_k1:
             model_kwargs["last_token_indices"] = last_token_indices
+        elif use_fused_step_next:
+            model_kwargs["last_token_indices"] = last_token_indices
+            model_kwargs["return_next_step_state"] = True
         ret_hidden_states = self.model(**model_kwargs)
         if (use_fused_k1 and isinstance(ret_hidden_states, torch.Tensor) and ret_hidden_states.dim() == 1
                 and ret_hidden_states.dtype in (torch.int32, torch.int64)):
             return ret_hidden_states.view(-1, 1)
 
-        # All MTP related method names are now unified to "mtp".
-        # Multi-stream HC MTP models (e.g. Qwen4ExpMTP) return a
-        # (sample_hidden_states, multi_hidden) tuple where the second stream
-        # feeds subsequent draft steps.
-        mtp_returns_tuple = isinstance(ret_hidden_states, tuple)
-        if self.method == "mtp" and not mtp_returns_tuple:
-            last_hidden_states = ret_hidden_states
-            hidden_states = last_hidden_states
-        else:
-            last_hidden_states, hidden_states = ret_hidden_states
-        if last_hidden_states.dim() != 2:
-            last_hidden_states = last_hidden_states.view(-1, last_hidden_states.shape[-1])
+        used_fused_step_next = (
+            use_fused_step_next and isinstance(ret_hidden_states, tuple) and len(ret_hidden_states) == 3
+        )
         select_and_argmax = getattr(self.model, "select_and_argmax", None)
         if select_and_argmax is None:
             inner = getattr(self.model, "model", None)
             if inner is not None:
                 select_and_argmax = getattr(inner, "select_and_argmax", None)
-        if select_and_argmax is not None and last_token_indices.numel() > 0:
-            draft_token_ids = select_and_argmax(last_hidden_states, last_token_indices)
-            if self.num_speculative_tokens == 1:
-                return draft_token_ids.view(-1, 1)
-        else:
-            # prepare_inputs can return an empty (float) index tensor, e.g. for warmup batches without drafts.
-            if last_token_indices.dtype != torch.long:
-                last_token_indices = last_token_indices.long()
-            sample_hidden_states = last_hidden_states[last_token_indices]
-            logits = self.model.compute_logits(sample_hidden_states)
 
-            # Early exit if there is only one draft token to be generated.
-            if self.num_speculative_tokens == 1:
+        if used_fused_step_next:
+            draft_token_ids, hidden_states, positions = ret_hidden_states
+            lti_i32 = (last_token_indices.to(torch.int32)
+                       if last_token_indices.dtype != torch.int32 else last_token_indices)
+        else:
+            # All MTP related method names are now unified to "mtp".
+            # Multi-stream HC MTP models (e.g. Qwen4ExpMTP) return a
+            # (sample_hidden_states, multi_hidden) tuple where the second stream
+            # feeds subsequent draft steps.
+            mtp_returns_tuple = isinstance(ret_hidden_states, tuple)
+            if self.method == "mtp" and not mtp_returns_tuple:
+                last_hidden_states = ret_hidden_states
+                hidden_states = last_hidden_states
+            else:
+                last_hidden_states, hidden_states = ret_hidden_states
+            if last_hidden_states.dim() != 2:
+                last_hidden_states = last_hidden_states.view(-1, last_hidden_states.shape[-1])
+            if select_and_argmax is not None and last_token_indices.numel() > 0:
+                draft_token_ids = select_and_argmax(last_hidden_states, last_token_indices)
+                if self.num_speculative_tokens == 1:
+                    return draft_token_ids.view(-1, 1)
+            else:
+                # prepare_inputs can return an empty (float) index tensor, e.g. for warmup batches without drafts.
+                if last_token_indices.dtype != torch.long:
+                    last_token_indices = last_token_indices.long()
+                sample_hidden_states = last_hidden_states[last_token_indices]
+                logits = self.model.compute_logits(sample_hidden_states)
+
+                # Early exit if there is only one draft token to be generated.
+                if self.num_speculative_tokens == 1:
+                    draft_token_ids = logits.argmax(dim=-1)
+                    return draft_token_ids.view(-1, 1)
+
+                # The first draft tokens
                 draft_token_ids = logits.argmax(dim=-1)
-                return draft_token_ids.view(-1, 1)
 
-            # The first draft tokens
-            draft_token_ids = logits.argmax(dim=-1)
+            # [num_tokens]; mrope positions [3, num_tokens] share the text position across sections.
+            if getattr(model_runner, "uses_mrope", False) and target_positions.numel() == 3 * target_token_ids.numel():
+                target_positions = target_positions.reshape(3, -1)[0]
+            else:
+                target_positions = target_positions.view(-1)
+            # [batch_size]
+            lti_i32 = (last_token_indices.to(torch.int32)
+                       if last_token_indices.dtype != torch.int32 else last_token_indices)
+            positions = target_positions.index_select(0, lti_i32)
+            if self.method == "mtp" and not mtp_returns_tuple:
+                hidden_states = target_hidden_states.view(-1, target_hidden_states.shape[-1])
+            else:
+                hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
 
-        # [num_tokens]; mrope positions [3, num_tokens] share the text position across sections.
-        if getattr(model_runner, "uses_mrope", False) and target_positions.numel() == 3 * target_token_ids.numel():
-            target_positions = target_positions.reshape(3, -1)[0]
-        else:
-            target_positions = target_positions.view(-1)
-        # [batch_size]
-        lti_i32 = last_token_indices.to(torch.int32) if last_token_indices.dtype != torch.int32 else last_token_indices
-        positions = target_positions.index_select(0, lti_i32)
-        if self.method == "mtp" and not mtp_returns_tuple:
-            hidden_states = target_hidden_states.view(-1, target_hidden_states.shape[-1])
-        else:
-            hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
-
-        # [batch_size, hidden_size]
-        hidden_states = hidden_states.index_select(0, lti_i32)
+            # [batch_size, hidden_size]
+            hidden_states = hidden_states.index_select(0, lti_i32)
 
         if draft_token_ids.numel() == 0:
             # Nothing to extend (e.g. warmup batches without drafts); rotary prep cannot take 0 tokens.
@@ -250,18 +344,22 @@ class HpuEagleProposer(EagleProposer):
                 block_table_cpu_tensor, batch_size, model_runner)
         else:
             # Prefill fallback: positions used by prepare_attn_metadata on CPU.
-            target_positions_cpu = target_positions.cpu()
-            positions_cpu = target_positions_cpu[torch.remainder(last_token_indices.cpu().long(),
-                                                                 target_positions_cpu.numel())]
+            if used_fused_step_next:
+                positions_cpu = positions.cpu()
+            else:
+                target_positions_cpu = target_positions.cpu()
+                positions_cpu = target_positions_cpu[torch.remainder(last_token_indices.cpu().long(),
+                                                                     target_positions_cpu.numel())]
 
         # Decode 1 token each time
         num_extra_steps = self.num_speculative_tokens - 1
         for token_index in range(num_extra_steps):
             # Update the inputs.
             # cast to int32 is crucial when eagle model is compiled.
-            # tensor.argmax() returns int64 by default.
+            # tensor.argmax() returns int64 by default; fused MTP paths already emit int32.
             # [batch_size]
-            input_ids = draft_token_ids_list[-1].int()
+            last_draft = draft_token_ids_list[-1]
+            input_ids = last_draft if last_draft.dtype == torch.int32 else last_draft.int()
 
             if can_device_attn:
                 clamped_positions, attn_metadata = self._advance_step_attn_metadata_device(
@@ -287,6 +385,7 @@ class HpuEagleProposer(EagleProposer):
 
             is_last_step = (token_index == num_extra_steps - 1)
             use_fused_step_argmax = (is_last_step and getattr(inner_model, "supports_fused_k1_argmax", False))
+            use_fused_extra_next = (not is_last_step and getattr(inner_model, "supports_fused_step_with_next", False))
             step_kwargs = {
                 "input_ids": input_ids,
                 "positions": _model_positions(input_positions, input_ids.numel(), model_runner),
@@ -296,11 +395,19 @@ class HpuEagleProposer(EagleProposer):
             }
             if use_fused_step_argmax:
                 step_kwargs["last_token_indices"] = step_arange_i32
+            elif use_fused_extra_next:
+                step_kwargs["last_token_indices"] = step_arange_i32
+                step_kwargs["return_next_step_state"] = True
             ret_hidden_states = self.model(**step_kwargs)
             if (use_fused_step_argmax and isinstance(ret_hidden_states, torch.Tensor)
                     and ret_hidden_states.dim() == 1
                     and ret_hidden_states.dtype in (torch.int32, torch.int64)):
                 draft_token_ids_list.append(ret_hidden_states)
+                continue
+            if (use_fused_extra_next and isinstance(ret_hidden_states, tuple)
+                    and len(ret_hidden_states) == 3):
+                draft_token_ids, hidden_states, _ = ret_hidden_states
+                draft_token_ids_list.append(draft_token_ids)
                 continue
 
             if self.method == "mtp" and not isinstance(ret_hidden_states, tuple):
@@ -334,14 +441,49 @@ class HpuEagleProposer(EagleProposer):
         model_runner,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         num_seq, max_cols = block_table_cpu_tensor.shape
-        bt_cpu = torch.full((batch_size, max_cols), model_runner._PAD_BLOCK_ID, dtype=torch.int32)
-        if num_seq > 0:
-            bt_slice = block_table_cpu_tensor[:num_seq].to(torch.int32, copy=True)
-            defrag = getattr(model_runner, "defragmenter", None)
-            if defrag is not None and defrag.enabled:
-                bt_slice.apply_(defrag.resolve)
-            bt_cpu[:num_seq] = bt_slice
-        bt_dev = async_h2d_copy(bt_cpu, device=self.device)
+        defrag = getattr(model_runner, "defragmenter", None)
+        defrag_active = bool(defrag is not None and defrag.enabled and getattr(defrag, "fwd_mapping_table", None))
+        pa_cache_key = getattr(model_runner, "_decode_pa_cache_key", None)
+        pa_cache = getattr(model_runner, "_decode_pa_cache", None)
+
+        bt_dev = None
+        cur_bt_nb = None
+        if not defrag_active and pa_cache_key is not None:
+            input_batch = getattr(model_runner, "input_batch", None)
+            if input_batch is not None and hasattr(model_runner, "_get_attention_group_id_for_hybrid"):
+                attn_grp = model_runner._get_attention_group_id_for_hybrid()
+                bt_obj = input_batch.block_table[attn_grp]
+                cur_bt_nb = tuple(int(x) for x in bt_obj.num_blocks_per_row[:num_seq])
+
+            if pa_cache is not None:
+                cached_bt = pa_cache.get("block_table_dev")
+                cached_bt_nb = pa_cache.get("bt_num_blocks")
+                if (cached_bt is not None and cached_bt.shape == (batch_size, max_cols)
+                        and cached_bt.device == self.device
+                        and (cached_bt_nb is None or cur_bt_nb == cached_bt_nb)):
+                    bt_dev = cached_bt
+
+            if bt_dev is None:
+                step_bt_cache = getattr(self, "_step_bt_cache", None)
+                cache_key = (pa_cache_key, batch_size, max_cols, cur_bt_nb)
+                if step_bt_cache is not None and step_bt_cache[0] == cache_key:
+                    bt_dev = step_bt_cache[1]
+
+        if bt_dev is None:
+            bt_cpu = torch.full((batch_size, max_cols), model_runner._PAD_BLOCK_ID, dtype=torch.int32)
+            if num_seq > 0:
+                bt_slice = block_table_cpu_tensor[:num_seq].to(torch.int32, copy=True)
+                if defrag_active:
+                    bt_slice.apply_(defrag.resolve)
+                bt_cpu[:num_seq] = bt_slice
+            bt_dev = async_h2d_copy(bt_cpu, device=self.device)
+            if not defrag_active and pa_cache_key is not None:
+                self._step_bt_cache = ((pa_cache_key, batch_size, max_cols, cur_bt_nb), bt_dev)
+                if (pa_cache is not None and pa_cache.get("block_table_dev") is not None
+                        and pa_cache["block_table_dev"].shape == (batch_size, max_cols)
+                        and cur_bt_nb is not None):
+                    pa_cache["block_table_dev"] = bt_dev
+                    pa_cache["bt_num_blocks"] = cur_bt_nb
 
         pad_cache = getattr(self, "_step_pad_slots_cache", None)
         if pad_cache is None:

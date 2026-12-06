@@ -90,9 +90,16 @@ habana::PartialOutputMetaDataVector W2OutputMeta(const at::Stack& inputs)
     return {{c10::ScalarType::BFloat16, {total, 256}}};
 }
 
-habana::PartialOutputMetaDataVector GroupExpertsOutputMeta(const at::Stack&)
+int64_t GroupExpertsMetaCols(int64_t draws)
 {
-    return {{c10::ScalarType::Int, {8, 128}}, {c10::ScalarType::Int, {2}}};
+    return (draws <= 128) ? 128 : ((draws <= 256) ? 256 : 512);
+}
+
+habana::PartialOutputMetaDataVector GroupExpertsOutputMeta(const at::Stack& inputs)
+{
+    const auto ids = inputs[0].toTensor();
+    const int64_t meta_cols = GroupExpertsMetaCols(ids.size(0) * ids.size(1));
+    return {{c10::ScalarType::Int, {8, meta_cols}}, {c10::ScalarType::Int, {2}}};
 }
 
 std::shared_ptr<void> FillGroupExpertsParams(const at::Stack& inputs, size_t& size)
@@ -427,7 +434,8 @@ std::tuple<at::Tensor, at::Tensor> MoeGroupExperts(at::Tensor topk_ids, int64_t 
 std::tuple<at::Tensor, at::Tensor> MoeGroupExpertsMeta(at::Tensor topk_ids, int64_t, int64_t, int64_t)
 {
     auto opts = topk_ids.options().dtype(c10::ScalarType::Int);
-    return {topk_ids.new_empty({8, 128}, opts), topk_ids.new_empty({2}, opts)};
+    const int64_t meta_cols = GroupExpertsMetaCols(topk_ids.size(0) * topk_ids.size(1));
+    return {topk_ids.new_empty({8, meta_cols}, opts), topk_ids.new_empty({2}, opts)};
 }
 
 std::tuple<at::Tensor, at::Tensor> MoeW13GroupedF8(at::Tensor x_i32, at::Tensor x_scale, at::Tensor w13_packed,

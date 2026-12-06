@@ -221,12 +221,16 @@ tpc_lib_api::GlueCodeReturn Inkling2MoeGroupExpertsGaudi2::GetGcDefinitions(
     const uint64_t topK = in_defs->inputTensors[TOPK_IDS].geometry.maxSizes[0];
     const uint64_t B = in_defs->inputTensors[TOPK_IDS].geometry.maxSizes[1];
     const uint64_t M = topK * B;
-    if (topK == 0 || B == 0 || M > 128 || params->numExperts <= 0 || params->numExperts > 256 ||
+    const uint64_t metaCols = in_defs->outputTensors[GROUP_META].geometry.maxSizes[0];
+    if (topK == 0 || B == 0 || M > kMaxDraws || params->numExperts <= 0 || params->numExperts > 256 ||
         params->nW13Blks <= 0 || params->nW2Blks <= 0)
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+    const uint64_t minMetaCols = MaxGroups(M, static_cast<uint64_t>(params->numExperts));
+    if (metaCols < 128 || metaCols > kMaxGroups || (metaCols % 64) != 0 || metaCols < minMetaCols)
         return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
 
     const uint64_t tkSz[] = {topK, B};
-    const uint64_t metaSz[] = {128, 8};
+    const uint64_t metaSz[] = {metaCols, 8};
     const uint64_t cntSz[] = {2};
     if (!Is(in_defs->inputTensors[TOPK_IDS], tpc_lib_api::DATA_I32, 2, tkSz) ||
         !Is(in_defs->outputTensors[GROUP_META], tpc_lib_api::DATA_I32, 2, metaSz) ||
@@ -243,7 +247,7 @@ tpc_lib_api::GlueCodeReturn Inkling2MoeGroupExpertsGaudi2::GetGcDefinitions(
     out_defs->inputTensorAccessPattern[TOPK_IDS].allRequired = true;
 
     auto& apMeta = out_defs->outputTensorAccessPattern[GROUP_META];
-    Map(apMeta.mapping[0], 0, 0, 0, 127);
+    Map(apMeta.mapping[0], 0, 0, 0, static_cast<float>(metaCols - 1));
     Map(apMeta.mapping[1], 0, 0, 0, 7);
     auto& apCnt = out_defs->outputTensorAccessPattern[GROUP_COUNT];
     Map(apCnt.mapping[0], 0, 0, 0, 1);
@@ -291,8 +295,12 @@ tpc_lib_api::GlueCodeReturn Inkling2MoeW13GroupedGaudi2::GetGcDefinitions(
     const uint64_t E = in_defs->inputTensors[W13].geometry.maxSizes[3];
     const uint64_t topK = in_defs->inputTensors[TOPK_WEIGHTS].geometry.maxSizes[0];
     const uint64_t M = topK * B;
+    const uint64_t metaCols = in_defs->inputTensors[GROUP_META].geometry.maxSizes[0];
 
-    if (K4 == 0 || K4 > 640 || B == 0 || tileW != 256 || nBlks == 0 || E == 0 || topK == 0 || M > 128 ||
+    if (K4 == 0 || K4 > 640 || B == 0 || tileW != 256 || nBlks == 0 || E == 0 || topK == 0 ||
+        M > Inkling2MoeGroupExpertsGaudi2::kMaxDraws ||
+        metaCols < 128 || metaCols > Inkling2MoeGroupExpertsGaudi2::kMaxGroups || (metaCols % 64) != 0 ||
+        metaCols < Inkling2MoeGroupExpertsGaudi2::MaxGroups(M, E) ||
         !std::isfinite(params->gateCap) || params->gateCap == 0.0f ||
         !std::isfinite(params->upCap) || params->upCap == 0.0f || !IsPosFinite(params->fp8Max))
         return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
@@ -304,7 +312,7 @@ tpc_lib_api::GlueCodeReturn Inkling2MoeW13GroupedGaudi2::GetGcDefinitions(
     const uint64_t w13Sz[] = {256, K, nBlks, E};
     const uint64_t s13Sz[] = {twoI, E};
     const uint64_t topkSz[] = {topK, B};
-    const uint64_t metaSz[] = {128, 8};
+    const uint64_t metaSz[] = {metaCols, 8};
     const uint64_t cntSz[] = {2};
     const uint64_t actSz[] = {128, totalItems};
     const uint64_t actScSz[] = {totalItems};
@@ -390,8 +398,12 @@ tpc_lib_api::GlueCodeReturn Inkling2MoeW2GroupedGaudi2::GetGcDefinitions(
     const uint64_t nBlks = in_defs->inputTensors[W2].geometry.maxSizes[2];
     const uint64_t E = in_defs->inputTensors[W2].geometry.maxSizes[3];
     const uint64_t M = topK * B;
+    const uint64_t metaCols = in_defs->inputTensors[GROUP_META].geometry.maxSizes[0];
 
-    if (I4 == 0 || I4 > 384 || (I % 128) != 0 || topK == 0 || B == 0 || M > 128 ||
+    if (I4 == 0 || I4 > 384 || (I % 128) != 0 || topK == 0 || B == 0 ||
+        M > Inkling2MoeGroupExpertsGaudi2::kMaxDraws ||
+        metaCols < 128 || metaCols > Inkling2MoeGroupExpertsGaudi2::kMaxGroups || (metaCols % 64) != 0 ||
+        metaCols < Inkling2MoeGroupExpertsGaudi2::MaxGroups(M, E) ||
         tileW != 256 || nBlks == 0 || E == 0)
         return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
     const uint64_t nGroups = I / 128;
@@ -404,7 +416,7 @@ tpc_lib_api::GlueCodeReturn Inkling2MoeW2GroupedGaudi2::GetGcDefinitions(
     const uint64_t actScSz[] = {nGroups, topK, B};
     const uint64_t w2Sz[] = {256, I, nBlks, E};
     const uint64_t s2Sz[] = {H, E};
-    const uint64_t metaSz[] = {128, 8};
+    const uint64_t metaSz[] = {metaCols, 8};
     const uint64_t cntSz[] = {2};
     const uint64_t outSz[] = {256, totalItems};
 

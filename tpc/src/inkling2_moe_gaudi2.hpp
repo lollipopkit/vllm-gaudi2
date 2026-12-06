@@ -37,6 +37,16 @@ class Inkling2MoeGroupExpertsGaudi2
 {
 public:
     static constexpr const char* kGuid = "inkling2_moe_group_experts_gaudi2";
+    static constexpr uint64_t kMaxDraws = 1024;
+    static constexpr uint64_t kMaxGroups = 512;
+    static constexpr uint64_t GroupMetaCols(uint64_t draws)
+    {
+        return (draws <= 128) ? 128 : ((draws <= 256) ? 256 : 512);
+    }
+    static constexpr uint64_t MaxGroups(uint64_t draws, uint64_t numExperts)
+    {
+        return (draws <= numExperts) ? draws : (numExperts + (draws - numExperts) / 4);
+    }
     using Params = inkling2_tpc::MoeGroupExpertsParams;
     tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);
     tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,

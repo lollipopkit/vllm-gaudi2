@@ -249,7 +249,7 @@ class Inkling2HPUFP8Experts(nn.Module):
         x_sc_1d = x_sc.reshape(-1).contiguous()
         if (
             m >= 2
-            and m * self.topk <= 128
+            and m * self.topk <= 1024
             and (hidden // 4) <= 640
             and (inter // 4) <= 384
             and self.num_experts <= 256

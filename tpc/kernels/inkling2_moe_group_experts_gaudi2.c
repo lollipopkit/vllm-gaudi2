@@ -11,30 +11,67 @@
 //   - 4x-unrolled e_to_grp init + 4x-unrolled topk_ids loads + compact non-unrolled boundary/pack loops.
 //
 // Tensors (TPC dim order, dim0 fastest):
-//   topk_ids    [topK, B] i32          (PyTorch [B, topK], B * topK <= 128)
-//   group_meta  [128, 8] i32           (PyTorch [8, 128]; rows: 0=e, 1=cnt, 2..5=rs0..3,
+//   topk_ids    [topK, B] i32          (PyTorch [B, topK], B * topK <= 1024)
+//   group_meta  [meta_w, 8] i32        (PyTorch [8, meta_w], meta_w in {128, 256, 512};
+//                                       rows: 0=e, 1=cnt, 2..5=rs0..3,
 //                                       6=w13_core_bounds[0..num_cores], 7=w2_core_bounds[0..num_cores])
 //   group_count [2] i32                (PyTorch [2]; [G, total_w])
 //
 // Index space: [1] (single TPC core, ZERO SFU LUTs).
 
 #define MAX_EXPERTS 256
-#define MAX_DRAWS 128
+#define MAX_DRAWS 1024
+#define MAX_GROUPS 512
 #define MAX_CORES 64
+
+#define INSERT_DRAW(e_in, rs_in)                     \
+    do                                               \
+    {                                                \
+        int _e = (e_in);                             \
+        if (_e < 0 || _e >= num_experts)             \
+            _e = 0;                                  \
+        int _g = e_to_grp[_e];                       \
+        if (_g < 0 || (raw_e_cnt[_g] & 0xF) >= 4)    \
+        {                                            \
+            if (num_groups < group_limit)            \
+            {                                        \
+                _g = num_groups++;                   \
+                e_to_grp[_e] = _g;                   \
+                raw_e_cnt[_g] = _e << 4;             \
+            }                                        \
+            else                                     \
+            {                                        \
+                _g = -1;                             \
+            }                                        \
+        }                                            \
+        if (_g >= 0)                                 \
+        {                                            \
+            const int _ec = raw_e_cnt[_g];           \
+            const int _c = _ec & 0xF;                \
+            const int _idx = _c >> 1;                \
+            if (_c & 1)                              \
+                raw_rs[_g][_idx] |= ((rs_in) << 16); \
+            else                                     \
+                raw_rs[_g][_idx] = (rs_in);          \
+            raw_e_cnt[_g] = _ec + 1;                 \
+        }                                            \
+    } while (0)
 
 void main(tensor topk_ids, tensor group_meta, tensor group_count,
           int num_experts, int n_w13_blks, int n_w2_blks, int num_cores)
 {
     const int topK = get_dim_size(topk_ids, 0);
     const int B = get_dim_size(topk_ids, 1);
+    const int meta_width = get_dim_size(group_meta, 0);
+    const int group_limit = (meta_width < MAX_GROUPS) ? meta_width : MAX_GROUPS;
 
+    // Bit-packed 32-bit int arrays keep static SLM at ~9.7 KiB (< 16 KiB Gaudi2 SLM limit):
+    //   raw_e_cnt[g] = (e << 4) | cnt, raw_rs[g][0..1] = rs0|(rs1<<16), rs2|(rs3<<16),
+    //   order_cnt[g] = (src << 4) | cnt.
     int e_to_grp[MAX_EXPERTS];
-    int ids_slm[MAX_DRAWS];
-    int raw_e[MAX_DRAWS];
-    int raw_cnt[MAX_DRAWS];
-    int raw_rs[MAX_DRAWS][4];
-    int order[MAX_DRAWS];
-    int sorted_cnt[MAX_DRAWS];
+    int raw_e_cnt[MAX_GROUPS];
+    int raw_rs[MAX_GROUPS][2];
+    int order_cnt[MAX_GROUPS];
     int b_out[2][MAX_CORES + 1];
 
     #pragma clang loop unroll(disable)
@@ -57,8 +94,10 @@ void main(tensor topk_ids, tensor group_meta, tensor group_count,
     for (int e = E4; e < num_experts; e++)
         e_to_grp[e] = -1;
 
+    // Stream topk_ids (4x-unrolled global loads) directly into cnt<=4 expert groups.
     const int topK4 = topK & ~3;
-    int M = 0;
+    int rs = 0;
+    int num_groups = 0;
     #pragma clang loop unroll(disable)
     for (int b = 0; b < B; b++)
     {
@@ -71,41 +110,27 @@ void main(tensor topk_ids, tensor group_meta, tensor group_count,
             const int v2 = s_i32_ld_g((__global__ int*)gen_addr(c2, topk_ids));
             const int v3 = s_i32_ld_g((__global__ int*)gen_addr(c3, topk_ids));
             c0[0] += 4; c1[0] += 4; c2[0] += 4; c3[0] += 4;
-            ids_slm[M + 0] = v0; ids_slm[M + 1] = v1;
-            ids_slm[M + 2] = v2; ids_slm[M + 3] = v3;
-            M += 4;
+            INSERT_DRAW(v0, rs + 0);
+            INSERT_DRAW(v1, rs + 1);
+            INSERT_DRAW(v2, rs + 2);
+            INSERT_DRAW(v3, rs + 3);
+            rs += 4;
         }
         #pragma clang loop unroll(disable)
         for (int s = topK4; s < topK; s++)
         {
             c0[0] = s;
-            ids_slm[M++] = s_i32_ld_g((__global__ int*)gen_addr(c0, topk_ids));
+            const int v = s_i32_ld_g((__global__ int*)gen_addr(c0, topk_ids));
+            INSERT_DRAW(v, rs);
+            rs++;
         }
-    }
-
-    int num_groups = 0;
-    #pragma clang loop unroll(disable)
-    for (int rs = 0; rs < M; rs++)
-    {
-        int e = ids_slm[rs];
-        if (e < 0 || e >= num_experts)
-            e = 0;
-        int g = e_to_grp[e];
-        if (g < 0 || raw_cnt[g] >= 4)
-        {
-            g = num_groups++;
-            e_to_grp[e] = g;
-            raw_e[g] = e;
-            raw_cnt[g] = 0;
-        }
-        raw_rs[g][raw_cnt[g]++] = rs;
     }
 
     // O(G) 4-bucket counting sort by ascending cnt (1, 2, 3, 4).
     int bc[4] = {0, 0, 0, 0};
     #pragma clang loop unroll(disable)
     for (int g = 0; g < num_groups; g++)
-        bc[raw_cnt[g] - 1]++;
+        bc[(raw_e_cnt[g] & 0xF) - 1]++;
 
     int off[4];
     off[0] = 0;
@@ -118,10 +143,9 @@ void main(tensor topk_ids, tensor group_meta, tensor group_count,
     #pragma clang loop unroll(disable)
     for (int g = 0; g < num_groups; g++)
     {
-        const int c = raw_cnt[g];
+        const int c = raw_e_cnt[g] & 0xF;
         const int dst = off[c - 1]++;
-        order[dst] = g;
-        sorted_cnt[dst] = c;
+        order_cnt[dst] = (g << 4) | c;
         total_w += w_lut[c];
     }
 
@@ -135,7 +159,7 @@ void main(tensor topk_ids, tensor group_meta, tensor group_count,
     b_out[1][0] = 0;
 
     int g = 0, cw = 0;
-    int w = (num_groups > 0) ? w_lut[sorted_cnt[0]] : 1;
+    int w = (num_groups > 0) ? w_lut[order_cnt[0] & 0xF] : 1;
     int target_w = 0;
     int prev_b0 = 0, prev_b1 = 0;
     #pragma clang loop unroll(disable)
@@ -148,7 +172,7 @@ void main(tensor topk_ids, tensor group_meta, tensor group_count,
             cw += w;
             g++;
             if (g < num_groups)
-                w = w_lut[sorted_cnt[g]];
+                w = w_lut[order_cnt[g] & 0xF];
         }
         int b0, b1;
         if (g >= num_groups)
@@ -210,7 +234,12 @@ void main(tensor topk_ids, tensor group_meta, tensor group_count,
     b_out[1][num_cores] = total_tiles1;
 
     const int64 lane = (int64)read_lane_id_4b_b();
-    const int n_chunks = (num_groups > 64) ? 2 : 1;
+    int n_chunks = (num_groups + 63) >> 6;
+    if (n_chunks < 1)
+        n_chunks = 1;
+    const int max_chunks = meta_width >> 6;
+    if (n_chunks > max_chunks)
+        n_chunks = max_chunks;
     #pragma clang loop unroll(disable)
     for (int ch = 0; ch < n_chunks; ch++)
     {
@@ -222,14 +251,22 @@ void main(tensor topk_ids, tensor group_meta, tensor group_count,
         #pragma clang loop unroll(disable)
         for (int g = g_base; g < g_end; g++)
         {
-            const int src = order[g];
-            const int cnt = raw_cnt[src];
-            const int r0 = raw_rs[src][0];
-            const int r1 = (cnt > 1) ? raw_rs[src][1] : r0;
-            const int r2 = (cnt > 2) ? raw_rs[src][2] : r0;
-            const int r3 = (cnt > 3) ? raw_rs[src][3] : r0;
+            const int oc_v = order_cnt[g];
+            const int src = oc_v >> 4;
+            const int cnt = oc_v & 0xF;
+            const int rs01 = raw_rs[src][0];
+            const int r0 = rs01 & 0xFFFF;
+            const int r1 = (cnt > 1) ? ((rs01 >> 16) & 0xFFFF) : r0;
+            int r2 = r0, r3 = r0;
+            if (cnt > 2)
+            {
+                const int rs23 = raw_rs[src][1];
+                r2 = rs23 & 0xFFFF;
+                if (cnt > 3)
+                    r3 = (rs23 >> 16) & 0xFFFF;
+            }
             const bool64 m = v_i32_cmp_eq_b(lane, g - g_base);
-            v_e = v_i32_mov_vb(raw_e[src], 0, v_e, m, 0);
+            v_e = v_i32_mov_vb(raw_e_cnt[src] >> 4, 0, v_e, m, 0);
             v_cnt = v_i32_mov_vb(cnt, 0, v_cnt, m, 0);
             v_r0 = v_i32_mov_vb(r0, 0, v_r0, m, 0);
             v_r1 = v_i32_mov_vb(r1, 0, v_r1, m, 0);

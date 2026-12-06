@@ -2,6 +2,7 @@
 // Simulator (or device, TPC_RUNNER=1) test for inkling2_moe_w13_situ_f8_gaudi2 and
 // inkling2_moe_w2_f8_gaudi2 against a double-precision reference.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -21,13 +22,25 @@ namespace
 {
 static float F8ToF32(uint8_t b)
 {
-    const int s = (b >> 7) & 1;
-    const int e = (b >> 3) & 0xF;
-    const int m = b & 0x7;
-    if (e == 0 && m == 0)
-        return 0.0f;
-    const float v = (e == 0) ? (m / 8.0f) * std::ldexp(1.0f, -6) : (1.0f + m / 8.0f) * std::ldexp(1.0f, e - 7);
-    return s ? -v : v;
+    static const auto lut = []() {
+        std::array<float, 256> t{};
+        for (int i = 0; i < 256; i++)
+        {
+            const int s = (i >> 7) & 1;
+            const int e = (i >> 3) & 0xF;
+            const int m = i & 0x7;
+            if (e == 0 && m == 0)
+            {
+                t[i] = 0.0f;
+                continue;
+            }
+            const float v = (e == 0) ? (m / 8.0f) * std::ldexp(1.0f, -6)
+                                     : (1.0f + m / 8.0f) * std::ldexp(1.0f, e - 7);
+            t[i] = s ? -v : v;
+        }
+        return t;
+    }();
+    return lut[b];
 }
 
 static uint8_t RandF8(std::mt19937& rng)
@@ -317,8 +330,9 @@ int Run(int H, int I, int E, int topK, int B)
     if (!ok)
         return 1;
 
-    // 3b. Simulate expert-grouped MoE (group_experts -> w13_grouped_f8 -> w2_grouped_f8) when B*topK <= 128
-    if (B * topK <= 128 && (H / 4) <= 640 && (I / 4) <= 384 && E <= 256)
+    // 3b. Simulate expert-grouped MoE (group_experts -> w13_grouped_f8 -> w2_grouped_f8) when B*topK <= 1024
+    if (B * topK <= static_cast<int>(Inkling2MoeGroupExpertsGaudi2::kMaxDraws) &&
+        (H / 4) <= 640 && (I / 4) <= 384 && E <= 256)
     {
         const int M = B * topK;
         // Build skewed topk_ids covering cnt=1, cnt=2, cnt=3, cnt=4, and cnt>4 (multi-group split!).
@@ -338,7 +352,8 @@ int Run(int H, int I, int E, int topK, int B)
                 else
                     g_ids.Data()[rs] = (E > 4) ? (4 + ((rs - 15) % (E - 4))) : (rs % E);
             }
-        const uint64_t metaSz[] = {128u, 8u};
+        const uint64_t metaCols = Inkling2MoeGroupExpertsGaudi2::GroupMetaCols(static_cast<uint64_t>(M));
+        const uint64_t metaSz[] = {metaCols, 8u};
         const uint64_t cntSz[] = {2u};
         test::Tensor<int32_t, 2> g_meta(metaSz);
         test::Tensor<int32_t, 1> g_cnt(cntSz);
@@ -881,8 +896,8 @@ int TestGateSplitk()
 int TestQwen4Moe()
 {
     // Qwen4-35B-A3B-FP8 shape: H=2048, I=512, E=256, topK=8, standard SwiGLU (gate_cap=up_cap=-1),
-    // n_w13_blks=4 != n_w2_blks=8. Exercises B=1 (situ+w2) and B=4,8 (single-pass group_experts +
-    // grouped w13/w2 with cached_b token reuse across consecutive cnt=1 groups).
+    // n_w13_blks=4 != n_w2_blks=8. Exercises B=1 (situ+w2), B=4,8 (metaCols=128), B=24 (k=2 b=8
+    // decode, 192 draws, metaCols=256), and B=128 (128-tok prefill, 1024 draws, metaCols=512).
     const int H = 2048, I = 512, twoI = 2 * I, E = 256, topK = 8;
     const int nGroups = I / 128;   // 4
     const int nOutBlks = H / 256;  // 8
@@ -967,7 +982,7 @@ int TestQwen4Moe()
             }
     };
 
-    for (int B : {1, 4, 8})
+    for (int B : {1, 4, 8, 24, 128})
     {
         const int M = B * topK;
         const uint64_t xSz[] = {(uint64_t)H, (uint64_t)B};
@@ -1073,7 +1088,8 @@ int TestQwen4Moe()
         }
         else
         {
-            const uint64_t metaSz[] = {128u, 8u};
+            const uint64_t metaCols = Inkling2MoeGroupExpertsGaudi2::GroupMetaCols(static_cast<uint64_t>(M));
+            const uint64_t metaSz[] = {metaCols, 8u};
             const uint64_t cntSz[] = {2u};
             test::Tensor<int32_t, 2> g_meta(metaSz);
             test::Tensor<int32_t, 1> g_cnt(cntSz);
@@ -1101,17 +1117,57 @@ int TestQwen4Moe()
             cyc_grp = tpc_tests::RunSimulation(ing, instg, dg, stg);
 
             G_out = g_cnt.Data()[0];
-            // Verify single-pass boundary invariants for both w13 (row 6) and w2 (row 7).
-            if (g_meta.Data()[6 * 128 + 0] != 0 || g_meta.Data()[6 * 128 + 24] != G_out * nGroups ||
-                g_meta.Data()[7 * 128 + 0] != 0 || g_meta.Data()[7 * 128 + 24] != G_out * nOutBlks)
+            if (G_out <= 0 || G_out > static_cast<int>(metaCols) ||
+                (B == 24 && (metaCols != 256 || G_out <= 128)) ||
+                (B == 128 && (metaCols != 512 || G_out <= 256)))
             {
-                printf("qwen4 group_meta boundary endpoints invalid (B=%d, G=%d)\n", B, G_out);
+                printf("qwen4 group_count out of expected range (B=%d, M=%d, G=%d, metaCols=%llu)\n",
+                       B, M, G_out, (unsigned long long)metaCols);
+                return 1;
+            }
+            // Verify full draw coverage, expert match, and ascending cnt sorting across all chunks.
+            std::vector<uint8_t> seen(M, 0);
+            int prev_cnt = 1;
+            int total_seen = 0;
+            for (int g = 0; g < G_out; g++)
+            {
+                const int ge = g_meta.Data()[0 * metaCols + g];
+                const int gc = g_meta.Data()[1 * metaCols + g];
+                if (gc < prev_cnt || gc > 4)
+                {
+                    printf("qwen4 group_meta invalid/unsorted cnt=%d at g=%d (B=%d)\n", gc, g, B);
+                    return 1;
+                }
+                prev_cnt = gc;
+                for (int j = 0; j < gc; j++)
+                {
+                    const int rs = g_meta.Data()[(2 + j) * metaCols + g];
+                    if (rs < 0 || rs >= M || seen[rs] || topk_ids.Data()[rs] != ge)
+                    {
+                        printf("qwen4 group_meta draw mismatch g=%d j=%d rs=%d ge=%d (B=%d)\n", g, j, rs, ge, B);
+                        return 1;
+                    }
+                    seen[rs] = 1;
+                    total_seen++;
+                }
+            }
+            if (total_seen != M)
+            {
+                printf("qwen4 group_meta draw count mismatch %d != %d (B=%d)\n", total_seen, M, B);
+                return 1;
+            }
+            // Verify single-pass boundary invariants for both w13 (row 6) and w2 (row 7).
+            if (g_meta.Data()[6 * metaCols + 0] != 0 || g_meta.Data()[6 * metaCols + 24] != G_out * nGroups ||
+                g_meta.Data()[7 * metaCols + 0] != 0 || g_meta.Data()[7 * metaCols + 24] != G_out * nOutBlks)
+            {
+                printf("qwen4 group_meta boundary endpoints invalid (B=%d, G=%d, metaCols=%llu)\n",
+                       B, G_out, (unsigned long long)metaCols);
                 return 1;
             }
             for (int c = 0; c < 24; c++)
             {
-                if (g_meta.Data()[6 * 128 + c] > g_meta.Data()[6 * 128 + c + 1] ||
-                    g_meta.Data()[7 * 128 + c] > g_meta.Data()[7 * 128 + c + 1])
+                if (g_meta.Data()[6 * metaCols + c] > g_meta.Data()[6 * metaCols + c + 1] ||
+                    g_meta.Data()[7 * metaCols + c] > g_meta.Data()[7 * metaCols + c + 1])
                 {
                     printf("qwen4 group_meta boundary non-monotonic at core %d (B=%d)\n", c, B);
                     return 1;
@@ -1181,48 +1237,52 @@ int TestQwen4Moe()
         }
 
         double err_act = 0.0, ref_act = 0.0, err_out = 0.0, ref_out = 0.0;
+        std::vector<double> x_row(H), act_vals(I);
         for (int b = 0; b < B; b++)
+        {
+            const double xsc = x_scale.Data()[b];
+            for (int k = 0; k < H; k++)
+                x_row[k] = F8ToF32(x_f8.Data()[(size_t)b * H + k]);
             for (int slot = 0; slot < topK; slot++)
             {
                 const int e = topk_ids.Data()[b * topK + slot];
                 const double gamma = topk_weights.Data()[b * topK + slot];
-                const double xsc = x_scale.Data()[b];
+                const size_t draw_idx = (size_t)b * topK + slot;
                 for (int i = 0; i < I; i++)
                 {
                     double gsum = 0.0, usum = 0.0;
+                    const uint8_t* wg = &w13_ref[e][(size_t)(2 * i) * H];
+                    const uint8_t* wu = &w13_ref[e][(size_t)(2 * i + 1) * H];
                     for (int k = 0; k < H; k++)
                     {
-                        const double xv = F8ToF32(x_f8.Data()[(size_t)b * H + k]);
-                        gsum += xv * F8ToF32(w13_ref[e][(size_t)(2 * i) * H + k]);
-                        usum += xv * F8ToF32(w13_ref[e][(size_t)(2 * i + 1) * H + k]);
+                        const double xv = x_row[k];
+                        gsum += xv * F8ToF32(wg[k]);
+                        usum += xv * F8ToF32(wu[k]);
                     }
                     const double gv = gsum * xsc * s13_ref[e][2 * i];
                     const double uv = usum * xsc * s13_ref[e][2 * i + 1];
                     const double a = (gv / (1.0 + std::exp(-gv))) * uv * gamma;
                     const int blk = i / 128, in_blk = i % 128;
                     const int cb = blk * 128 + (in_blk & 1) * 64 + (in_blk >> 1);
-                    const double got_a = F8ToF32(act_f8.Data()[((size_t)b * topK + slot) * I + cb]) *
-                                         act_scale.Data()[((size_t)b * topK + slot) * nGroups + blk];
+                    const double got_a = F8ToF32(act_f8.Data()[draw_idx * I + cb]) *
+                                         act_scale.Data()[draw_idx * nGroups + blk];
+                    act_vals[i] = got_a;
                     err_act = std::max(err_act, std::fabs(got_a - a));
                     ref_act = std::max(ref_act, std::fabs(a));
                 }
                 for (int h = 0; h < H; h++)
                 {
                     double sum_q = 0.0;
+                    const uint8_t* w2h = &w2_ref[e][(size_t)h * I];
                     for (int i = 0; i < I; i++)
-                    {
-                        const int blk = i / 128, in_blk = i % 128;
-                        const int cb = blk * 128 + (in_blk & 1) * 64 + (in_blk >> 1);
-                        const double av = F8ToF32(act_f8.Data()[((size_t)b * topK + slot) * I + cb]) *
-                                          act_scale.Data()[((size_t)b * topK + slot) * nGroups + blk];
-                        sum_q += av * F8ToF32(w2_ref[e][(size_t)h * I + i]);
-                    }
+                        sum_q += act_vals[i] * F8ToF32(w2h[i]);
                     const double rq = sum_q * s2_ref[e][h];
-                    const double got_o = bf16ToFloat(out_bf16.Data()[((size_t)b * topK + slot) * H + h]);
+                    const double got_o = bf16ToFloat(out_bf16.Data()[draw_idx * H + h]);
                     err_out = std::max(err_out, std::fabs(got_o - rq));
                     ref_out = std::max(ref_out, std::fabs(rq));
                 }
             }
+        }
         const double r_act = err_act / std::max(ref_act, 1e-12);
         const double r_out = err_out / std::max(ref_out, 1e-12);
         const bool ok = (r_act < 0.07) && (r_out < 0.008);
