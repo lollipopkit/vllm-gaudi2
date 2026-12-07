@@ -16,6 +16,7 @@ logger = init_logger(__name__)
 
 _LOADED: bool | None = None
 _HAS_MOE_TOPK_SUM: bool | None = None
+_HAS_W4_MME_PREFILL: bool | None = None
 
 _REQUIRED_OPS = (
     "inkling2_moe_w13_situ_f8",
@@ -153,6 +154,23 @@ def has_tpc_moe_topk_sum() -> bool:
         and _gc_kernel_has_guid(b"qwen4_moe_topk_sum_bf16_gaudi2\x00")
     )
     return _HAS_MOE_TOPK_SUM
+
+
+def has_tpc_w4_mme_prefill() -> bool:
+    global _HAS_W4_MME_PREFILL
+    if _HAS_W4_MME_PREFILL is not None:
+        return _HAS_W4_MME_PREFILL
+    _HAS_W4_MME_PREFILL = (
+        _env_enabled("VLLM_HPU_QWEN4_W4_MME_PREFILL", "1")
+        and has_tpc_w4a8_moe()
+        and hasattr(torch.ops.custom_op, "qwen4_moe_bin_tiles")
+        and hasattr(torch.ops.custom_op, "qwen4_moe_w4_unpack_w13_bf16")
+        and hasattr(torch.ops.custom_op, "qwen4_moe_w4_unpack_w2_bf16")
+        and _gc_kernel_has_guid(b"qwen4_moe_bin_tiles_gaudi2\x00")
+        and _gc_kernel_has_guid(b"qwen4_moe_w4_unpack_w13_bf16_gaudi2\x00")
+        and _gc_kernel_has_guid(b"qwen4_moe_w4_unpack_w2_bf16_gaudi2\x00")
+    )
+    return _HAS_W4_MME_PREFILL
 
 
 def has_tpc_attn_res() -> bool:

@@ -716,7 +716,7 @@ class HpuGatedResidual(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def hpu_qsa_positions_1d(positions: torch.Tensor) -> torch.Tensor:
+def hpu_qsa_positions_1d(positions: torch.Tensor, num_tokens: int | None = None) -> torch.Tensor:
     """Reduce the runner's positions tensor to exact 1-D per-token ids.
 
     Accepts the layouts the pinned HPU runner delivers: plain ``[tokens]``
@@ -732,10 +732,23 @@ def hpu_qsa_positions_1d(positions: torch.Tensor) -> torch.Tensor:
     positions = positions.to(idx_dtype)
     if positions.ndim == 1:
         return positions
-    if positions.ndim == 2 and positions.shape[0] in (1, 3):
-        return positions[0]
-    if positions.ndim == 2 and positions.shape[1] == 1:
-        return positions.squeeze(1)
+    if positions.ndim == 3 and positions.shape[0] in (1, 3) and (
+        num_tokens is None or positions.shape[1] * positions.shape[2] == num_tokens
+    ):
+        return positions[0].reshape(-1)
+    if positions.ndim == 2:
+        if num_tokens is not None:
+            if positions.shape[0] in (1, 3) and positions.shape[1] == num_tokens:
+                return positions[0]
+            if positions.shape[0] == num_tokens and positions.shape[1] == 1:
+                return positions.squeeze(1)
+            if positions.numel() == num_tokens:
+                return positions.reshape(num_tokens)
+        else:
+            if positions.shape[0] in (1, 3):
+                return positions[0]
+            if positions.shape[1] == 1:
+                return positions.squeeze(1)
     raise ValueError(f"QSA RoPE positions must be [tokens], [1|3, tokens], or [tokens, 1], got {tuple(positions.shape)}")
 
 
@@ -1830,6 +1843,34 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
                 getattr(self.indexer.k_layernorm, "eps", 1e-6),
             )
         )
+        _has_qkv_rope = getattr(_fp8_tpc, "has_qwen4_qsa_qkv_norm_rope", None)
+        _q_eps = float(getattr(self.q_norm, "variance_epsilon", getattr(self.q_norm, "eps", 1e-6)))
+        _k_eps = float(getattr(self.k_norm, "variance_epsilon", getattr(self.k_norm, "eps", 1e-6)))
+        _mrope_section = getattr(self.rotary_emb, "mrope_section", None)
+        _mrope_ok = (
+            isinstance(_mrope_section, (list, tuple))
+            and len(_mrope_section) == 3
+            and all(int(s) >= 0 for s in _mrope_section)
+            and sum(int(s) for s in _mrope_section) == 32
+            and bool(getattr(self.rotary_emb, "mrope_interleaved", False))
+        )
+        self._qkv_norm_eps: float = _q_eps
+        self._mrope_s1: int = int(_mrope_section[1]) if _mrope_ok else 0
+        self._mrope_s2: int = int(_mrope_section[2]) if _mrope_ok else 0
+        self._use_tpc_qkv_norm_rope: bool = (
+            bool(_has_qkv_rope()) if callable(_has_qkv_rope) else False
+        ) and (
+            self.head_dim == 256
+            and self.num_heads > 0
+            and self.num_kv_heads > 0
+            and int(getattr(self.rotary_emb, "rotary_dim", 0)) == 64
+            and bool(getattr(self.rotary_emb, "is_neox_style", True))
+            and isinstance(self.q_norm, GemmaRMSNorm)
+            and isinstance(self.k_norm, GemmaRMSNorm)
+            and _q_eps == _k_eps
+            and _q_eps > 0.0
+            and _mrope_ok
+        )
 
         static_context = vllm_config.compilation_config.static_forward_context
         if self.layer_name in static_context:
@@ -2204,7 +2245,7 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
         toks_per_req = num_tokens // B
 
         # 1. 1-D positions (int32).
-        positions_1d = hpu_qsa_positions_1d(rope_positions)
+        positions_1d = hpu_qsa_positions_1d(rope_positions, num_tokens=num_tokens)
         pos_i32 = positions_1d[:num_tokens].to(torch.int32)
 
         # 2. Indexer Q/K projection, Q norm + RoPE.
@@ -2550,17 +2591,46 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
         else:
             qkv_in = hidden_states
         qkv, _ = self.qkv_proj(qkv_in)
-        q, k, v, gate = self._split_qkv_gate(qkv)
-        query = self.q_norm(q.view(-1, self.num_heads, self.head_dim))
-        key = self.k_norm(k.view(-1, self.num_kv_heads, self.head_dim))
         # Preserve 3D M-RoPE positions for multimodal inputs; keep native int32
         # on HPU to avoid pass_CastInt64ToInt32 miscompilation on -1-padded inputs.
         rope_positions = positions.clamp_min(0)
-        query, key = self.rotary_emb(
-            rope_positions,
-            query.reshape(-1, self.q_size),
-            key.reshape(-1, self.kv_size),
-        )
+        if (
+            self._use_tpc_qkv_norm_rope
+            and qkv.device.type == "hpu"
+            and qkv.dtype == torch.bfloat16
+            and self.q_norm.weight.dtype == torch.bfloat16
+            and self.k_norm.weight.dtype == torch.bfloat16
+        ):
+            qkv_2d = qkv.reshape(num_tokens, -1).contiguous()
+            pos_i32 = rope_positions.to(torch.int32)
+            if pos_i32.ndim == 3 and pos_i32.shape[0] == 3 and pos_i32.shape[1] * pos_i32.shape[2] == num_tokens:
+                pos_3d = pos_i32.reshape(3, num_tokens).contiguous()
+            elif pos_i32.ndim == 2 and pos_i32.shape[0] == 3 and pos_i32.shape[1] == num_tokens:
+                pos_3d = pos_i32.contiguous()
+            else:
+                pos_3d = pos_i32.reshape(1, num_tokens).expand(3, num_tokens).contiguous()
+            cos_sin_bf16 = self.rotary_emb._match_cos_sin_cache_dtype(qkv_2d).contiguous()  # noqa: SLF001
+            query, key, v, gate = torch.ops.custom_op.qwen4_qsa_qkv_norm_rope(
+                qkv_2d,
+                self.q_norm.weight.contiguous(),
+                self.k_norm.weight.contiguous(),
+                pos_3d,
+                cos_sin_bf16,
+                self._qkv_norm_eps,
+                self.num_heads,
+                self.num_kv_heads,
+                self._mrope_s1,
+                self._mrope_s2,
+            )
+        else:
+            q, k, v, gate = self._split_qkv_gate(qkv)
+            query = self.q_norm(q.view(-1, self.num_heads, self.head_dim))
+            key = self.k_norm(k.view(-1, self.num_kv_heads, self.head_dim))
+            query, key = self.rotary_emb(
+                rope_positions,
+                query.reshape(-1, self.q_size),
+                key.reshape(-1, self.kv_size),
+            )
 
         md = _get_hpu_metadata(num_tokens)
         if md is None:
@@ -2599,7 +2669,7 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
             # Maintain paged indexer side-cache for BOTH main model (10 QSA layers)
             # AND MTP drafter (1 QSA layer, state_indices=None) using slot_mapping.
             if self.max_model_len > self.indexer.token_topk and self.indexer.total_blocks > 0:
-                positions_1d = hpu_qsa_positions_1d(rope_positions)
+                positions_1d = hpu_qsa_positions_1d(rope_positions, num_tokens=num_tokens)
                 k_w = getattr(self.indexer, "_index_k_weight", None)
                 if k_w is not None and hidden_states.dtype == k_w.dtype:
                     raw_k = torch.nn.functional.linear(hidden_states, k_w)
@@ -2659,7 +2729,7 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
         if can_sparse_decode:
             return self._forward_sparse_decode(hidden_states, rope_positions, query, key, v, gate, md)
 
-        positions_1d = hpu_qsa_positions_1d(rope_positions)
+        positions_1d = hpu_qsa_positions_1d(rope_positions, num_tokens=num_tokens)
         return self._forward_sparse_or_prefill(hidden_states, positions_1d, query, key, v, gate, md)
 
 

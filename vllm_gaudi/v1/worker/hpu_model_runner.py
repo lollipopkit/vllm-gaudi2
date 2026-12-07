@@ -6525,7 +6525,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
     def _check_config(self, batch_size, seq_len, num_blocks, attn_metadata, warmup_mode):
         cfg: tuple[Any, ...] | None = None
         phase = "prompt" if attn_metadata.is_prompt else "decode"
-        cfg = (phase, batch_size, seq_len, num_blocks)
+        if self.is_qwen4_exp and attn_metadata.is_prompt:
+            # Qwen4 QSA/GDN prefill is @torch.compiler.disable; warmup_model() warms only
+            # ctx == 0 and one representative ctx > 0 per (bs, query_len).
+            cfg = (phase, batch_size, seq_len, 1 if (num_blocks or 0) > 0 else 0)
+        else:
+            cfg = (phase, batch_size, seq_len, num_blocks)
         mamba_spec_store_indices = getattr(attn_metadata, "mamba_spec_store_indices", None)
         if mamba_spec_store_indices is not None:
             # Same token rows, different mamba graphs: bs requests x T tokens.
@@ -8722,11 +8727,21 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         batch_size, num_blocks))
                     decode_num_tokens = rows_per_req
                 if not is_prompt and self.is_qwen4_exp:
-                    dense_blks_per_row = self._qwen4_indexer_budget // self.attn_block_size + 1
+                    dense_blks_per_row = max(1, cdiv(self._qwen4_indexer_budget, self.attn_block_size))
                     if num_blocks > dense_blks_per_row * max(1, batch_size):
                         sparse_ctx = self._qwen4_sparse_warmup_ctx_tokens(32, decode_num_tokens)
                         if sparse_ctx is not None:
                             ctx_tokens = sparse_ctx
+                    elif ctx_tokens is not None and self.max_model_len > self._qwen4_indexer_budget:
+                        # Keep max-dense spec-decode warmup (e.g. 16 blks/row) within
+                        # qsa_dense_decode_ok (total_seq_len + spec_k <= indexer_budget).
+                        spec_k = (int(self.speculative_config.num_speculative_tokens)
+                                  if (self.speculative_config is not None
+                                      and self.speculative_config.num_speculative_tokens)
+                                  else 0)
+                        max_dense_ctx = self._qwen4_indexer_budget - decode_num_tokens - spec_k
+                        if max_dense_ctx >= 0 and ctx_tokens > max_dense_ctx:
+                            ctx_tokens = max_dense_ctx
                 self.graphed_buckets.add(graphed_bucket)
                 if developer_settings:
                     self.log_warmup(phase, idx, num_candidates, batch_size, seq_len, num_blocks)
@@ -9658,6 +9673,75 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.graphed_buckets = saved_graphed
         logger.info("Validation warmup complete.")
 
+    def _compact_qwen4_decode_buckets(self) -> None:
+        """Coarsen Qwen4 non-contiguous dense-PA decode block buckets to power-of-2
+        multiples of row count ({2, 4, 8, 16} * rows) plus one sparse sentinel per row
+        count when max_model_len > indexer_budget.
+
+        Dense flat_pa is only used up to _qwen4_indexer_budget (2048 tokens = 16 blocks/row);
+        above that, QSA switches to sparse decode with a 1-block/row flat_pa placeholder.
+        Default exponential + spec-decode bucketing interleaves ctx and ctx*T into 12-14
+        narrow buckets per row count, causing 5-6 redundant compilations during short-context
+        spec decode. Coarsening both seed and spec-row buckets uniformly prevents collisions
+        between drafter/T=1 and target spec-row sizes.
+        """
+        if (not self.is_qwen4_exp
+                or self.use_contiguous_pa
+                or self.is_pooling_model
+                or get_config().VLLM_BUCKETING_FROM_FILE
+                or os.environ.get("VLLM_HPU_QWEN4_COMPACT_DECODE_BUCKETS", "1") == "0"):
+            return
+        manager = self.bucketing_manager
+        if not manager.decode_buckets:
+            return
+
+        decode_block_size = self.attn_block_size
+        max_blks_per_row = max(1, cdiv(self.max_model_len, decode_block_size))
+        dense_blks_per_row = min(max_blks_per_row, max(1, cdiv(self._qwen4_indexer_budget, decode_block_size)))
+        has_sparse = self.max_model_len > self._qwen4_indexer_budget
+
+        mults: list[int] = []
+        m = 2
+        while m < dense_blks_per_row:
+            mults.append(m)
+            m *= 2
+        mults.append(dense_blks_per_row)
+
+        def _build_for_rows(
+            row_sizes: list[int],
+            orig_buckets: list[tuple[int, int, int]],
+        ) -> list[tuple[int, int, int]]:
+            orig_max_by_bs: dict[int, int] = {}
+            for b, _, c in orig_buckets:
+                if b not in orig_max_by_bs or c > orig_max_by_bs[b]:
+                    orig_max_by_bs[b] = c
+            out: set[tuple[int, int, int]] = set()
+            for rows in row_sizes:
+                for mult in mults:
+                    out.add((rows, 1, rows * mult))
+                if has_sparse:
+                    sparse_sentinel = max(
+                        (dense_blks_per_row + 1) * rows,
+                        orig_max_by_bs.get(rows, rows * max_blks_per_row),
+                    )
+                    out.add((rows, 1, sparse_sentinel))
+            return sorted(out)
+
+        if manager.seed_decode_buckets is not None:
+            seed_bss = sorted({bs for bs, _, _ in manager.seed_decode_buckets})
+            new_seed = _build_for_rows(seed_bss, manager.seed_decode_buckets)
+            num_tokens = 1 + int(manager.num_speculative_tokens or 0)
+            all_rows = sorted(set(seed_bss) | {bs * num_tokens for bs in seed_bss})
+            new_decode = _build_for_rows(all_rows, manager.decode_buckets)
+            manager.seed_decode_buckets = new_seed
+            manager.decode_buckets = new_decode
+        else:
+            all_rows = sorted({bs for bs, _, _ in manager.decode_buckets})
+            manager.decode_buckets = _build_for_rows(all_rows, manager.decode_buckets)
+
+        manager._fallback_max_ctx = max((ctx for _, _, ctx in manager.decode_buckets), default=0)
+        manager.log_generate_info(False)
+
     @torch.inference_mode()
     def warmup_model(self) -> None:
         if not self.enable_bucketing:
@@ -9700,6 +9784,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 self.bucketing_manager.generate_decode_buckets()
             finally:
                 self.bucketing_manager.block_size = saved_block_size
+            self._compact_qwen4_decode_buckets()
         else:
             self.bucketing_manager.decode_buckets = []
 
@@ -9871,7 +9956,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         # QSA switches to sparse decode above indexer_budget and caps flat_pa to
                         # 1 block/row there. Warm dense buckets up to indexer_budget plus 1
                         # representative sparse bucket per bs to avoid 262K flat_pa warmup bloat.
-                        dense_blks_per_row = self._qwen4_indexer_budget // self.attn_block_size + 1
+                        dense_blks_per_row = max(1, cdiv(self._qwen4_indexer_budget, self.attn_block_size))
                         filtered_decode: list[tuple[int, int, int]] = []
                         smallest_sparse_by_bs: dict[tuple[int, int], int] = {}
                         for bs, qlen, nblks in decode_buckets:

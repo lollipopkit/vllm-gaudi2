@@ -14,6 +14,15 @@ struct Qwen4QsaIndexerPrepParams
     int attnBlockSize;
     int padSlotStart;
 };
+
+struct Qwen4QsaQkvNormRopeParams
+{
+    float eps;
+    int numHeads;
+    int numKvHeads;
+    int mropeS1;
+    int mropeS2;
+};
 }  // namespace gaudi2_fp8_params
 
 #ifndef GAUDI2_FP8_OPS_PARAMS_ONLY
@@ -158,6 +167,19 @@ public:
     static constexpr int kRingCap = 8;
     static constexpr int kRotaryDim = 64;
     using Params = gaudi2_fp8_params::Qwen4QsaIndexerPrepParams;
+
+    tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out_defs);
+};
+
+class Qwen4QsaQkvNormRopeGaudi2
+{
+public:
+    static constexpr const char* kGuid = "qwen4_qsa_qkv_norm_rope_gaudi2";
+    static constexpr int kHeadDim = 256;
+    static constexpr int kRotaryDim = 64;
+    using Params = gaudi2_fp8_params::Qwen4QsaQkvNormRopeParams;
 
     tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);
     tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,

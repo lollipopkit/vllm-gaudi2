@@ -31,6 +31,7 @@ _LOADED: bool | None = None
 _HAS_GDN_PREP_VERIFY: bool | None = None
 _HAS_QWEN4_MOE_SOFTMAX_TOPK: bool | None = None
 _HAS_QWEN4_QSA_INDEXER_PREP: bool | None = None
+_HAS_QWEN4_QSA_QKV_NORM_ROPE: bool | None = None
 _SILU_REGISTERED: bool = False
 # Cached as plain ints so torch.compile graphs never read os.environ inside forward().
 _MIN_ROWS: int = gaudi_envs.VLLM_HPU_GAUDI2_FP8_TPC_MIN_ROWS
@@ -254,6 +255,19 @@ def has_qwen4_qsa_indexer_prep() -> bool:
         and _gc_kernel_has_guid(b"qwen4_qsa_indexer_prep_gaudi2\x00")
     )
     return _HAS_QWEN4_QSA_INDEXER_PREP
+
+
+def has_qwen4_qsa_qkv_norm_rope() -> bool:
+    global _HAS_QWEN4_QSA_QKV_NORM_ROPE
+    if _HAS_QWEN4_QSA_QKV_NORM_ROPE is not None:
+        return _HAS_QWEN4_QSA_QKV_NORM_ROPE
+    _HAS_QWEN4_QSA_QKV_NORM_ROPE = (
+        os.environ.get("VLLM_HPU_QWEN4_TPC_QKV_ROPE", "1") != "0"
+        and ensure_gaudi2_fp8_tpc_loaded()
+        and hasattr(torch.ops.custom_op, "qwen4_qsa_qkv_norm_rope")
+        and _gc_kernel_has_guid(b"qwen4_qsa_qkv_norm_rope_gaudi2\x00")
+    )
+    return _HAS_QWEN4_QSA_QKV_NORM_ROPE
 
 
 def _silu_mul_f8_supported(act_fn: torch.nn.Module, x: torch.Tensor, linear: LinearBase) -> bool:

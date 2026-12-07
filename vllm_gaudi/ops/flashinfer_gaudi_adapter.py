@@ -86,7 +86,7 @@ def maybe_run_gdn_prefill(
     prefill_seq_len: int,
     scale: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
-    """Run the single-sequence Qwen3.8 TP1 FlashQLA prefill tactic."""
+    """Run the single-sequence FlashQLA GDN prefill tactic for compatible grouped-head shapes."""
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         return None
     if q.dtype != torch.bfloat16 or k.dtype != torch.bfloat16 or v.dtype != torch.bfloat16:
@@ -94,10 +94,12 @@ def maybe_run_gdn_prefill(
     if tuple(q.shape) != tuple(k.shape) or q.shape[0] != 1 or v.shape[0] != 1:
         return None
     shape = _GDN_PREFILL_TACTIC["model_shape"]
-    if (q.shape[1] != v.shape[1] or q.shape[2] != shape["key_heads"] or v.shape[2] != shape["value_heads"]
-            or q.shape[3] != shape["key_dim"] or v.shape[3] != shape["value_dim"]):
+    if (q.shape[1] != v.shape[1] or q.shape[2] <= 0 or v.shape[2] < q.shape[2]
+            or (v.shape[2] % q.shape[2]) != 0 or q.shape[3] != shape["key_dim"]
+            or v.shape[3] != shape["value_dim"]):
         return None
     value_heads = v.shape[2]
+    has_repeated_qk = value_heads > q.shape[2]
     if tuple(log_decay.shape) != (1, q.shape[1], value_heads) or tuple(beta.shape) != (1, q.shape[1], value_heads):
         return None
     if log_decay.dtype != torch.float32:
@@ -122,7 +124,7 @@ def maybe_run_gdn_prefill(
         neumann_iters=int(tuning["neumann_iters"]),
         fused_state_matmul=bool(tuning["fused_state_matmul"]),
         recursive_solver_base=int(tuning["recursive_solver_base"]),
-        compact_repeated_kkt=bool(tuning["compact_repeated_kkt"]),
+        compact_repeated_kkt=bool(tuning["compact_repeated_kkt"]) and has_repeated_qk,
         # Shared with the general path: an eager (dynamo-disabled) l2norm splits every GDN decoder layer graph.
         compile_qk_l2norm=COMPILE_QK_L2NORM,
         flashqla_reformulation=bool(tuning["flashqla_reformulation"]),
@@ -130,7 +132,7 @@ def maybe_run_gdn_prefill(
         compute_dtype=_GDN_PREFILL_DTYPES[tuning["compute_dtype"]],
         solve_in_fp32=bool(tuning["solve_in_fp32"]),
         state_in_fp32=bool(tuning["state_in_fp32"]),
-        preserve_compact_qk=bool(tuning["preserve_compact_qk"]),
+        preserve_compact_qk=bool(tuning["preserve_compact_qk"]) and has_repeated_qk,
         masked_triangular_decay=bool(tuning["masked_triangular_decay"]),
     )
 

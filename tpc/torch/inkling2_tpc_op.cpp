@@ -55,6 +55,12 @@ constexpr const char* kQwen4W4A8W2Schema = "custom_op::qwen4_moe_w4a8_w2";
 constexpr const char* kQwen4W4A8W2Guid = "qwen4_moe_w4a8_w2_gaudi2";
 constexpr const char* kQwen4MoeTopkSumSchema = "custom_op::qwen4_moe_topk_sum_bf16";
 constexpr const char* kQwen4MoeTopkSumGuid = "qwen4_moe_topk_sum_bf16_gaudi2";
+constexpr const char* kQwen4MoeBinTilesSchema = "custom_op::qwen4_moe_bin_tiles";
+constexpr const char* kQwen4MoeBinTilesGuid = "qwen4_moe_bin_tiles_gaudi2";
+constexpr const char* kQwen4W4UnpackW13Schema = "custom_op::qwen4_moe_w4_unpack_w13_bf16";
+constexpr const char* kQwen4W4UnpackW13Guid = "qwen4_moe_w4_unpack_w13_bf16_gaudi2";
+constexpr const char* kQwen4W4UnpackW2Schema = "custom_op::qwen4_moe_w4_unpack_w2_bf16";
+constexpr const char* kQwen4W4UnpackW2Guid = "qwen4_moe_w4_unpack_w2_bf16_gaudi2";
 
 using W13Params = inkling2_tpc::MoeW13Params;
 using GroupExpertsParams = inkling2_tpc::MoeGroupExpertsParams;
@@ -72,6 +78,7 @@ using BlendRmsF8Params = inkling2_tpc::BlendRmsF8Params;
 using PagedAttnParams = inkling2_tpc::RelPagedAttnParams;
 using Qwen4W4A8W13Params = qwen4_w4a8_tpc::W13Params;
 using Qwen4W4A8W2Params = qwen4_w4a8_tpc::W2Params;
+using Qwen4MoeBinTilesParams = qwen4_w4a8_tpc::BinTilesParams;
 
 // ---- Output meta & param fillers ----
 
@@ -187,6 +194,57 @@ habana::PartialOutputMetaDataVector Qwen4MoeTopkSumOutputMeta(const at::Stack& i
 {
     const auto partial = inputs[0].toTensor();  // [M, topK, H]
     return {{c10::ScalarType::BFloat16, {partial.size(0), partial.size(2)}}};
+}
+
+habana::PartialOutputMetaDataVector Qwen4MoeBinTilesOutputMeta(const at::Stack& inputs)
+{
+    const auto local_ids = inputs[0].toTensor();
+    const int64_t m = local_ids.size(0);
+    const int64_t top_k = local_ids.size(1);
+    const int64_t tile_m = inputs[3].toInt();
+    const int64_t max_tiles = inputs[4].toInt();
+    const int64_t total_slots = max_tiles * tile_m;
+    return {{c10::ScalarType::Int, {max_tiles}},
+            {c10::ScalarType::Int, {total_slots}},
+            {c10::ScalarType::Int, {m, top_k}},
+            {c10::ScalarType::Float, {total_slots}}};
+}
+
+std::shared_ptr<void> FillQwen4MoeBinTilesParams(const at::Stack& inputs, size_t& size)
+{
+    HPU_PARAMS_STUB(Qwen4MoeBinTilesParams);
+    params->numExperts = static_cast<int32_t>(inputs[2].toInt());
+    params->tileM = static_cast<int32_t>(inputs[3].toInt());
+    params->maxTiles = static_cast<int32_t>(inputs[4].toInt());
+    return params;
+}
+
+habana::PartialOutputMetaDataVector Qwen4W4UnpackW13OutputMeta(const at::Stack& inputs)
+{
+    const auto w13 = inputs[0].toTensor();  // [E, nBlks, H/2, 256]
+    const int64_t e = w13.size(0);
+    const int64_t inter = w13.size(1) * 128;
+    const int64_t h = w13.size(2) * 2;
+    return {{c10::ScalarType::BFloat16, {e, h, 2, inter}}};
+}
+
+habana::PartialOutputMetaDataVector Qwen4W4UnpackW2OutputMeta(const at::Stack& inputs)
+{
+    const auto w2 = inputs[0].toTensor();  // [E, nBlks, I/2, 256]
+    const int64_t e = w2.size(0);
+    const int64_t h = w2.size(1) * 256;
+    const int64_t inter = w2.size(2) * 2;
+    return {{c10::ScalarType::BFloat16, {e, inter, h}}};
+}
+
+std::shared_ptr<void> FillQwen4W4UnpackParams(const at::Stack& inputs, size_t& size)
+{
+    HPU_PARAMS_STUB(Qwen4W4A8W2Params);
+    params->lut[0] = static_cast<int32_t>(static_cast<uint32_t>(inputs[2].toInt()));
+    params->lut[1] = static_cast<int32_t>(static_cast<uint32_t>(inputs[3].toInt()));
+    params->lut[2] = static_cast<int32_t>(static_cast<uint32_t>(inputs[4].toInt()));
+    params->lut[3] = static_cast<int32_t>(static_cast<uint32_t>(inputs[5].toInt()));
+    return params;
 }
 
 std::shared_ptr<void> FillNoParams(const at::Stack&, size_t& size)
@@ -447,6 +505,12 @@ bool Register()
                                             FillQwen4W4A8W2Params);
     habana::custom_op::registerUserCustomOp(kQwen4MoeTopkSumSchema, kQwen4MoeTopkSumGuid, Qwen4MoeTopkSumOutputMeta,
                                             FillNoParams);
+    habana::custom_op::registerUserCustomOp(kQwen4MoeBinTilesSchema, kQwen4MoeBinTilesGuid,
+                                            Qwen4MoeBinTilesOutputMeta, FillQwen4MoeBinTilesParams);
+    habana::custom_op::registerUserCustomOp(kQwen4W4UnpackW13Schema, kQwen4W4UnpackW13Guid,
+                                            Qwen4W4UnpackW13OutputMeta, FillQwen4W4UnpackParams);
+    habana::custom_op::registerUserCustomOp(kQwen4W4UnpackW2Schema, kQwen4W4UnpackW2Guid,
+                                            Qwen4W4UnpackW2OutputMeta, FillQwen4W4UnpackParams);
     return true;
 }
 
@@ -827,6 +891,86 @@ at::Tensor Qwen4MoeTopkSumBf16Meta(at::Tensor partial_bf16)
     return partial_bf16.new_empty_symint({partial_bf16.sym_size(0), partial_bf16.sym_size(2)},
                                          partial_bf16.options().dtype(c10::ScalarType::BFloat16));
 }
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> Qwen4MoeBinTiles(
+    at::Tensor local_ids, at::Tensor local_w, int64_t num_experts, int64_t tile_m, int64_t max_tiles)
+{
+    TORCH_CHECK(local_ids.dim() == 2 && local_ids.is_contiguous() &&
+                    local_ids.scalar_type() == c10::ScalarType::Int,
+                "qwen4_moe_bin_tiles expects contiguous 2D int32 local_ids [M, topK]");
+    TORCH_CHECK(local_w.dim() == 2 && local_w.is_contiguous() &&
+                    local_w.scalar_type() == c10::ScalarType::Float &&
+                    local_w.sizes() == local_ids.sizes(),
+                "qwen4_moe_bin_tiles expects contiguous 2D float32 local_w matching local_ids shape");
+    const int64_t m = local_ids.size(0);
+    const int64_t top_k = local_ids.size(1);
+    TORCH_CHECK(m > 0 && top_k > 0 && num_experts >= 1 && num_experts <= 256 && tile_m >= 1,
+                "qwen4_moe_bin_tiles invalid dimensions");
+    const int64_t min_max_tiles = (m * top_k + tile_m - 1) / tile_m + num_experts;
+    TORCH_CHECK(max_tiles >= min_max_tiles,
+                "qwen4_moe_bin_tiles max_tiles below pigeonhole lower bound");
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kQwen4MoeBinTilesSchema);
+    auto outs = op.execute({local_ids, local_w, num_experts, tile_m, max_tiles});
+    return {outs[0], outs[1], outs[2], outs[3]};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> Qwen4MoeBinTilesMeta(
+    at::Tensor local_ids, at::Tensor, int64_t, int64_t tile_m, int64_t max_tiles)
+{
+    auto i_opts = local_ids.options().dtype(c10::ScalarType::Int);
+    auto f_opts = local_ids.options().dtype(c10::ScalarType::Float);
+    const int64_t total_slots = max_tiles * tile_m;
+    return {local_ids.new_empty({max_tiles}, i_opts),
+            local_ids.new_empty({total_slots}, i_opts),
+            local_ids.new_empty_symint({local_ids.sym_size(0), local_ids.sym_size(1)}, i_opts),
+            local_ids.new_empty({total_slots}, f_opts)};
+}
+
+at::Tensor Qwen4MoeW4UnpackW13Bf16(at::Tensor w13_w4_packed, at::Tensor s13_packed,
+                                   int64_t lut0, int64_t lut1, int64_t lut2, int64_t lut3)
+{
+    TORCH_CHECK(w13_w4_packed.dim() == 4 && w13_w4_packed.is_contiguous() &&
+                    w13_w4_packed.scalar_type() == c10::ScalarType::Byte && w13_w4_packed.size(3) == 256,
+                "qwen4_moe_w4_unpack_w13_bf16 expects contiguous uint8 [E, nBlks, H/2, 256]");
+    TORCH_CHECK(s13_packed.dim() == 3 && s13_packed.is_contiguous() &&
+                    s13_packed.scalar_type() == c10::ScalarType::Float,
+                "qwen4_moe_w4_unpack_w13_bf16 expects contiguous float32 s13_packed [E, nWGroups, 2*I]");
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kQwen4W4UnpackW13Schema);
+    return op.execute({w13_w4_packed, s13_packed, lut0, lut1, lut2, lut3})[0];
+}
+
+at::Tensor Qwen4MoeW4UnpackW13Bf16Meta(at::Tensor w13_w4_packed, at::Tensor,
+                                       int64_t, int64_t, int64_t, int64_t)
+{
+    const auto e = w13_w4_packed.sym_size(0);
+    const auto inter = w13_w4_packed.sym_size(1) * 128;
+    const auto h = w13_w4_packed.sym_size(2) * 2;
+    return w13_w4_packed.new_empty_symint({e, h, 2, inter},
+                                          w13_w4_packed.options().dtype(c10::ScalarType::BFloat16));
+}
+
+at::Tensor Qwen4MoeW4UnpackW2Bf16(at::Tensor w2_w4_packed, at::Tensor s2_packed,
+                                  int64_t lut0, int64_t lut1, int64_t lut2, int64_t lut3)
+{
+    TORCH_CHECK(w2_w4_packed.dim() == 4 && w2_w4_packed.is_contiguous() &&
+                    w2_w4_packed.scalar_type() == c10::ScalarType::Byte && w2_w4_packed.size(3) == 256,
+                "qwen4_moe_w4_unpack_w2_bf16 expects contiguous uint8 [E, nBlks, I/2, 256]");
+    TORCH_CHECK(s2_packed.dim() == 3 && s2_packed.is_contiguous() &&
+                    s2_packed.scalar_type() == c10::ScalarType::Float,
+                "qwen4_moe_w4_unpack_w2_bf16 expects contiguous float32 s2_packed [E, nWGroups, H]");
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kQwen4W4UnpackW2Schema);
+    return op.execute({w2_w4_packed, s2_packed, lut0, lut1, lut2, lut3})[0];
+}
+
+at::Tensor Qwen4MoeW4UnpackW2Bf16Meta(at::Tensor w2_w4_packed, at::Tensor,
+                                      int64_t, int64_t, int64_t, int64_t)
+{
+    const auto e = w2_w4_packed.sym_size(0);
+    const auto h = w2_w4_packed.sym_size(1) * 256;
+    const auto inter = w2_w4_packed.sym_size(2) * 2;
+    return w2_w4_packed.new_empty_symint({e, inter, h},
+                                         w2_w4_packed.options().dtype(c10::ScalarType::BFloat16));
+}
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(custom_op, m)
@@ -878,6 +1022,12 @@ TORCH_LIBRARY_FRAGMENT(custom_op, m)
     m.def("qwen4_moe_w4a8_w2(Tensor act_i32, Tensor act_scale, Tensor w2_w4_packed, Tensor s2_packed, "
           "Tensor group_meta, Tensor group_count, int lut0, int lut1, int lut2, int lut3) -> Tensor");
     m.def("qwen4_moe_topk_sum_bf16(Tensor partial_bf16) -> Tensor");
+    m.def("qwen4_moe_bin_tiles(Tensor local_ids, Tensor local_w, int num_experts, int tile_m, int max_tiles) -> "
+          "(Tensor, Tensor, Tensor, Tensor)");
+    m.def("qwen4_moe_w4_unpack_w13_bf16(Tensor w13_w4_packed, Tensor s13_packed, int lut0, int lut1, "
+          "int lut2, int lut3) -> Tensor");
+    m.def("qwen4_moe_w4_unpack_w2_bf16(Tensor w2_w4_packed, Tensor s2_packed, int lut0, int lut1, "
+          "int lut2, int lut3) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(custom_op, HPU, m)
 {
@@ -902,6 +1052,9 @@ TORCH_LIBRARY_IMPL(custom_op, HPU, m)
     m.impl("qwen4_moe_w4a8_w13", Qwen4MoeW4A8W13);
     m.impl("qwen4_moe_w4a8_w2", Qwen4MoeW4A8W2);
     m.impl("qwen4_moe_topk_sum_bf16", Qwen4MoeTopkSumBf16);
+    m.impl("qwen4_moe_bin_tiles", Qwen4MoeBinTiles);
+    m.impl("qwen4_moe_w4_unpack_w13_bf16", Qwen4MoeW4UnpackW13Bf16);
+    m.impl("qwen4_moe_w4_unpack_w2_bf16", Qwen4MoeW4UnpackW2Bf16);
 }
 TORCH_LIBRARY_IMPL(custom_op, Meta, m)
 {
@@ -926,6 +1079,9 @@ TORCH_LIBRARY_IMPL(custom_op, Meta, m)
     m.impl("qwen4_moe_w4a8_w13", Qwen4MoeW4A8W13Meta);
     m.impl("qwen4_moe_w4a8_w2", Qwen4MoeW4A8W2Meta);
     m.impl("qwen4_moe_topk_sum_bf16", Qwen4MoeTopkSumBf16Meta);
+    m.impl("qwen4_moe_bin_tiles", Qwen4MoeBinTilesMeta);
+    m.impl("qwen4_moe_w4_unpack_w13_bf16", Qwen4MoeW4UnpackW13Bf16Meta);
+    m.impl("qwen4_moe_w4_unpack_w2_bf16", Qwen4MoeW4UnpackW2Bf16Meta);
 }
 
 static const bool kRegistered = Register();

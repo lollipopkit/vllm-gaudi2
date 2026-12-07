@@ -791,6 +791,437 @@ int TestTopkSumBf16(int H, int topK, int M)
            H, topK, M, cyc, rel, maxUlp, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
+
+static int Bf16UlpDiff(uint16_t a, uint16_t b)
+{
+    const float fa = bf16ToFloat(a);
+    const float fb = bf16ToFloat(b);
+    if (fa == 0.0f && fb == 0.0f)
+        return 0;
+    if ((a & 0x8000u) == (b & 0x8000u))
+        return std::abs(static_cast<int>(a) - static_cast<int>(b));
+    return (std::fabs(fa - fb) <= 1e-6f) ? 1 : 99;
+}
+
+int TestW4UnpackBf16(int H, int I, int E)
+{
+    const int twoI = 2 * I;
+    const int nW13Blks = I / 128;
+    const int nW2Blks = H / 256;
+    const int nW13G128 = H / 128;
+    const int nW2G128 = I / 128;
+
+    std::mt19937 rng(9091 + H * 3 + I * 7 + E * 13);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+
+    const uint64_t w13W4Sz[] = {256u, (uint64_t)(H / 2), (uint64_t)nW13Blks, (uint64_t)E};
+    const uint64_t w2W4Sz[] = {256u, (uint64_t)(I / 2), (uint64_t)nW2Blks, (uint64_t)E};
+    const uint64_t s13PcSz[] = {(uint64_t)twoI, 1u, (uint64_t)E};
+    const uint64_t s2PcSz[] = {(uint64_t)H, 1u, (uint64_t)E};
+    const uint64_t s13G128Sz[] = {(uint64_t)twoI, (uint64_t)nW13G128, (uint64_t)E};
+    const uint64_t s2G128Sz[] = {(uint64_t)H, (uint64_t)nW2G128, (uint64_t)E};
+    const uint64_t w13OutSz[] = {(uint64_t)I, 2u, (uint64_t)H, (uint64_t)E};
+    const uint64_t w2OutSz[] = {(uint64_t)H, (uint64_t)I, (uint64_t)E};
+
+    test::Tensor<uint8_t, 4> w13_w4_packed(w13W4Sz), w2_w4_packed(w2W4Sz);
+    test::Tensor<float, 3> s13_pc(s13PcSz), s2_pc(s2PcSz);
+    test::Tensor<float, 3> s13_g128(s13G128Sz), s2_g128(s2G128Sz);
+    test::Tensor<uint16_t, 4> w13_bf16(w13OutSz);
+    test::Tensor<uint16_t, 3> w2_bf16(w2OutSz);
+
+    // Reference weights matching hpu_moe_combine.py:402-450:
+    //   w13_nib_ref[e, row, k] where row in [0..I) is gate and row in [I..2I) is up.
+    //   w2_nib_ref[e, h, i] in standard [E, H, I] order.
+    std::vector<uint8_t> w13_nib_ref((size_t)E * twoI * H);
+    std::vector<uint8_t> w2_nib_ref((size_t)E * H * I);
+    std::vector<float> s13_pc_ref((size_t)E * twoI);
+    std::vector<float> s2_pc_ref((size_t)E * H);
+    std::vector<float> s13_g128_ref((size_t)E * nW13G128 * twoI);
+    std::vector<float> s2_g128_ref((size_t)E * nW2G128 * H);
+
+    for (int e = 0; e < E; e++)
+    {
+        for (int r = 0; r < twoI; r++)
+        {
+            s13_pc_ref[(size_t)e * twoI + r] = 0.002f + 0.005f * std::fabs(u(rng));
+            for (int kg = 0; kg < nW13G128; kg++)
+                s13_g128_ref[((size_t)e * nW13G128 + kg) * twoI + r] = 0.002f + 0.005f * std::fabs(u(rng));
+            for (int k = 0; k < H; k++)
+                w13_nib_ref[((size_t)e * twoI + r) * H + k] = static_cast<uint8_t>(rng() & 0xFu);
+        }
+        for (int blk = 0; blk < nW13Blks; blk++)
+        {
+            for (int j = 0; j < 64; j++)
+            {
+                const int i_e = blk * 128 + 2 * j;
+                const int i_o = i_e + 1;
+                const int rows[4] = {i_e, i_o, I + i_e, I + i_o};
+                for (int r = 0; r < 4; r++)
+                {
+                    s13_pc.Data()[(size_t)e * twoI + blk * 256 + r * 64 + j] = s13_pc_ref[(size_t)e * twoI + rows[r]];
+                    for (int kg = 0; kg < nW13G128; kg++)
+                    {
+                        const size_t sd = ((size_t)e * nW13G128 + kg) * twoI + blk * 256 + r * 64 + j;
+                        s13_g128.Data()[sd] = s13_g128_ref[((size_t)e * nW13G128 + kg) * twoI + rows[r]];
+                    }
+                }
+                for (int kp = 0; kp < H / 2; kp++)
+                {
+                    const int k0 = 2 * kp;
+                    const int k1 = k0 + 1;
+                    const size_t dst = (((size_t)e * nW13Blks + blk) * (H / 2) + kp) * 256 + 4 * j;
+                    for (int r = 0; r < 4; r++)
+                    {
+                        const uint8_t q0 = w13_nib_ref[((size_t)e * twoI + rows[r]) * H + k0];
+                        const uint8_t q1 = w13_nib_ref[((size_t)e * twoI + rows[r]) * H + k1];
+                        w13_w4_packed.Data()[dst + r] = static_cast<uint8_t>((q1 << 4) | (q0 & 0xFu));
+                    }
+                }
+            }
+        }
+
+        for (int h = 0; h < H; h++)
+        {
+            s2_pc_ref[(size_t)e * H + h] = 0.002f + 0.005f * std::fabs(u(rng));
+            for (int sg = 0; sg < nW2G128; sg++)
+                s2_g128_ref[((size_t)e * nW2G128 + sg) * H + h] = 0.002f + 0.005f * std::fabs(u(rng));
+            for (int i = 0; i < I; i++)
+                w2_nib_ref[((size_t)e * H + h) * I + i] = static_cast<uint8_t>(rng() & 0xFu);
+        }
+        for (int blk = 0; blk < nW2Blks; blk++)
+        {
+            for (int j = 0; j < 64; j++)
+            {
+                const int rows[4] = {
+                    blk * 256 + 2 * j,
+                    blk * 256 + 2 * j + 1,
+                    blk * 256 + 128 + 2 * j,
+                    blk * 256 + 128 + 2 * j + 1,
+                };
+                for (int r = 0; r < 4; r++)
+                {
+                    s2_pc.Data()[(size_t)e * H + blk * 256 + r * 64 + j] = s2_pc_ref[(size_t)e * H + rows[r]];
+                    for (int sg = 0; sg < nW2G128; sg++)
+                    {
+                        const size_t sd = ((size_t)e * nW2G128 + sg) * H + blk * 256 + r * 64 + j;
+                        s2_g128.Data()[sd] = s2_g128_ref[((size_t)e * nW2G128 + sg) * H + rows[r]];
+                    }
+                }
+                for (int g = 0; g < nW2G128; g++)
+                {
+                    for (int eo = 0; eo < 2; eo++)
+                    {
+                        for (int qp = 0; qp < 32; qp++)
+                        {
+                            const int q0_idx = 2 * qp;
+                            const int q1_idx = q0_idx + 1;
+                            const int orig_i0 = g * 128 + 2 * q0_idx + eo;
+                            const int orig_i1 = g * 128 + 2 * q1_idx + eo;
+                            const int pack_kp = g * 64 + eo * 32 + qp;
+                            const size_t dst = (((size_t)e * nW2Blks + blk) * (I / 2) + pack_kp) * 256 + 4 * j;
+                            for (int r = 0; r < 4; r++)
+                            {
+                                const uint8_t n0 = w2_nib_ref[((size_t)e * H + rows[r]) * I + orig_i0];
+                                const uint8_t n1 = w2_nib_ref[((size_t)e * H + rows[r]) * I + orig_i1];
+                                w2_w4_packed.Data()[dst + r] = static_cast<uint8_t>((n1 << 4) | (n0 & 0xFu));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const ModeConfig modes[] = {
+        {"FP4_E2M1_G128", qwen4_w4a8_tpc::kFp4E2M1Lut, true},
+        {"INT4_SYM_G128", qwen4_w4a8_tpc::kInt4Lut, true},
+        {"INT4_SYM_PC  ", qwen4_w4a8_tpc::kInt4Lut, false},
+    };
+
+    for (const auto& mode : modes)
+    {
+        auto& s13_t = mode.group128 ? s13_g128 : s13_pc;
+        auto& s2_t = mode.group128 ? s2_g128 : s2_pc;
+
+        unsigned cyc_w13 = 0, cyc_w2 = 0;
+        {
+            tpc_lib_api::HabanaKernelParams in = {};
+            tpc_lib_api::HabanaKernelInstantiation inst = {};
+            std::vector<tpc_lib_api::Tensor> ins(2), outs(1);
+            std::vector<tpc_lib_api::TensorAccessPattern> iap(2), oap(1);
+            std::vector<char> elf(1 << 20);
+            in.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+            in.maxAvailableTpc = 24;
+            strcpy(in.guid.name, Qwen4MoeW4UnpackW13Bf16Gaudi2::kGuid);
+            in.inputTensors = ins.data();
+            in.inputTensorNr = 2;
+            in.outputTensors = outs.data();
+            in.outputTensorNr = 1;
+            Describe(&ins[0], tpc_lib_api::DATA_U8, w13_w4_packed);
+            Describe(&ins[1], tpc_lib_api::DATA_F32, s13_t);
+            Describe(&outs[0], tpc_lib_api::DATA_BF16, w13_bf16);
+            Qwen4MoeW4UnpackW13Bf16Gaudi2::Params p = {{mode.lut[0], mode.lut[1], mode.lut[2], mode.lut[3]}};
+            in.nodeParams.nodeParams = &p;
+            in.nodeParams.nodeParamsSize = sizeof(p);
+            inst.inputTensorAccessPattern = iap.data();
+            inst.outputTensorAccessPattern = oap.data();
+            inst.kernel.kernelElf = elf.data();
+            inst.kernel.elfSize = elf.size();
+            if (InstantiateTpcKernel(&in, &inst) != tpc_lib_api::GLUE_SUCCESS)
+            {
+                printf("w4_unpack_w13_bf16 glue failed (%s)\n", mode.name);
+                return 1;
+            }
+            std::vector<TensorDesc2> d = {w13_w4_packed.GetTensorDescriptor(), s13_t.GetTensorDescriptor(),
+                                          w13_bf16.GetTensorDescriptor()};
+            VPEStats st;
+            cyc_w13 = tpc_tests::RunSimulation(in, inst, d, st);
+        }
+        {
+            tpc_lib_api::HabanaKernelParams in = {};
+            tpc_lib_api::HabanaKernelInstantiation inst = {};
+            std::vector<tpc_lib_api::Tensor> ins(2), outs(1);
+            std::vector<tpc_lib_api::TensorAccessPattern> iap(2), oap(1);
+            std::vector<char> elf(1 << 20);
+            in.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+            in.maxAvailableTpc = 24;
+            strcpy(in.guid.name, Qwen4MoeW4UnpackW2Bf16Gaudi2::kGuid);
+            in.inputTensors = ins.data();
+            in.inputTensorNr = 2;
+            in.outputTensors = outs.data();
+            in.outputTensorNr = 1;
+            Describe(&ins[0], tpc_lib_api::DATA_U8, w2_w4_packed);
+            Describe(&ins[1], tpc_lib_api::DATA_F32, s2_t);
+            Describe(&outs[0], tpc_lib_api::DATA_BF16, w2_bf16);
+            Qwen4MoeW4UnpackW2Bf16Gaudi2::Params p = {{mode.lut[0], mode.lut[1], mode.lut[2], mode.lut[3]}};
+            in.nodeParams.nodeParams = &p;
+            in.nodeParams.nodeParamsSize = sizeof(p);
+            inst.inputTensorAccessPattern = iap.data();
+            inst.outputTensorAccessPattern = oap.data();
+            inst.kernel.kernelElf = elf.data();
+            inst.kernel.elfSize = elf.size();
+            if (InstantiateTpcKernel(&in, &inst) != tpc_lib_api::GLUE_SUCCESS)
+            {
+                printf("w4_unpack_w2_bf16 glue failed (%s)\n", mode.name);
+                return 1;
+            }
+            std::vector<TensorDesc2> d = {w2_w4_packed.GetTensorDescriptor(), s2_t.GetTensorDescriptor(),
+                                          w2_bf16.GetTensorDescriptor()};
+            VPEStats st;
+            cyc_w2 = tpc_tests::RunSimulation(in, inst, d, st);
+        }
+
+        int maxUlp13 = 0, maxUlp2 = 0;
+        for (int e = 0; e < E; e++)
+        {
+            for (int k = 0; k < H; k++)
+            {
+                const int kg = k / 128;
+                for (int gu = 0; gu < 2; gu++)
+                {
+                    for (int i = 0; i < I; i++)
+                    {
+                        const int row = gu * I + i;
+                        const float sc = mode.group128
+                                             ? s13_g128_ref[((size_t)e * nW13G128 + kg) * twoI + row]
+                                             : s13_pc_ref[(size_t)e * twoI + row];
+                        const float refF = LutNibbleToF32(mode.lut, w13_nib_ref[((size_t)e * twoI + row) * H + k]) * sc;
+                        const uint16_t refBf = floatToBf16(refF);
+                        const uint16_t gotBf = w13_bf16.Data()[(((size_t)e * H + k) * 2 + gu) * I + i];
+                        maxUlp13 = std::max(maxUlp13, Bf16UlpDiff(gotBf, refBf));
+                    }
+                }
+            }
+            for (int i = 0; i < I; i++)
+            {
+                const int sg = i / 128;
+                for (int h = 0; h < H; h++)
+                {
+                    const float sc = mode.group128
+                                         ? s2_g128_ref[((size_t)e * nW2G128 + sg) * H + h]
+                                         : s2_pc_ref[(size_t)e * H + h];
+                    const float refF = LutNibbleToF32(mode.lut, w2_nib_ref[((size_t)e * H + h) * I + i]) * sc;
+                    const uint16_t refBf = floatToBf16(refF);
+                    const uint16_t gotBf = w2_bf16.Data()[((size_t)e * I + i) * H + h];
+                    maxUlp2 = std::max(maxUlp2, Bf16UlpDiff(gotBf, refBf));
+                }
+            }
+        }
+
+        const bool ok = (maxUlp13 <= 1) && (maxUlp2 <= 1);
+        printf("qwen4_moe_w4_unpack_bf16(H=%d,I=%d,E=%d,%s) | w13=%6u w2=%6u cyc | ulp13=%d ulp2=%d -> %s\n",
+               H, I, E, mode.name, cyc_w13, cyc_w2, maxUlp13, maxUlp2, ok ? "PASS" : "FAIL");
+        if (!ok)
+            return 1;
+    }
+    return 0;
+}
+
+int TestBinTiles(int M, int topK, int E, int tileM)
+{
+    const int maxTiles = (M * topK + tileM - 1) / tileM + E;
+    const int totalSlots = maxTiles * tileM;
+
+    const uint64_t inSz[] = {(uint64_t)topK, (uint64_t)M};
+    const uint64_t expSz[] = {(uint64_t)maxTiles};
+    const uint64_t slotSz[] = {(uint64_t)totalSlots};
+
+    test::Tensor<int32_t, 2> local_ids(inSz);
+    test::Tensor<float, 2> local_w(inSz);
+    test::Tensor<int32_t, 1> tile_expert(expSz);
+    test::Tensor<int32_t, 1> gather_tok(slotSz);
+    test::Tensor<int32_t, 2> unbin_pos(inSz);
+    test::Tensor<float, 1> tile_weight(slotSz);
+
+    const char* patterns[3] = {"uniform", "skewed", "collapsed_100pct"};
+    const int collapsed_experts[8] = {7, 19, 42, 63, 128, 177, 200, 255};
+
+    for (int pat = 0; pat < 3; pat++)
+    {
+        std::mt19937 rng(4242 + M * 11 + pat * 97);
+        std::uniform_real_distribution<float> u(0.01f, 0.5f);
+
+        for (int m = 0; m < M; m++)
+        {
+            for (int s = 0; s < topK; s++)
+            {
+                int e = 0;
+                if (pat == 0)
+                {
+                    e = (m * topK + s) % E;
+                }
+                else if (pat == 1)
+                {
+                    // Skewed hot-spot + duplicate expert in token 0 to verify no collisions.
+                    if (m == 0 && s < 2)
+                        e = 3;
+                    else if (s < topK / 2)
+                        e = (m + s) & 3;
+                    else
+                        e = 4 + ((m * 17 + s * 31) % (E - 4));
+                }
+                else
+                {
+                    e = collapsed_experts[s % 8] % E;
+                }
+                const float w = u(rng);
+                local_ids.Data()[(size_t)m * topK + s] = e;
+                local_w.Data()[(size_t)m * topK + s] = w;
+            }
+        }
+
+        // Fill outputs with sentinel garbage before simulation to prove full initialization.
+        std::fill(tile_expert.Data(), tile_expert.Data() + maxTiles, -777);
+        std::fill(gather_tok.Data(), gather_tok.Data() + totalSlots, -888);
+        std::fill(unbin_pos.Data(), unbin_pos.Data() + (size_t)M * topK, -999);
+        std::fill(tile_weight.Data(), tile_weight.Data() + totalSlots, -123.0f);
+
+        tpc_lib_api::HabanaKernelParams in = {};
+        tpc_lib_api::HabanaKernelInstantiation inst = {};
+        std::vector<tpc_lib_api::Tensor> ins(2), outs(4);
+        std::vector<tpc_lib_api::TensorAccessPattern> iap(2), oap(4);
+        std::vector<char> elf(1 << 20);
+        in.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+        in.maxAvailableTpc = 24;
+        strcpy(in.guid.name, Qwen4MoeBinTilesGaudi2::kGuid);
+        in.inputTensors = ins.data();
+        in.inputTensorNr = 2;
+        in.outputTensors = outs.data();
+        in.outputTensorNr = 4;
+        Describe(&ins[0], tpc_lib_api::DATA_I32, local_ids);
+        Describe(&ins[1], tpc_lib_api::DATA_F32, local_w);
+        Describe(&outs[0], tpc_lib_api::DATA_I32, tile_expert);
+        Describe(&outs[1], tpc_lib_api::DATA_I32, gather_tok);
+        Describe(&outs[2], tpc_lib_api::DATA_I32, unbin_pos);
+        Describe(&outs[3], tpc_lib_api::DATA_F32, tile_weight);
+        Qwen4MoeBinTilesGaudi2::Params p = {E, tileM, maxTiles};
+        in.nodeParams.nodeParams = &p;
+        in.nodeParams.nodeParamsSize = sizeof(p);
+        inst.inputTensorAccessPattern = iap.data();
+        inst.outputTensorAccessPattern = oap.data();
+        inst.kernel.kernelElf = elf.data();
+        inst.kernel.elfSize = elf.size();
+        if (InstantiateTpcKernel(&in, &inst) != tpc_lib_api::GLUE_SUCCESS)
+        {
+            printf("qwen4_moe_bin_tiles glue failed (M=%d,%s)\n", M, patterns[pat]);
+            return 1;
+        }
+
+        std::vector<TensorDesc2> d = {local_ids.GetTensorDescriptor(),   local_w.GetTensorDescriptor(),
+                                      tile_expert.GetTensorDescriptor(), gather_tok.GetTensorDescriptor(),
+                                      unbin_pos.GetTensorDescriptor(),   tile_weight.GetTensorDescriptor()};
+        VPEStats st;
+        const unsigned cyc = tpc_tests::RunSimulation(in, inst, d, st);
+
+        bool ok = true;
+        std::vector<uint8_t> slotUsed(totalSlots, 0);
+        for (int t = 0; t < maxTiles; t++)
+        {
+            const int te = tile_expert.Data()[t];
+            if (te < 0 || te >= E)
+            {
+                printf("bin_tiles invalid tile_expert[%d]=%d\n", t, te);
+                ok = false;
+                break;
+            }
+        }
+        size_t validCount = 0;
+        for (int m = 0; ok && m < M; m++)
+        {
+            for (int s = 0; s < topK; s++)
+            {
+                const int pSlot = unbin_pos.Data()[(size_t)m * topK + s];
+                if (pSlot < 0 || pSlot >= totalSlots)
+                {
+                    printf("bin_tiles OOB unbin_pos[%d,%d]=%d\n", m, s, pSlot);
+                    ok = false;
+                    break;
+                }
+                if (slotUsed[pSlot])
+                {
+                    printf("bin_tiles duplicate unbin_pos[%d,%d]=%d\n", m, s, pSlot);
+                    ok = false;
+                    break;
+                }
+                slotUsed[pSlot] = 1;
+                const int te = tile_expert.Data()[pSlot / tileM];
+                const int gt = gather_tok.Data()[pSlot];
+                const float tw = tile_weight.Data()[pSlot];
+                const int expE = local_ids.Data()[(size_t)m * topK + s];
+                const float expW = local_w.Data()[(size_t)m * topK + s];
+                uint32_t twBits = 0, expWBits = 0;
+                memcpy(&twBits, &tw, sizeof(twBits));
+                memcpy(&expWBits, &expW, sizeof(expWBits));
+                if (te != expE || gt != m || twBits != expWBits)
+                {
+                    printf("bin_tiles mismatch at (%d,%d) slot=%d te=%d/%d gt=%d/%d\n",
+                           m, s, pSlot, te, expE, gt, m);
+                    ok = false;
+                    break;
+                }
+                validCount++;
+            }
+        }
+        for (int pos = 0; ok && pos < totalSlots; pos++)
+        {
+            if (!slotUsed[pos])
+            {
+                if (gather_tok.Data()[pos] != 0 || tile_weight.Data()[pos] != 0.0f)
+                {
+                    printf("bin_tiles bad pad slot pos=%d gt=%d tw=%f\n",
+                           pos, gather_tok.Data()[pos], tile_weight.Data()[pos]);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        printf("qwen4_moe_bin_tiles(M=%d,K=%d,E=%d,tileM=%d,%-16s) | maxT=%d | cyc=%7u | valid=%zu -> %s\n",
+               M, topK, E, tileM, patterns[pat], maxTiles, cyc, validCount, ok ? "PASS" : "FAIL");
+        if (!ok)
+            return 1;
+    }
+    return 0;
+}
 }  // namespace
 
 int main(int argc, char** argv)
@@ -815,5 +1246,9 @@ int main(int argc, char** argv)
     rc |= TestTopkSumBf16(2048, 8, 8);
     rc |= TestTopkSumBf16(512, 4, 3);
     rc |= TestTopkSumBf16(256, 1, 2);
+    rc |= TestW4UnpackBf16(512, 256, 4);
+    rc |= TestW4UnpackBf16(2048, 512, 4);
+    rc |= TestBinTiles(256, 8, 256, 128);
+    rc |= TestBinTiles(512, 8, 256, 128);
     return rc;
 }

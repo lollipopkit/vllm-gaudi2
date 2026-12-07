@@ -260,7 +260,7 @@ def test_prefill_adapter_selects_promoted_tactic():
     assert kwargs["masked_triangular_decay"] is True
 
 
-@pytest.mark.parametrize(("q_heads", "v_heads", "chunk", "seqs"), [(8, 24, 128, 1), (16, 48, 64, 1), (16, 48, 128, 2)])
+@pytest.mark.parametrize(("q_heads", "v_heads", "chunk", "seqs"), [(16, 24, 128, 1), (16, 48, 64, 1), (16, 48, 128, 2)])
 def test_prefill_adapter_falls_back_for_unqualified_shapes(q_heads, v_heads, chunk, seqs):
     tokens = 64
     q = torch.zeros(1, tokens, q_heads, DIM, dtype=torch.bfloat16)
@@ -279,15 +279,16 @@ def test_prefill_adapter_falls_back_for_unqualified_shapes(q_heads, v_heads, chu
     assert result is None
 
 
-def test_prefill_tactic_matches_general_path():
+@pytest.mark.parametrize(("q_heads", "v_heads"), [(16, 48), (16, 32), (16, 16)])
+def test_prefill_tactic_matches_general_path(q_heads, v_heads):
     gen = torch.Generator().manual_seed(11)
     tokens = 160  # two chunks, the second one padded
-    q = torch.randn(1, tokens, Q_HEADS, DIM, generator=gen).to(torch.bfloat16)
-    k = torch.randn(1, tokens, Q_HEADS, DIM, generator=gen).to(torch.bfloat16)
-    v = (torch.randn(1, tokens, V_HEADS, DIM, generator=gen) * 0.5).to(torch.bfloat16)
-    g = -torch.rand(1, tokens, V_HEADS, generator=gen) * 0.5
-    beta = torch.sigmoid(torch.randn(1, tokens, V_HEADS, generator=gen)).to(torch.bfloat16)
-    state = torch.randn(1, V_HEADS, DIM, DIM, generator=gen) * 0.01
+    q = torch.randn(1, tokens, q_heads, DIM, generator=gen).to(torch.bfloat16)
+    k = torch.randn(1, tokens, q_heads, DIM, generator=gen).to(torch.bfloat16)
+    v = (torch.randn(1, tokens, v_heads, DIM, generator=gen) * 0.5).to(torch.bfloat16)
+    g = -torch.rand(1, tokens, v_heads, generator=gen) * 0.5
+    beta = torch.sigmoid(torch.randn(1, tokens, v_heads, generator=gen)).to(torch.bfloat16)
+    state = torch.randn(1, v_heads, DIM, DIM, generator=gen) * 0.01
     common = dict(initial_state=state,
                   output_final_state=True,
                   use_qk_l2norm_in_kernel=True,

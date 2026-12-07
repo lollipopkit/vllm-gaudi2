@@ -1323,6 +1323,243 @@ int TestQwen4QsaIndexerPrep(int B, int T, int totalBlocks, int attnBlockSize)
            B, T, cyc, ringErr, ccErr, zeroErr, maxUlp, rel, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
+
+int TestQwen4QsaQkvNormRope(int N, int numHeads, int numKvHeads, bool multimodal)
+{
+    const int headDim = 256;
+    const int rotaryDim = 64;
+    const int maxPos = 128;
+    const int mropeS1 = 11;
+    const int mropeS2 = 10;
+    const float eps = 1e-6f;
+
+    const int qSize = numHeads * headDim;
+    const int kvSize = numKvHeads * headDim;
+    const int qkvW = 2 * qSize + 2 * kvSize;
+
+    const uint64_t qkvSz[] = {(uint64_t)qkvW, (uint64_t)N};
+    const uint64_t wSz[] = {(uint64_t)headDim};
+    const uint64_t posSz[] = {(uint64_t)N, 3};
+    const uint64_t csSz[] = {(uint64_t)rotaryDim, (uint64_t)maxPos};
+    const uint64_t qOutSz[] = {(uint64_t)qSize, (uint64_t)N};
+    const uint64_t kvOutSz[] = {(uint64_t)kvSize, (uint64_t)N};
+
+    test::Tensor<uint16_t, 2> qkv(qkvSz);
+    test::Tensor<uint16_t, 1> qNormW(wSz);
+    test::Tensor<uint16_t, 1> kNormW(wSz);
+    test::Tensor<int32_t, 2> positions3d(posSz);
+    test::Tensor<uint16_t, 2> cosSinCache(csSz);
+    test::Tensor<uint16_t, 2> outQ(qOutSz);
+    test::Tensor<uint16_t, 2> outK(kvOutSz);
+    test::Tensor<uint16_t, 2> outV(kvOutSz);
+    test::Tensor<uint16_t, 2> outGate(qOutSz);
+
+    std::mt19937 rng(9500 + N * 37 + numHeads * 11 + (multimodal ? 101 : 0));
+    std::normal_distribution<float> nd(0.0f, 1.3f);
+    for (size_t i = 0; i < (size_t)N * qkvW; i++)
+        qkv.Data()[i] = FloatToBf16Rhne(nd(rng));
+    for (int d = 0; d < headDim; d++)
+    {
+        qNormW.Data()[d] = FloatToBf16Rhne(0.15f * nd(rng));
+        kNormW.Data()[d] = FloatToBf16Rhne(0.15f * nd(rng));
+    }
+    for (int p = 0; p < maxPos; p++)
+    {
+        for (int c = 0; c < 32; c++)
+        {
+            const double angle = (double)p / std::pow(10000.0, (2.0 * c) / (double)rotaryDim);
+            cosSinCache.Data()[(size_t)p * rotaryDim + c] = FloatToBf16Rhne((float)std::cos(angle));
+            cosSinCache.Data()[(size_t)p * rotaryDim + 32 + c] = FloatToBf16Rhne((float)std::sin(angle));
+        }
+    }
+    for (int t = 0; t < N; t++)
+    {
+        int p0 = (t * 7 + 3) % maxPos;
+        int p1 = p0;
+        int p2 = p0;
+        if (multimodal)
+        {
+            if (t == N - 1 && N >= 4)
+            {
+                // Exercise clamp guards: negative (-1) and >= maxPos.
+                p0 = -1;
+                p1 = maxPos + 7;
+                p2 = 5;
+            }
+            else if (t % 3 != 0 || N == 1)
+            {
+                p1 = (t * 13 + 19) % maxPos;
+                p2 = (t * 23 + 41) % maxPos;
+                if (p1 == p0)
+                    p1 = (p1 + 1) % maxPos;
+                if (p2 == p0)
+                    p2 = (p2 + 2) % maxPos;
+            }
+        }
+        positions3d.Data()[(size_t)0 * N + t] = p0;
+        positions3d.Data()[(size_t)1 * N + t] = p1;
+        positions3d.Data()[(size_t)2 * N + t] = p2;
+    }
+
+    tpc_lib_api::HabanaKernelParams in = {};
+    tpc_lib_api::HabanaKernelInstantiation inst = {};
+    std::vector<tpc_lib_api::Tensor> ins(5), outs(4);
+    std::vector<tpc_lib_api::TensorAccessPattern> iap(5), oap(4);
+    std::vector<char> elf(1 << 20);
+    in.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+    in.maxAvailableTpc = 24;
+    strcpy(in.guid.name, Qwen4QsaQkvNormRopeGaudi2::kGuid);
+    in.inputTensors = ins.data();
+    in.inputTensorNr = 5;
+    in.outputTensors = outs.data();
+    in.outputTensorNr = 4;
+    Describe(&ins[0], tpc_lib_api::DATA_BF16, qkv);
+    Describe(&ins[1], tpc_lib_api::DATA_BF16, qNormW);
+    Describe(&ins[2], tpc_lib_api::DATA_BF16, kNormW);
+    Describe(&ins[3], tpc_lib_api::DATA_I32, positions3d);
+    Describe(&ins[4], tpc_lib_api::DATA_BF16, cosSinCache);
+    Describe(&outs[0], tpc_lib_api::DATA_BF16, outQ);
+    Describe(&outs[1], tpc_lib_api::DATA_BF16, outK);
+    Describe(&outs[2], tpc_lib_api::DATA_BF16, outV);
+    Describe(&outs[3], tpc_lib_api::DATA_BF16, outGate);
+    Qwen4QsaQkvNormRopeGaudi2::Params p = {eps, numHeads, numKvHeads, mropeS1, mropeS2};
+    in.nodeParams.nodeParams = &p;
+    in.nodeParams.nodeParamsSize = sizeof(p);
+    inst.inputTensorAccessPattern = iap.data();
+    inst.outputTensorAccessPattern = oap.data();
+    inst.kernel.kernelElf = elf.data();
+    inst.kernel.elfSize = elf.size();
+    if (InstantiateTpcKernel(&in, &inst) != tpc_lib_api::GLUE_SUCCESS)
+    {
+        printf("qwen4_qsa_qkv_norm_rope glue failed (N=%d,H=%d,KV=%d,mm=%d)\n", N, numHeads, numKvHeads,
+               multimodal ? 1 : 0);
+        return 1;
+    }
+
+    std::vector<TensorDesc2> descs = {
+        qkv.GetTensorDescriptor(),     qNormW.GetTensorDescriptor(), kNormW.GetTensorDescriptor(),
+        positions3d.GetTensorDescriptor(), cosSinCache.GetTensorDescriptor(),
+        outQ.GetTensorDescriptor(),    outK.GetTensorDescriptor(),   outV.GetTensorDescriptor(),
+        outGate.GetTensorDescriptor(),
+    };
+    VPEStats st;
+    const unsigned cyc = tpc_tests::RunSimulation(in, inst, descs, st);
+
+    int gateErr = 0, vErr = 0, rotErr = 0, maxUlp = 0;
+    double maxErr = 0.0, maxRef = 0.0;
+
+    auto bf16Ulp = [](double v) -> double {
+        const double av = std::fabs(v);
+        if (av < 1e-30)
+            return 1e-6;
+        int exp2 = 0;
+        std::frexp(av, &exp2);
+        // BF16 has 7 mantissa bits: ULP at [2^(e-1), 2^e) is 2^(e - 8).
+        return std::ldexp(1.0, exp2 - 8);
+    };
+
+    auto checkHead = [&](const uint16_t* srcHead, const uint16_t* normW, const uint16_t* gotHead,
+                         int p0, int p1, int p2) {
+        double sumSq = 0.0;
+        double xVals[256];
+        for (int d = 0; d < headDim; d++)
+        {
+            xVals[d] = bf16ToFloat(srcHead[d]);
+            sumSq += xVals[d] * xVals[d];
+        }
+        const double invRms = 1.0 / std::sqrt(sumSq / 256.0 + (double)eps);
+        double normY[256];
+        for (int d = 0; d < headDim; d++)
+        {
+            const double w = 1.0 + (double)bf16ToFloat(normW[d]);
+            normY[d] = bf16ToFloat(FloatToBf16Rhne((float)(xVals[d] * invRms * w)));
+        }
+        for (int d = 0; d < headDim; d++)
+        {
+            double refVal = normY[d];
+            double rotTol = 0.0;
+            if (d < 64)
+            {
+                const int c = d & 31;
+                int posSel = p0;
+                if ((c % 3 == 2) && (c < 3 * mropeS2))
+                    posSel = p2;
+                else if ((c % 3 == 1) && (c < 3 * mropeS1))
+                    posSel = p1;
+                const uint16_t* csRow = &cosSinCache.Data()[(size_t)posSel * rotaryDim];
+                const double cosC = bf16ToFloat(csRow[c]);
+                const double sinC = bf16ToFloat(csRow[32 + c]);
+                if (d < 32)
+                {
+                    refVal = normY[c] * cosC - normY[32 + c] * sinC;
+                    rotTol = bf16Ulp(normY[c]) * std::fabs(cosC) + bf16Ulp(normY[32 + c]) * std::fabs(sinC);
+                }
+                else
+                {
+                    refVal = normY[c] * sinC + normY[32 + c] * cosC;
+                    rotTol = bf16Ulp(normY[c]) * std::fabs(sinC) + bf16Ulp(normY[32 + c]) * std::fabs(cosC);
+                }
+            }
+            const uint16_t refBf = FloatToBf16Rhne((float)refVal);
+            const uint16_t gotBf = gotHead[d];
+            const double rF = bf16ToFloat(refBf);
+            const double gF = bf16ToFloat(gotBf);
+            const double absErr = std::fabs(gF - rF);
+            maxErr = std::max(maxErr, absErr);
+            maxRef = std::max(maxRef, std::fabs(rF));
+            if (d < 64)
+            {
+                // A 1-ULP tie-break in BF16-rounded normY propagates linearly through
+                // cos/sin rotation and can amplify ULP count when the two terms cancel.
+                if (absErr > rotTol + bf16Ulp(rF) + 1e-6)
+                    rotErr++;
+            }
+            else if ((refBf & 0x8000u) == (gotBf & 0x8000u))
+                maxUlp = std::max(maxUlp, std::abs((int)gotBf - (int)refBf));
+            else if (absErr > 1e-4)
+                maxUlp = std::max(maxUlp, 2);
+        }
+    };
+
+    const int kvBase = numHeads * 512;
+    const int vBase = kvBase + kvSize;
+    for (int t = 0; t < N; t++)
+    {
+        const int p0 = std::max(0, std::min(maxPos - 1, positions3d.Data()[(size_t)0 * N + t]));
+        const int p1 = std::max(0, std::min(maxPos - 1, positions3d.Data()[(size_t)1 * N + t]));
+        const int p2 = std::max(0, std::min(maxPos - 1, positions3d.Data()[(size_t)2 * N + t]));
+        const uint16_t* row = &qkv.Data()[(size_t)t * qkvW];
+
+        for (int h = 0; h < numHeads; h++)
+        {
+            const uint16_t* srcQ = &row[h * 512];
+            const uint16_t* srcG = &row[h * 512 + headDim];
+            const uint16_t* gotQ = &outQ.Data()[(size_t)t * qSize + h * headDim];
+            const uint16_t* gotG = &outGate.Data()[(size_t)t * qSize + h * headDim];
+            checkHead(srcQ, qNormW.Data(), gotQ, p0, p1, p2);
+            for (int d = 0; d < headDim; d++)
+                if (gotG[d] != srcG[d])
+                    gateErr++;
+        }
+        for (int kh = 0; kh < numKvHeads; kh++)
+        {
+            const uint16_t* srcK = &row[kvBase + kh * headDim];
+            const uint16_t* srcV = &row[vBase + kh * headDim];
+            const uint16_t* gotK = &outK.Data()[(size_t)t * kvSize + kh * headDim];
+            const uint16_t* gotV = &outV.Data()[(size_t)t * kvSize + kh * headDim];
+            checkHead(srcK, kNormW.Data(), gotK, p0, p1, p2);
+            for (int d = 0; d < headDim; d++)
+                if (gotV[d] != srcV[d])
+                    vErr++;
+        }
+    }
+
+    const double rel = maxErr / std::max(maxRef, 1e-12);
+    const bool ok = (gateErr == 0) && (vErr == 0) && (rotErr == 0) && (maxUlp <= 1) && (rel < 1e-2);
+    printf("qwen4_qsa_qkv_norm_rope(N=%d,H=%d,KV=%d,mm=%d) | cyc=%u | gate_err=%d v_err=%d rot_err=%d max_ulp=%d rel=%.2e -> %s\n",
+           N, numHeads, numKvHeads, multimodal ? 1 : 0, cyc, gateErr, vErr, rotErr, maxUlp, rel, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
 }  // namespace
 
 int main()
@@ -1387,5 +1624,12 @@ int main()
     rc |= TestQwen4QsaIndexerPrep(6, 2, 14, 128);  // T=2 (k=1 verify)
     rc |= TestQwen4QsaIndexerPrep(6, 3, 14, 128);  // T=3 (k=2 verify + 127->128 straddle)
     rc |= TestQwen4QsaIndexerPrep(8, 4, 18, 128);  // T=4 (k=3 verify + 127->128 straddle)
+
+    rc |= TestQwen4QsaQkvNormRope(1, 16, 2, false);   // N=1 text-only
+    rc |= TestQwen4QsaQkvNormRope(4, 16, 2, false);   // N=4 text-only
+    rc |= TestQwen4QsaQkvNormRope(17, 16, 2, false);  // N=17 text-only
+    rc |= TestQwen4QsaQkvNormRope(1, 16, 2, true);    // N=1 multimodal 3D M-RoPE
+    rc |= TestQwen4QsaQkvNormRope(4, 16, 2, true);    // N=4 multimodal + clamp guards
+    rc |= TestQwen4QsaQkvNormRope(17, 16, 2, true);   // N=17 multimodal mixed text/vision
     return rc;
 }

@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Glue code for Qwen4 W4A8 MoE Gaudi2 TPC kernels:
-//   - qwen4_moe_w4a8_w13_gaudi2: expert-grouped W4A8 w13 GEMV + zero-LUT SwiGLU + compact FP8 quant
-//   - qwen4_moe_w4a8_w2_gaudi2:  expert-grouped W4A8 w2 GEMV -> BF16
-//   - qwen4_moe_topk_sum_bf16_gaudi2: fused BF16 MoE top-k reduction -> BF16
+//   - qwen4_moe_w4a8_w13_gaudi2:       expert-grouped W4A8 w13 GEMV + zero-LUT SwiGLU + compact FP8 quant
+//   - qwen4_moe_w4a8_w2_gaudi2:        expert-grouped W4A8 w2 GEMV -> BF16
+//   - qwen4_moe_topk_sum_bf16_gaudi2:  fused BF16 MoE top-k reduction -> BF16
+//   - qwen4_moe_bin_tiles_gaudi2:      pigeonhole fixed-tile router binning for MME prefill
+//   - qwen4_moe_w4_unpack_w13_bf16_gaudi2: 24-core W4 -> BF16 unpack for MME w13
+//   - qwen4_moe_w4_unpack_w2_bf16_gaudi2:  24-core W4 -> BF16 unpack for MME w2
 #pragma once
 
 #include <cstdint>
@@ -43,6 +46,13 @@ struct W2Params
 {
     int32_t lut[4];
 };
+
+struct BinTilesParams
+{
+    int32_t numExperts;
+    int32_t tileM;
+    int32_t maxTiles;
+};
 }  // namespace qwen4_w4a8_tpc
 
 #ifndef QWEN4_MOE_W4A8_PARAMS_ONLY
@@ -70,6 +80,36 @@ class Qwen4MoeTopkSumBf16Gaudi2
 {
 public:
     static constexpr const char* kGuid = "qwen4_moe_topk_sum_bf16_gaudi2";
+    tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out_defs);
+};
+
+class Qwen4MoeBinTilesGaudi2
+{
+public:
+    static constexpr const char* kGuid = "qwen4_moe_bin_tiles_gaudi2";
+    using Params = qwen4_w4a8_tpc::BinTilesParams;
+    tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out_defs);
+};
+
+class Qwen4MoeW4UnpackW13Bf16Gaudi2
+{
+public:
+    static constexpr const char* kGuid = "qwen4_moe_w4_unpack_w13_bf16_gaudi2";
+    using Params = qwen4_w4a8_tpc::W2Params;
+    tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out_defs);
+};
+
+class Qwen4MoeW4UnpackW2Bf16Gaudi2
+{
+public:
+    static constexpr const char* kGuid = "qwen4_moe_w4_unpack_w2_bf16_gaudi2";
+    using Params = qwen4_w4a8_tpc::W2Params;
     tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);
     tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
                                                  tpc_lib_api::HabanaKernelInstantiation* out_defs);

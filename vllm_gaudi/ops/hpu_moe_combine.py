@@ -382,7 +382,11 @@ def can_pack_tpc_w4a8_moe(layer) -> bool:
 
 def pack_tpc_w4a8_moe_weights(layer) -> bool:
     """Online-quantize FP8 (block-128 or per-channel) MoE weights in 32-expert chunks into W4A8 TPC layout."""
-    from vllm_gaudi.models.inkling2.hpu.tpc_ops import has_tpc_moe_grouped, has_tpc_moe_topk_sum
+    from vllm_gaudi.models.inkling2.hpu.tpc_ops import (
+        has_tpc_moe_grouped,
+        has_tpc_moe_topk_sum,
+        has_tpc_w4_mme_prefill,
+    )
 
     global _W4A8_LOGGED
     if not can_pack_tpc_w4a8_moe(layer):
@@ -467,6 +471,7 @@ def pack_tpc_w4a8_moe_weights(layer) -> bool:
     layer._use_tpc_moe_grouped = has_tpc_moe_grouped()
     layer._use_tpc_moe_topk_sum = has_topk_sum
     layer._use_tpc_w4a8_direct_b1 = _W4A8_DIRECT_B1 and has_topk_sum
+    layer._use_tpc_w4_mme_prefill = has_tpc_w4_mme_prefill()
     layer.w2_weight.data = layer.w2_weight.data.new_empty((0,))
     layer.w2_weight_scale_inv.data = layer.w2_weight_scale_inv.data.new_empty((0,))
     layer.moe_op = None
@@ -474,8 +479,116 @@ def pack_tpc_w4a8_moe_weights(layer) -> bool:
 
     if not _W4A8_LOGGED:
         _W4A8_LOGGED = True
-        logger.info("Enabled Gaudi2 TPC W4A8 MoE (%s, E=%d, H=%d, I=%d)", mode, e, h, inter)
+        logger.info(
+            "Enabled Gaudi2 TPC W4A8 MoE (%s, E=%d, H=%d, I=%d, mme_prefill=%s)",
+            mode,
+            e,
+            h,
+            inter,
+            layer._use_tpc_w4_mme_prefill,
+        )
     return True
+
+
+def _prepare_local_routing(
+    layer,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    num_experts: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    experts_min = int(layer.moe_config.ep_rank * layer.local_num_experts)
+    if experts_min > 0 or layer.moe_config.ep_size > 1:
+        local_mask = (topk_ids >= experts_min) & (topk_ids < experts_min + num_experts)
+        local_ids = (topk_ids - experts_min).clamp(0, num_experts - 1).to(torch.int32).contiguous()
+        local_w = (topk_weights.float() * local_mask.float()).contiguous()
+    else:
+        local_ids = (
+            topk_ids
+            if topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
+            else topk_ids.to(torch.int32).contiguous()
+        )
+        local_w = (
+            topk_weights
+            if topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()
+            else topk_weights.float().contiguous()
+        )
+    return local_ids, local_w
+
+
+def _tpc_w4_mme_prefill_moe(
+    layer,
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+) -> torch.Tensor:
+    """Static-shape MME-accelerated W4 MoE for prefill (tokens >= 256) with zero extra persistent HBM."""
+    num_experts, inter, hidden = layer._tpc_moe_meta
+    tokens = x.shape[0]
+    topk = topk_ids.shape[-1]
+    lut0, lut1, lut2, lut3 = layer._tpc_w4a8_lut
+
+    tile_m = 128 if tokens <= 1024 else 256
+    max_tiles = (tokens * topk + tile_m - 1) // tile_m + num_experts
+    tile_chunk = 192
+
+    local_ids, local_w = _prepare_local_routing(layer, topk_ids, topk_weights, num_experts)
+    tile_expert, gather_tok, unbin_pos, tile_weight = torch.ops.custom_op.qwen4_moe_bin_tiles(
+        local_ids, local_w, num_experts, tile_m, max_tiles
+    )
+    x_bf16 = x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
+
+    # Unpack W4 w13 directly to native non-transposed MME layout [E, H, 2*I] (1.0 GiB transient).
+    w13_bf16 = torch.ops.custom_op.qwen4_moe_w4_unpack_w13_bf16(
+        layer._tpc_w13_packed, layer._tpc_s13_packed, lut0, lut1, lut2, lut3
+    ).view(num_experts, hidden, 2 * inter)
+
+    act_slices: list[torch.Tensor] = []
+    for t0 in range(0, max_tiles, tile_chunk):
+        t1 = min(t0 + tile_chunk, max_tiles)
+        tc = t1 - t0
+        s0 = t0 * tile_m
+        s1 = t1 * tile_m
+        exp_s = tile_expert[t0:t1]
+        gather_s = gather_tok[s0:s1]
+        w_s = tile_weight[s0:s1].view(tc, tile_m, 1)
+
+        x_t = x_bf16.index_select(0, gather_s).view(tc, tile_m, hidden)
+        w13_t = w13_bf16.index_select(0, exp_s)
+        proj = torch.bmm(x_t, w13_t)
+        gate, up = proj[..., :inter], proj[..., inter:]
+        act_s = (torch.nn.functional.silu(gate.float()) * up.float() * w_s).to(torch.bfloat16)
+        act_slices.append(act_s)
+    # Release w13_bf16 before unpacking w2_bf16 so the two unpacked weight tensors never overlap in HBM.
+    del w13_bf16
+
+    # Unpack W4 w2 directly to native non-transposed MME layout [E, I, H] (0.5 GiB transient).
+    w2_bf16 = torch.ops.custom_op.qwen4_moe_w4_unpack_w2_bf16(
+        layer._tpc_w2_packed, layer._tpc_s2_packed, lut0, lut1, lut2, lut3
+    )
+
+    y_slices: list[torch.Tensor] = []
+    for slice_idx, t0 in enumerate(range(0, max_tiles, tile_chunk)):
+        t1 = min(t0 + tile_chunk, max_tiles)
+        exp_s = tile_expert[t0:t1]
+
+        w2_t = w2_bf16.index_select(0, exp_s)
+        y_t = torch.bmm(act_slices[slice_idx], w2_t)
+        y_slices.append(y_t.reshape(-1, hidden))
+    del w2_bf16, act_slices
+    y_all = y_slices[0] if len(y_slices) == 1 else torch.cat(y_slices, dim=0)
+    del y_slices
+    # Zero-collision gather via inverse permutation unbin_pos [M, topK] + 24-core TPC topk_sum
+    # (avoids serialized 170 ms/layer compiled index_add_ collisions on padded sink rows).
+    gathered = y_all.index_select(0, unbin_pos.view(-1)).view(tokens, topk, hidden)
+    del y_all
+    if (
+        x.dtype == torch.bfloat16
+        and 1 <= topk <= 16
+        and hidden % 256 == 0
+        and getattr(layer, "_use_tpc_moe_topk_sum", False)
+    ):
+        return torch.ops.custom_op.qwen4_moe_topk_sum_bf16(gathered)
+    return gathered.float().sum(dim=1).to(x.dtype)
 
 
 def _tpc_swiglu_fp8_moe_chunk(
@@ -493,22 +606,7 @@ def _tpc_swiglu_fp8_moe_chunk(
     n_groups = inter // 128
     fp8_max = 240.0
 
-    experts_min = int(layer.moe_config.ep_rank * layer.local_num_experts)
-    if experts_min > 0 or layer.moe_config.ep_size > 1:
-        local_mask = (topk_ids >= experts_min) & (topk_ids < experts_min + num_experts)
-        local_ids = (topk_ids - experts_min).clamp(0, num_experts - 1).to(torch.int32).contiguous()
-        local_w = (topk_weights.float() * local_mask.float()).contiguous()
-    else:
-        local_ids = (
-            topk_ids
-            if topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
-            else topk_ids.to(torch.int32).contiguous()
-        )
-        local_w = (
-            topk_weights
-            if topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()
-            else topk_weights.float().contiguous()
-        )
+    local_ids, local_w = _prepare_local_routing(layer, topk_ids, topk_weights, num_experts)
 
     if prequant_f8 is not None and prequant_scale is not None:
         x_fp8, x_sc = prequant_f8, prequant_scale
@@ -620,6 +718,12 @@ def tpc_swiglu_fp8_moe(
 ) -> torch.Tensor:
     """Zero-copy indirect FP8 SwiGLU MoE for arbitrary token count (chunks M * topk > _TPC_MOE_MAX_DRAWS)."""
     tokens = x.shape[0]
+    if (
+        tokens >= 256
+        and getattr(layer, "_use_tpc_w4a8_moe", False)
+        and getattr(layer, "_use_tpc_w4_mme_prefill", False)
+    ):
+        return _tpc_w4_mme_prefill_moe(layer, x, topk_ids, topk_weights)
     topk = topk_ids.shape[-1]
     max_chunk = max(1, _TPC_MOE_MAX_DRAWS // topk)
     if tokens <= max_chunk:
