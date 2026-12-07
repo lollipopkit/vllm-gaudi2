@@ -9868,8 +9868,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             qsa_sparse_variants = 0
             if self.is_qwen4_exp:
                 decode_bs_buckets = {bs for bs, _, _ in self.bucketing_manager.decode_buckets}
-                # Reserve headroom for Qwen4's 7 sparse qsa_max_blocks buckets (32..2048) + dense per batch bucket.
-                qsa_sparse_variants = 8 * len(decode_bs_buckets)
+                # Reserve headroom for Qwen4's power-of-2 sparse qsa_max_blocks buckets (32..max_blocks)
+                # plus dense buckets per batch bucket (9 sparse buckets at 1M context).
+                max_qsa_blks = max(16, cdiv(self.max_model_len, self.attn_block_size))
+                num_qsa_sparse_buckets = max(0, (max_qsa_blks - 1).bit_length() - 4)
+                qsa_sparse_variants = (num_qsa_sparse_buckets + 2) * len(decode_bs_buckets)
             cache_size_limit = max(
                 512 if max_code_visits > 1 else 256,
                 1 + multiplier * (len(self.bucketing_manager.prompt_buckets) +
@@ -9982,7 +9985,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         )
                         sparse_decode_num_tokens = self._gdn_rows_per_req if use_compact_spec else 1
                         warmed_qsa_buckets: list[int] = []
-                        for target_qsa_blks in (32, 64, 128, 256, 512, 1024, 2048):
+                        for target_qsa_blks in (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192):
                             sparse_ctx = self._qwen4_sparse_warmup_ctx_tokens(
                                 target_qsa_blks, sparse_decode_num_tokens)
                             if sparse_ctx is None:
