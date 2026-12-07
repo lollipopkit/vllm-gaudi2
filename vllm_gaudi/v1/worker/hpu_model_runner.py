@@ -2113,8 +2113,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Spec decode: each request owns 1 + k compact GDN rows per group (see compact_gdn_state_index).
         self._gdn_rows_per_req = 1 + (self.speculative_config.num_speculative_tokens if self.speculative_config else 0)
         self._gdn_num_accepted: dict[str, int] = {}  # req_id -> accepted tokens of its last spec step
+        # Qwen4 with TPC GDN decode (gdn_prep_decode + gdn_decode) always addresses
+        # state rows via indexed [B] int32 slots and never uses the direct_gdn_state
+        # contiguous-view fallback. Leaving direct_gdn_state enabled on Qwen4 splits
+        # warmup (ordered slots -> True) from multi-user serving (recycled out-of-order
+        # slots -> False), forcing full ~40s TorchDynamo recompiles per decode bucket.
         self._direct_gdn_state_enabled = (gaudi_envs.VLLM_HPU_FLASHINFER_GDN and gaudi_envs.VLLM_HPU_GDN_DIRECT_STATE
-                                          and self._gdn_rows_per_req == 1)
+                                          and self._gdn_rows_per_req == 1
+                                          and not (self.is_qwen4_exp and gaudi_envs.VLLM_HPU_GDN_TPC_DECODE))
         self._logged_direct_gdn_state = False
         self._direct_gdn_state_misses = 0
         self._direct_gdn_state_steps = 0
@@ -5990,23 +5996,46 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                                        direct_gdn_state)
 
             if num_tokens == 1:
-                seq_key = (num_decodes, padded_batch_size)
-                cached_seq = self._decode_mamba_seq_cache.get(seq_key)
-                if cached_seq is None:
-                    seq_lens_cpu = torch.tensor(num_tokens_per_req,
-                                                dtype=torch.int32,
-                                                device='cpu',
-                                                pin_memory=self.pin_memory)
-                    query_start_loc_p_cpu = torch.zeros(len(seq_lens_cpu) + 1,
-                                                        dtype=torch.int32,
-                                                        device='cpu',
-                                                        pin_memory=self.pin_memory)
-                    query_start_loc_p_cpu[1:] = torch.cumsum(seq_lens_cpu, dim=0)
-                    seq_lens_tensor = async_h2d_copy(seq_lens_cpu, device=self.device)
-                    query_start_loc_p = async_h2d_copy(query_start_loc_p_cpu, dtype=torch.int32)
-                    self._decode_mamba_seq_cache[seq_key] = (seq_lens_tensor, query_start_loc_p)
+                if self.is_qwen4_exp:
+                    # Keep seq_lens_tensor / query_start_loc_p statically shaped to
+                    # padded_batch_size so active-request count changes (e.g. bs=3 vs 4
+                    # inside the padded_batch_size=4 bucket) never trigger ~40s Dynamo
+                    # recompiles; Qwen4 decode reads exact lengths from padded
+                    # decode_total_seq_lens_tensor and masks padding rows via state_indices.
+                    seq_key = ("qwen4_padded", padded_batch_size)
+                    cached_seq = self._decode_mamba_seq_cache.get(seq_key)
+                    if cached_seq is None:
+                        seq_lens_cpu = torch.ones(padded_batch_size,
+                                                  dtype=torch.int32,
+                                                  device='cpu',
+                                                  pin_memory=self.pin_memory)
+                        query_start_loc_p_cpu = torch.arange(padded_batch_size + 1,
+                                                             dtype=torch.int32,
+                                                             device='cpu',
+                                                             pin_memory=self.pin_memory)
+                        seq_lens_tensor = async_h2d_copy(seq_lens_cpu, device=self.device)
+                        query_start_loc_p = async_h2d_copy(query_start_loc_p_cpu, device=self.device)
+                        self._decode_mamba_seq_cache[seq_key] = (seq_lens_tensor, query_start_loc_p)
+                    else:
+                        seq_lens_tensor, query_start_loc_p = cached_seq
                 else:
-                    seq_lens_tensor, query_start_loc_p = cached_seq
+                    seq_key = (num_decodes, padded_batch_size)
+                    cached_seq = self._decode_mamba_seq_cache.get(seq_key)
+                    if cached_seq is None:
+                        seq_lens_cpu = torch.tensor(num_tokens_per_req,
+                                                    dtype=torch.int32,
+                                                    device='cpu',
+                                                    pin_memory=self.pin_memory)
+                        query_start_loc_p_cpu = torch.zeros(len(seq_lens_cpu) + 1,
+                                                            dtype=torch.int32,
+                                                            device='cpu',
+                                                            pin_memory=self.pin_memory)
+                        query_start_loc_p_cpu[1:] = torch.cumsum(seq_lens_cpu, dim=0)
+                        seq_lens_tensor = async_h2d_copy(seq_lens_cpu, device=self.device)
+                        query_start_loc_p = async_h2d_copy(query_start_loc_p_cpu, device=self.device)
+                        self._decode_mamba_seq_cache[seq_key] = (seq_lens_tensor, query_start_loc_p)
+                    else:
+                        seq_lens_tensor, query_start_loc_p = cached_seq
             else:
                 seq_key = (num_decodes, padded_batch_size, num_tokens, tuple(num_tokens_per_req[:num_decodes]),
                            self._mamba_spec_decode)

@@ -1982,6 +1982,12 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
             safe_slots = (
                 keep_i32 * slots_i32.clamp(0, total_slots - 1) + (1 - keep_i32) * scratch_slot
             ).to(torch.int64)
+            # Zero out padding rows before FP8 cast / scatter so non-finite padding
+            # activations can never poison _PAD_BLOCK_ID (shared with dense flat_pa).
+            keep_3d = keep.view(-1, 1, 1)
+            zero_k = k_3d.new_zeros(())
+            k_3d = torch.where(keep_3d, k_3d, zero_k)
+            v_3d = torch.where(keep_3d, v_3d, zero_k)
             if kc.dtype == torch.float8_e4m3fn:
                 if kc.device.type == "hpu":
                     k_3d = torch.ops.hpu.cast_to_fp8_v2(k_3d, 1.0, False, False, torch.float8_e4m3fn)[0]
@@ -2924,7 +2930,7 @@ class HpuQwen4ExpNGramEmbedding(nn.Module):
                            "copy_shard_ (checkpoint row-shards), not the generic "
                            "weight loader.")
 
-    def copy_shard_(self, shard_index: int, weight: torch.Tensor) -> None:
+    def copy_shard_(self, shard_index: int, weight: torch.Tensor, *, halve_fp8: bool = False) -> None:
         """Copy one sequential checkpoint row-shard into this rank's rows.
 
         The checkpoint shards tile the ORIGINAL row space with shard i
@@ -2939,6 +2945,11 @@ class HpuQwen4ExpNGramEmbedding(nn.Module):
         2,500,011, so the floor mapping displaced every shard i>=1 by
         i rows and left the final 37 org rows unwritten — a silent
         deterministic-garbage defect.
+
+        When ``halve_fp8=True`` (Gaudi2 fp8_143 where IEEE E4M3 bytes
+        ``0x78..0x7e``/``0xf8..0xfe`` decode as +/-Inf/NaN), each IEEE FP8
+        shard is halved bit-exact via ``hpu_ops._halve_fp8`` so all values
+        lie in ``[-224, +224]`` while ``weight_scale`` is doubled by 2x.
         """
         shard_full = (self.org_vocab_size + self.num_shards - 1) // self.num_shards
         start = shard_index * shard_full
@@ -2955,7 +2966,10 @@ class HpuQwen4ExpNGramEmbedding(nn.Module):
             # source; a value cast would zero-clip every negative-
             #-exponent byte.  Forward paths that hand us raw uint8
             # shards copy straight through.
-            if src.dtype != dst.dtype and src.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            if halve_fp8 and src.dtype == torch.float8_e4m3fn:
+                import vllm_gaudi.extension.ops as hpu_ops
+                src = hpu_ops._halve_fp8(src, dst.device).view(torch.uint8)
+            elif src.dtype != dst.dtype and src.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
                 src = src.view(torch.uint8)
             dst.copy_(src)
 
@@ -3859,6 +3873,204 @@ class _HPUFp8SharedExpertMixin:
 _FP8_SHARED_EXPERT_CLASSES: dict[type, type] = {}
 
 
+def _get_qwen4_prequant_meta(hf_config: Any) -> dict[str, Any] | None:
+    """Return validated `gaudi2_prequant` metadata dict if this is a v1 pre-quantized checkpoint."""
+    prequant = getattr(hf_config, "gaudi2_prequant", None)
+    if isinstance(prequant, dict) and prequant.get("format") == "qwen4_gaudi2_w4a8_v1":
+        return prequant
+    return None
+
+
+def _load_qwen4_prequant_weights(
+    root: nn.Module,
+    items: list[tuple[str, torch.Tensor]],
+    loaded: set[str],
+    prequant_meta: dict[str, Any] | None = None,
+) -> list[tuple[str, torch.Tensor]]:
+    """Intercept pre-packed Gaudi2 W4A8 MoE and per-channel FP8 linear/lm_head tensors.
+
+    Returns the remaining standard `(name, weight)` entries for ``AutoWeightsLoader``.
+    """
+    from vllm_gaudi.ops.hpu_weights import HPUFp8LMHeadMethod
+
+    try:
+        import habana_frameworks.torch.core as htcore
+    except Exception:
+        htcore = None
+
+    modules_dict = dict(root.named_modules())
+    remaining: list[tuple[str, torch.Tensor]] = []
+    fp8_pairs: dict[str, dict[str, torch.Tensor]] = {}
+    moe_bufs_seen: dict[str, set[str]] = {}
+    tpc_buf_map = {
+        ".tpc_w13_packed": "_tpc_w13_packed",
+        ".tpc_s13_packed": "_tpc_s13_packed",
+        ".tpc_w2_packed": "_tpc_w2_packed",
+        ".tpc_s2_packed": "_tpc_s2_packed",
+    }
+    w4a8_mode = str(prequant_meta.get("moe_w4a8_mode", "int4_pc")) if prequant_meta else "int4_pc"
+
+    has_prequant_items = any(
+        name.endswith((".tpc_w13_packed", ".tpc_s13_packed", ".tpc_w2_packed", ".tpc_s2_packed",
+                       ".gaudi2_fp8_weight", ".gaudi2_fp8_scale"))
+        for name, _ in items
+    )
+    if has_prequant_items:
+        tp_size = get_tensor_model_parallel_world_size()
+        if tp_size != 1:
+            raise ValueError(
+                f"Pre-packed qwen4_gaudi2_w4a8_v1 checkpoint only supports TP=1 (got tp={tp_size})"
+            )
+
+    try:
+        default_device = next(root.parameters()).device
+    except StopIteration:
+        default_device = torch.device("cpu")
+
+    def _resolve_moe_module(mod_path: str) -> tuple[str, nn.Module | None]:
+        mod = modules_dict.get(mod_path)
+        if mod is not None and hasattr(mod, "w13_weight"):
+            return mod_path, mod
+        routed_path = f"{mod_path}.routed_experts"
+        routed = modules_dict.get(routed_path)
+        if routed is not None and hasattr(routed, "w13_weight"):
+            return routed_path, routed
+        return mod_path, None
+
+    tpc_env_checked = False
+    transferred = 0
+    for name, weight in items:
+        matched_tpc = False
+        for suffix, buf_name in tpc_buf_map.items():
+            if name.endswith(suffix):
+                if not tpc_env_checked:
+                    from vllm_gaudi.models.inkling2.hpu.tpc_ops import has_tpc_w4a8_moe
+                    if os.environ.get("VLLM_HPU_TPC_MOE", "1") == "0" or not has_tpc_w4a8_moe():
+                        raise RuntimeError(
+                            "Pre-packed .tpc_*_packed MoE weights require VLLM_HPU_TPC_MOE=1 and Gaudi2 TPC W4A8 kernels"
+                        )
+                    tpc_env_checked = True
+                raw_path = name[:-len(suffix)]
+                resolved_path, mod = _resolve_moe_module(raw_path)
+                if mod is None:
+                    raise RuntimeError(
+                        f"Pre-packed MoE tensor {name!r} did not resolve to any MoE module under {raw_path!r}"
+                    )
+                if getattr(mod, "expert_map", None) is not None or int(getattr(getattr(mod, "moe_config", None), "dp_size", 1) or 1) != 1:
+                    raise ValueError(
+                        f"Pre-packed MoE tensor {name!r} does not support DP>1 or expert parallelism"
+                    )
+                dev = getattr(getattr(mod, "w13_weight", None), "device", default_device)
+                mod.register_buffer(buf_name, weight.to(device=dev).contiguous(), persistent=False)
+                if not getattr(mod, "_prepacked_w4a8_mode", None):
+                    mod._prepacked_w4a8_mode = w4a8_mode
+                moe_bufs_seen.setdefault(resolved_path, set()).add(buf_name)
+                transferred += 1
+                if htcore is not None and dev.type == "hpu" and transferred % 16 == 0:
+                    htcore.mark_step()
+                matched_tpc = True
+                break
+        if matched_tpc:
+            continue
+
+        if name.endswith(".gaudi2_fp8_weight"):
+            mod_path = name[:-len(".gaudi2_fp8_weight")]
+            fp8_pairs.setdefault(mod_path, {})["w"] = weight
+            continue
+        if name.endswith(".gaudi2_fp8_scale"):
+            mod_path = name[:-len(".gaudi2_fp8_scale")]
+            fp8_pairs.setdefault(mod_path, {})["s"] = weight
+            continue
+
+        remaining.append((name, weight))
+
+    expected_tpc_bufs = set(tpc_buf_map.values())
+    for mod_path, seen in moe_bufs_seen.items():
+        if seen != expected_tpc_bufs:
+            missing = sorted(expected_tpc_bufs - seen)
+            raise RuntimeError(
+                f"Incomplete pre-packed W4A8 MoE weights for {mod_path!r}; missing {missing}"
+            )
+        for pname in ("w13_weight", "w13_weight_scale_inv", "w2_weight", "w2_weight_scale_inv"):
+            loaded.add(f"{mod_path}.{pname}")
+
+    if fp8_pairs:
+        fp8_method = _HPUOnlineFp8LinearMethod()
+        lm_head_method = HPUFp8LMHeadMethod()
+        fp8_replaced = 0
+        for mod_path, pair in fp8_pairs.items():
+            w = pair.get("w")
+            s = pair.get("s")
+            if w is None or s is None:
+                raise RuntimeError(
+                    f"Incomplete pre-quantized FP8 pair for {mod_path!r}: "
+                    f"weight={'present' if w is not None else 'missing'}, "
+                    f"scale={'present' if s is not None else 'missing'}"
+                )
+            mod = modules_dict.get(mod_path)
+            if mod is None:
+                raise RuntimeError(f"Pre-quantized FP8 module {mod_path!r} not found in model")
+            if w.dtype != torch.float8_e4m3fn or w.ndim != 2:
+                raise ValueError(
+                    f"Invalid pre-quantized FP8 weight for {mod_path!r}: shape={tuple(w.shape)} dtype={w.dtype}"
+                )
+            old_w = getattr(mod, "weight", None)
+            if old_w is None or old_w.ndim != 2:
+                raise RuntimeError(f"Module {mod_path!r} has no 2-D weight parameter to replace")
+            dev = old_w.device
+            w_dev = w.to(device=dev).contiguous()
+            s_dev = s.to(device=dev, dtype=torch.float32).reshape(-1).contiguous()
+            if isinstance(mod, ParallelLMHead):
+                if w_dev.shape[1] != old_w.shape[1] or w_dev.shape[0] > old_w.shape[0]:
+                    raise ValueError(
+                        f"LM head shape mismatch for {mod_path!r}: checkpoint {tuple(w_dev.shape)} vs model {tuple(old_w.shape)}"
+                    )
+                if s_dev.numel() != w_dev.shape[0]:
+                    raise ValueError(
+                        f"LM head scale length mismatch for {mod_path!r}: {s_dev.numel()} vs {w_dev.shape[0]}"
+                    )
+                if w_dev.shape[0] < old_w.shape[0]:
+                    # Preserve ParallelLMHead vocab padding (e.g. padded to multiple of 64).
+                    padded_w = torch.zeros(old_w.shape, dtype=torch.float8_e4m3fn, device=dev)
+                    padded_w[:w_dev.shape[0]].copy_(w_dev)
+                    padded_s = torch.ones((old_w.shape[0],), dtype=torch.float32, device=dev)
+                    padded_s[:s_dev.numel()].copy_(s_dev)
+                    w_dev, s_dev = padded_w, padded_s
+                mod.weight = nn.Parameter(w_dev, requires_grad=False)
+                mod.weight_scale_inv = nn.Parameter(s_dev, requires_grad=False)
+                mod.quant_method = lm_head_method
+                loaded.add(f"{mod_path}.weight")
+                loaded.add(f"{mod_path}.weight_scale_inv")
+            elif isinstance(mod, LinearBase):
+                expected_shape = (old_w.shape[1], old_w.shape[0])
+                if tuple(w_dev.shape) != expected_shape:
+                    raise ValueError(
+                        f"Linear weight shape mismatch for {mod_path!r}: got {tuple(w_dev.shape)}, expected {expected_shape}"
+                    )
+                if s_dev.numel() != old_w.shape[0]:
+                    raise ValueError(
+                        f"Linear scale length mismatch for {mod_path!r}: got {s_dev.numel()}, expected {old_w.shape[0]}"
+                    )
+                mod.weight = nn.Parameter(w_dev, requires_grad=False)
+                mod.weight_scale = nn.Parameter(s_dev, requires_grad=False)
+                mod.quant_method = fp8_method
+                mod._input_quant_key = kFp8DynamicTokenSym
+                loaded.add(f"{mod_path}.weight")
+                loaded.add(f"{mod_path}.weight_scale")
+            else:
+                raise TypeError(
+                    f"Unsupported module type {type(mod).__name__} for pre-quantized FP8 weights at {mod_path!r}"
+                )
+            del old_w
+            fp8_replaced += 1
+            if htcore is not None and dev.type == "hpu" and fp8_replaced % 8 == 0:
+                htcore.mark_step()
+        if htcore is not None and default_device.type == "hpu" and fp8_replaced > 0:
+            htcore.mark_step()
+
+    return remaining
+
+
 def _quantize_bf16_linear_to_fp8(
     mod: nn.Module,
     method: _HPUOnlineFp8LinearMethod,
@@ -4053,6 +4265,7 @@ class HpuQwen4ExpModel(nn.Module):
 
                 if silu_f8_ready:
                     se_converted = 0
+                    se_prequant = 0
                     se_saved_bytes = 0
                     for layer in self.layers:
                         mlp = getattr(layer, "mlp", None)
@@ -4066,11 +4279,31 @@ class HpuQwen4ExpModel(nn.Module):
                                 or not isinstance(gate_up, LinearBase)
                                 or not isinstance(down, LinearBase)):
                             continue
+                        w_gu = getattr(gate_up, "weight", None)
+                        w_dn = getattr(down, "weight", None)
+                        if (w_gu is not None and w_gu.ndim == 2 and w_gu.dtype == torch.float8_e4m3fn
+                                and w_dn is not None and w_dn.ndim == 2 and w_dn.dtype == torch.float8_e4m3fn
+                                and isinstance(getattr(gate_up, "quant_method", None), _HPUOnlineFp8LinearMethod)
+                                and isinstance(getattr(down, "quant_method", None), _HPUOnlineFp8LinearMethod)
+                                and getattr(gate_up, "weight_scale", None) is not None
+                                and getattr(down, "weight_scale", None) is not None):
+                            # Already pre-quantized on disk: just attach the fused SwiGLU FP8 mixin.
+                            orig_cls = type(shared)
+                            if not issubclass(orig_cls, _HPUFp8SharedExpertMixin):
+                                fp8_cls = _FP8_SHARED_EXPERT_CLASSES.get(orig_cls)
+                                if fp8_cls is None:
+                                    fp8_cls = type(
+                                        f"HPUFp8{orig_cls.__name__}",
+                                        (_HPUFp8SharedExpertMixin, orig_cls),
+                                        {},
+                                    )
+                                    _FP8_SHARED_EXPERT_CLASSES[orig_cls] = fp8_cls
+                                shared.__class__ = fp8_cls
+                            se_prequant += 1
+                            continue
                         if (type(getattr(gate_up, "quant_method", None)) is not UnquantizedLinearMethod
                                 or type(getattr(down, "quant_method", None)) is not UnquantizedLinearMethod):
                             continue
-                        w_gu = getattr(gate_up, "weight", None)
-                        w_dn = getattr(down, "weight", None)
                         if (w_gu is None or w_gu.ndim != 2 or w_gu.dtype != torch.bfloat16
                                 or w_dn is None or w_dn.ndim != 2 or w_dn.dtype != torch.bfloat16):
                             continue
@@ -4103,6 +4336,11 @@ class HpuQwen4ExpModel(nn.Module):
                             "+ gaudi2_silu_mul_f8 (saved %.1f MiB HBM)",
                             se_converted,
                             se_saved_bytes / (1024 * 1024),
+                        )
+                    elif se_prequant > 0:
+                        logger.info(
+                            "HpuQwen4ExpModel: enabled gaudi2_silu_mul_f8 on %d pre-quantized FP8 shared_expert modules",
+                            se_prequant,
                         )
                 else:
                     self._qwen4_fp8_shared_expert_done = True
@@ -4778,6 +5016,8 @@ class HpuQwen4ExpForCausalLM(nn.Module, IsHybrid):
                                       "please use '--mamba-cache-mode=align' instead")
         config = vllm_config.model_config.hf_text_config
         self.config = config
+        self._prequant_meta = _get_qwen4_prequant_meta(vllm_config.model_config.hf_config)
+        self._ple_prehalved: bool = bool(self._prequant_meta and self._prequant_meta.get("ple_gaudi2_halved"))
         self.model = HpuQwen4ExpModel(vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model"))
         self.lm_head = ParallelLMHead(
             self.model.vocab_size,
@@ -4830,6 +5070,9 @@ class HpuQwen4ExpForCausalLM(nn.Module, IsHybrid):
         params_dict = dict(self.named_parameters())
         buffers_dict = dict(self.named_buffers())
 
+        from vllm_gaudi.extension.runtime import get_config
+        need_ple_halve = bool(get_config().scale_adjustment) and not self._ple_prehalved
+
         ngram_shards: dict[str, list[tuple[int, torch.Tensor]]] = {}
         regular: list[tuple[str, torch.Tensor]] = []
 
@@ -4863,9 +5106,18 @@ class HpuQwen4ExpForCausalLM(nn.Module, IsHybrid):
                     name.replace(".ple_embedding.ngram_embedding.weight_scale", ".ple_embedding.weight_scale"))
                 buf = params_dict.get(target)
                 if buf is not None:
-                    buf.data.copy_(weight.to(buf.dtype).reshape_as(buf.data))
+                    scale_t = weight.to(buf.dtype).reshape_as(buf.data)
+                    if need_ple_halve:
+                        scale_t = scale_t * 2.0
+                    buf.data.copy_(scale_t)
                     loaded.add(target)
-                    logger.info("%s loaded: %s", target, buf.data.float().tolist())
+                    logger.info(
+                        "%s loaded: %s (gaudi2_halve=%s, prehalved=%s)",
+                        target,
+                        buf.data.float().tolist(),
+                        need_ple_halve,
+                        self._ple_prehalved,
+                    )
                 else:
                     logger.warning(
                         "PLE weight_scale %r did not resolve to any "
@@ -4895,18 +5147,27 @@ class HpuQwen4ExpForCausalLM(nn.Module, IsHybrid):
                 regular.append((name, weight))
 
         # Stack PLE n-gram embedding shards into the per-layer tables.
+        try:
+            import habana_frameworks.torch.core as htcore
+        except Exception:
+            htcore = None
         for layer_key, shards in ngram_shards.items():
             embedding = self._find_ngram_embedding(layer_key)
             if embedding is None:
                 continue
-            for shard_index, weight in shards:
-                embedding.copy_shard_(shard_index, weight)
+            for idx_s, (shard_index, weight) in enumerate(shards, start=1):
+                embedding.copy_shard_(shard_index, weight, halve_fp8=need_ple_halve)
+                if need_ple_halve and htcore is not None and embedding.weight.data.device.type == "hpu" and idx_s % 8 == 0:
+                    htcore.mark_step()
+            if need_ple_halve and htcore is not None and embedding.weight.data.device.type == "hpu":
+                htcore.mark_step()
             loaded.add(f"{layer_key}.ple_embedding.weight")
             logger.info(
-                "%s.ple_embedding.weight: %d shards copied; table on %s "
+                "%s.ple_embedding.weight: %d shards copied (gaudi2_halve=%s); table on %s "
                 "(%s bytes, views as %s at gather)",
                 layer_key,
                 len(shards),
+                need_ple_halve,
                 embedding.weight.data.device,
                 embedding.weight.data.dtype,
                 torch.float8_e4m3fn,
@@ -4922,6 +5183,8 @@ class HpuQwen4ExpForCausalLM(nn.Module, IsHybrid):
             if new_name.startswith("model.language_model."):
                 new_name = "model." + new_name[len("model.language_model."):]
             remapped.append((new_name, weight))
+        regular.clear()
+        remapped = _load_qwen4_prequant_weights(self, remapped, loaded, prequant_meta=self._prequant_meta)
         loaded.update(loader.load_weights(remapped, mapper=_HF_TO_VLLM_MAPPER))
         return loaded
 
@@ -5531,6 +5794,7 @@ class HpuQwen4ExpMTP(nn.Module):
         self.config = config
         self.vllm_config = vllm_config
         self.quant_config = vllm_config.quant_config
+        self._prequant_meta = _get_qwen4_prequant_meta(vllm_config.model_config.hf_config)
 
         use_dedicated = bool(getattr(config, "mtp_use_dedicated_embeddings", False))
         try:
@@ -5772,7 +6036,10 @@ class HpuQwen4ExpMTP(nn.Module):
             self,
             ignore_unexpected_suffixes=_IGNORED_MISSING_SUFFIXES.copy(),
         )
-        return loader.load_weights(remapped, mapper=_HF_TO_VLLM_MAPPER)
+        loaded: set[str] = set()
+        remapped = _load_qwen4_prequant_weights(self, remapped, loaded, prequant_meta=self._prequant_meta)
+        loaded.update(loader.load_weights(remapped, mapper=_HF_TO_VLLM_MAPPER))
+        return loaded
 
 
 __all__ = [

@@ -3,6 +3,7 @@ from functools import partial
 from typing import Optional
 
 import torch
+from vllm.config import get_current_vllm_config
 from vllm.distributed import get_ep_group
 from vllm.logger import init_logger
 from vllm_gaudi import envs
@@ -56,6 +57,7 @@ _HPU_MOE_GATHER_VERIFY_REL_ERR = 0.05
 _HPU_MOE_GATHER_RATIO = envs.VLLM_HPU_MOE_GATHER_RATIO
 from vllm_gaudi.ops.hpu_moe_combine import (
     can_pack_tpc_w4a8_moe,
+    finalize_prepacked_tpc_w4a8_moe,
     gather_silu_fp8_moe,
     pack_tpc_swiglu_fp8_moe_weights,
     pack_tpc_w4a8_moe_weights,
@@ -298,12 +300,60 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
         # shape [E, 2]) and block FP8 without force_channel_fp8 uses block-shaped
         # scales; both would crash or silently mis-scale in gather_silu_fp8_moe.
         self._moe_gather_ok = self.block_quant and envs.VLLM_HPU_FORCE_CHANNEL_FP8
+        self._prepacked_w4a8_mode: Optional[str] = None
+        self._is_dummy_load: bool = False
+        try:
+            vcfg = get_current_vllm_config()
+        except Exception:
+            vcfg = None
+        if vcfg is not None:
+            self._is_dummy_load = (getattr(getattr(vcfg, "load_config", None), "load_format", None) == "dummy")
+            hf_cfg = getattr(getattr(vcfg, "model_config", None), "hf_config", None)
+            prequant = getattr(hf_cfg, "gaudi2_prequant", None)
+            if isinstance(prequant, dict) and prequant.get("format") == "qwen4_gaudi2_w4a8_v1":
+                from vllm_gaudi.models.inkling2.hpu.tpc_ops import has_tpc_w4a8_moe
+                pcfg = getattr(vcfg, "parallel_config", None)
+                tp_size = int(getattr(pcfg, "tensor_parallel_size", 1) or 1)
+                dp_size = int(getattr(pcfg, "data_parallel_size", 1) or 1)
+                ep_enabled = bool(getattr(pcfg, "enable_expert_parallel", False))
+                if tp_size != 1 or dp_size != 1 or ep_enabled:
+                    raise ValueError(
+                        f"Pre-packed qwen4_gaudi2_w4a8_v1 checkpoint only supports TP=1/DP=1/EP=off "
+                        f"(got tp={tp_size}, dp={dp_size}, ep={ep_enabled})"
+                    )
+                if not _HPU_TPC_MOE or not has_tpc_w4a8_moe():
+                    raise RuntimeError(
+                        "Pre-packed qwen4_gaudi2_w4a8_v1 checkpoint requires VLLM_HPU_TPC_MOE=1 "
+                        "and Gaudi2 TPC W4A8 kernels (GC_KERNEL_PATH=libgaudi2_tpc_proxy.so)"
+                    )
+                mode = str(prequant.get("moe_w4a8_mode", "int4_pc"))
+                if mode not in ("int4_pc", "int4_g128", "fp4_g128"):
+                    raise ValueError(f"Invalid gaudi2_prequant.moe_w4a8_mode: {mode!r}")
+                self._prepacked_w4a8_mode = mode
 
     @property
     def is_monolithic(self) -> bool:
         return True
 
     def create_weights(self, *args, **kwargs) -> None:
+        if self._prepacked_w4a8_mode is not None:
+            layer = args[0] if args else kwargs["layer"]
+            num_experts = kwargs.get("num_experts", args[1] if len(args) > 1 else 0)
+            hidden_size = kwargs.get("hidden_size", args[2] if len(args) > 2 else 0)
+            inter_size = kwargs.get("intermediate_size_per_partition", args[3] if len(args) > 3 else 0)
+            for pname, pdtype in (
+                ("w13_weight", torch.float8_e4m3fn),
+                ("w2_weight", torch.float8_e4m3fn),
+                ("w13_weight_scale_inv", torch.float32),
+                ("w2_weight_scale_inv", torch.float32),
+            ):
+                p = Parameter(torch.empty((0,), dtype=pdtype), requires_grad=False)
+                layer.register_parameter(pname, p)
+            for opt_attr in ("w13_input_scale", "w2_input_scale", "w13_weight_scale", "w2_weight_scale"):
+                layer.register_parameter(opt_attr, None)
+            layer._prepacked_w4a8_mode = self._prepacked_w4a8_mode
+            layer._prepacked_w4a8_shape = (int(num_experts), int(inter_size), int(hidden_size))
+            return
         if hpu_ops.is_hpu_gaudi2:
             kwargs['weight_loader'] = hpu_ops.gaudi_weight_wrapper(kwargs.get('weight_loader'))
         kwargs['weight_loader'] = hpu_ops.synced_weight_loader(kwargs.get('weight_loader'))
@@ -323,7 +373,21 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
         layer._use_tpc_swiglu_moe = False
         layer._use_tpc_w4a8_moe = False
         w4a8_packed = False
-        if (_HPU_TPC_MOE and self.block_quant and self.quant_config.activation_scheme != "static"
+        if getattr(layer, "_prepacked_w4a8_mode", None) is not None:
+            tp_size = int(getattr(layer.moe_config, "tp_size", 1) or 1)
+            if (not _HPU_TPC_MOE
+                    or tp_size != 1
+                    or layer.moe_config.dp_size != 1
+                    or getattr(layer, "expert_map", None) is not None
+                    or _normalize_moe_activation(layer.activation) != "silu"):
+                raise RuntimeError(
+                    "Pre-packed qwen4_gaudi2_w4a8_v1 MoE requires VLLM_HPU_TPC_MOE=1, "
+                    f"TP=1/DP=1/EP=off, and SiLU activation (got tp={tp_size}, "
+                    f"dp={layer.moe_config.dp_size}, expert_map={getattr(layer, 'expert_map', None) is not None}, "
+                    f"activation={layer.activation!r})"
+                )
+            w4a8_packed = finalize_prepacked_tpc_w4a8_moe(layer, allow_dummy=self._is_dummy_load)
+        elif (_HPU_TPC_MOE and self.block_quant and self.quant_config.activation_scheme != "static"
                 and _normalize_moe_activation(layer.activation) == "silu"
                 and layer.moe_config.dp_size == 1
                 and getattr(layer, "expert_map", None) is None

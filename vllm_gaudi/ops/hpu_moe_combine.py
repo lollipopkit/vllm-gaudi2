@@ -490,6 +490,142 @@ def pack_tpc_w4a8_moe_weights(layer) -> bool:
     return True
 
 
+_VALID_PREPACKED_W4A8_MODES = ("int4_pc", "int4_g128", "fp4_g128")
+
+
+def _validate_tpc_w4a8_dims(e: int, inter: int, h: int, context: str = "pre-packed W4A8 MoE") -> None:
+    if not (1 <= e <= 256 and h > 0 and h % 256 == 0 and h // 4 <= 640 and inter > 0 and inter % 128 == 0
+            and inter // 4 <= 384 and inter // 128 <= 32):
+        raise ValueError(
+            f"{context}: unsupported Gaudi2 TPC W4A8 MoE dimensions (E={e}, inter={inter}, hidden={h})"
+        )
+
+
+def finalize_prepacked_tpc_w4a8_moe(layer, *, allow_dummy: bool = False) -> bool:
+    """Activate Gaudi2 TPC W4A8 MoE directly from pre-packed checkpoint buffers (zero online quant)."""
+    from vllm_gaudi.models.inkling2.hpu.tpc_ops import (
+        has_tpc_moe_grouped,
+        has_tpc_moe_topk_sum,
+        has_tpc_w4_mme_prefill,
+        has_tpc_w4a8_moe,
+    )
+
+    global _W4A8_LOGGED
+    mode = getattr(layer, "_prepacked_w4a8_mode", None)
+    if not mode:
+        return False
+    if mode not in _VALID_PREPACKED_W4A8_MODES:
+        raise ValueError(
+            f"Unsupported pre-packed W4A8 MoE mode {mode!r}; expected one of {_VALID_PREPACKED_W4A8_MODES}"
+        )
+    if not has_tpc_w4a8_moe():
+        raise RuntimeError(
+            "Pre-packed qwen4_gaudi2_w4a8_v1 checkpoint requires Gaudi2 TPC W4A8 MoE kernels "
+            "(GC_KERNEL_PATH pointing to libgaudi2_tpc_proxy.so on Gaudi2)"
+        )
+
+    w13_packed = getattr(layer, "_tpc_w13_packed", None)
+    s13_packed = getattr(layer, "_tpc_s13_packed", None)
+    w2_packed = getattr(layer, "_tpc_w2_packed", None)
+    s2_packed = getattr(layer, "_tpc_s2_packed", None)
+    meta = getattr(layer, "_prepacked_w4a8_shape", None)
+
+    bufs = (w13_packed, s13_packed, w2_packed, s2_packed)
+    present_count = sum(b is not None for b in bufs)
+    if present_count == 0:
+        if not allow_dummy or meta is None:
+            raise RuntimeError(
+                "Pre-packed W4A8 MoE buffers (_tpc_w13_packed/_tpc_s13_packed/_tpc_w2_packed/_tpc_s2_packed) "
+                "were not loaded from checkpoint"
+            )
+        # Dummy-load fallback (e.g. --load-format dummy): allocate zero-filled packed buffers.
+        e, inter, h = (int(meta[0]), int(meta[1]), int(meta[2]))
+        _validate_tpc_w4a8_dims(e, inter, h)
+        n_w13_blks = inter // 128
+        n_w2_blks = h // 256
+        n_w13_groups = 1 if mode == "int4_pc" else (h // 128)
+        n_w2_groups = 1 if mode == "int4_pc" else (inter // 128)
+        dev = layer.w13_weight.device if hasattr(layer, "w13_weight") else torch.device("hpu")
+        w13_packed = torch.zeros((e, n_w13_blks, h // 2, 256), dtype=torch.uint8, device=dev)
+        s13_packed = torch.ones((e, n_w13_groups, 2 * inter), dtype=torch.float32, device=dev)
+        w2_packed = torch.zeros((e, n_w2_blks, inter // 2, 256), dtype=torch.uint8, device=dev)
+        s2_packed = torch.ones((e, n_w2_groups, h), dtype=torch.float32, device=dev)
+        layer.register_buffer("_tpc_w13_packed", w13_packed, persistent=False)
+        layer.register_buffer("_tpc_s13_packed", s13_packed, persistent=False)
+        layer.register_buffer("_tpc_w2_packed", w2_packed, persistent=False)
+        layer.register_buffer("_tpc_s2_packed", s2_packed, persistent=False)
+    elif present_count != 4:
+        missing = [
+            name for name, val in zip(
+                ("_tpc_w13_packed", "_tpc_s13_packed", "_tpc_w2_packed", "_tpc_s2_packed"), bufs
+            ) if val is None
+        ]
+        raise RuntimeError(f"Corrupt or incomplete pre-packed W4A8 MoE layer; missing buffers: {missing}")
+
+    if w13_packed.ndim != 4 or w13_packed.dtype != torch.uint8 or w13_packed.shape[3] != 256:
+        raise ValueError(
+            f"Invalid _tpc_w13_packed shape/dtype: {tuple(w13_packed.shape)} / {w13_packed.dtype}"
+        )
+    e, n_w13_blks, half_h, _ = (int(x) for x in w13_packed.shape)
+    h = half_h * 2
+    inter = n_w13_blks * 128
+    _validate_tpc_w4a8_dims(e, inter, h)
+    if meta is not None and (e, inter, h) != (int(meta[0]), int(meta[1]), int(meta[2])):
+        raise ValueError(
+            f"Pre-packed W4A8 MoE shape mismatch: checkpoint has (E={e}, inter={inter}, hidden={h}) "
+            f"but model expects {tuple(int(x) for x in meta)}"
+        )
+
+    n_w13_groups = 1 if mode == "int4_pc" else (h // 128)
+    n_w2_groups = 1 if mode == "int4_pc" else (inter // 128)
+    expected_specs = (
+        ("_tpc_s13_packed", s13_packed, (e, n_w13_groups, 2 * inter), torch.float32),
+        ("_tpc_w2_packed", w2_packed, (e, h // 256, inter // 2, 256), torch.uint8),
+        ("_tpc_s2_packed", s2_packed, (e, n_w2_groups, h), torch.float32),
+    )
+    for bname, buf, exp_shape, exp_dtype in expected_specs:
+        if tuple(buf.shape) != exp_shape or buf.dtype != exp_dtype:
+            raise ValueError(
+                f"Invalid {bname}: got shape={tuple(buf.shape)} dtype={buf.dtype}, "
+                f"expected shape={exp_shape} dtype={exp_dtype} for mode={mode!r}"
+            )
+
+    device = w13_packed.device
+    layer.register_buffer(
+        "_tpc_dummy_group_count",
+        torch.zeros(2, dtype=torch.int32, device=device),
+        persistent=False,
+    )
+    has_topk_sum = has_tpc_moe_topk_sum()
+    layer._tpc_moe_meta = (e, inter, h)
+    layer._tpc_w4a8_lut = _W4A8_FP4_E2M1_LUT if mode == "fp4_g128" else _W4A8_INT4_LUT
+    layer._tpc_w4a8_mode = mode
+    layer._use_tpc_swiglu_moe = True
+    layer._use_tpc_w4a8_moe = True
+    layer._use_tpc_moe_grouped = has_tpc_moe_grouped()
+    layer._use_tpc_moe_topk_sum = has_topk_sum
+    layer._use_tpc_w4a8_direct_b1 = _W4A8_DIRECT_B1 and has_topk_sum
+    layer._use_tpc_w4_mme_prefill = has_tpc_w4_mme_prefill()
+    for attr in ("w13_weight", "w13_weight_scale_inv", "w2_weight", "w2_weight_scale_inv"):
+        p = getattr(layer, attr, None)
+        if p is not None and p.numel() > 0:
+            p.data = p.data.new_empty((0,))
+    layer.moe_op = None
+    _hpu_mark_step()
+
+    if not _W4A8_LOGGED:
+        _W4A8_LOGGED = True
+        logger.info(
+            "Enabled Gaudi2 TPC W4A8 MoE from pre-packed checkpoint (%s, E=%d, H=%d, I=%d, mme_prefill=%s)",
+            mode,
+            e,
+            h,
+            inter,
+            layer._use_tpc_w4_mme_prefill,
+        )
+    return True
+
+
 def _prepare_local_routing(
     layer,
     topk_ids: torch.Tensor,
