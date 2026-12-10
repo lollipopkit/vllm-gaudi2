@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     VLLM_HPU_SAMPLER_TOPK_CAP: int = 64
     VLLM_HPU_GDN_PREFILL_TUNING: str = ""
     VLLM_HPU_GDN_TPC_DECODE: bool = False
+    VLLM_HPU_GDN_REPLAY_SSM: bool = True
     VLLM_HPU_GAUDI2_FP8_TPC: bool = True
     VLLM_HPU_GAUDI2_FP8_TPC_TORCH_LIB: str = ""
     VLLM_HPU_GAUDI2_FP8_TPC_MIN_ROWS: int = 1
@@ -189,6 +190,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Needs the fused direct-state decode and the kernel library on GC_KERNEL_PATH.
     "VLLM_HPU_GDN_TPC_DECODE":
     lambda: _bool_env("VLLM_HPU_GDN_TPC_DECODE", "false"),
+    "VLLM_HPU_GDN_REPLAY_SSM":
+    lambda: _bool_env("VLLM_HPU_GDN_REPLAY_SSM", "true"),
     # Custom Gaudi2 FP8/GDN/ShortConv TPC kernels (tpc/): fused Add+RMSNorm+FP8, SandwichRMSNorm+FP8,
     # SiluAndMul+FP8, GDN prep/gated-norm, and LFM3 ShortConv decode. Activates only on Gaudi2 when the
     # custom kernel library is on GC_KERNEL_PATH and tpc/torch/gaudi2_fp8_tpc*.so is built.

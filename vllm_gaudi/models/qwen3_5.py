@@ -82,6 +82,7 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         self._use_tpc_gdn_gated_norm = False
         self._gdn_gated_norm_use_sigmoid = False
         self._ba_consumes_prequant = False
+        self._gdn_replay_buf: torch.Tensor | None = None
 
         # mamba_chunk_size: use explicit config value or default to 128
         # for HPU bucket alignment.
@@ -92,6 +93,22 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
 
         self.qkv_size = (self.key_dim * 2 + self.value_dim) // self.tp_size
         self.z_size = self.value_dim // self.tp_size
+
+    def init_gdn_replay_buf(
+        self,
+        slots: int,
+        max_spec_tokens: int,
+        device: torch.device,
+        shared_buf: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Allocate or bind shared ReplaySSM buffer [slots, HV, T, 320] f32 before graph compilation."""
+        num_v_heads_local = self.num_v_heads // self.tp_size
+        expected_shape = (slots, num_v_heads_local, max_spec_tokens, 320)
+        if shared_buf is not None and tuple(shared_buf.shape) == expected_shape:
+            self._gdn_replay_buf = shared_buf
+        else:
+            self._gdn_replay_buf = torch.zeros(expected_shape, dtype=torch.float32, device=device)
+        return self._gdn_replay_buf
 
     def prepare_hpu_constants(self):
         """Called by the model runner after loading (weights on device)."""
@@ -191,7 +208,7 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
         if attn_metadata is None:
-            return (False, None, None, None, None, None, None, 0, 0, 0, 0, None, None, False, None, False)
+            return (False, None, None, None, None, None, None, 0, 0, 0, 0, None, None, False, None, None, False)
 
         is_prompt = bool(getattr(attn_metadata, "is_prompt", False))
         raw_load = attn_metadata.load_indices_tensor
@@ -238,26 +255,45 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
 
         return (is_prompt, conv_state, ssm_state, state_indices, query_start_loc, has_initial_state, padding_mask_flat,
                 num_decodes, mamba_block_size, prefill_num_seqs, prefill_seq_len, initial_state, store_indices,
-                direct_gdn_state, getattr(attn_metadata, "gdn_num_accepted", None), same_load_store)
+                direct_gdn_state, getattr(attn_metadata, "gdn_num_accepted", None),
+                getattr(attn_metadata, "gdn_replay_n", None), same_load_store)
 
     def _spec_verify(self, mixed_qkv, a, b, conv_state, conv_weights, ssm_state, load_rows, base_rows, num_accepted,
-                     batch, tokens, return_f32: bool = False):
+                     batch, tokens, replay_n=None, return_f32: bool = False):
         """Verify 1 + k tokens per request (see ops/hpu_gdn_spec.py).
 
-        A request owns rows ``base_rows + t`` (t = 0..k) of the compact pool: the SSM state after token t is
-        stored in row t and read back from row ``num_accepted - 1`` (``load_rows``); the conv state lives in
-        row k, where prefill and non-spec decode keep it. Padding requests (base -1) stay on the sentinel.
+        Without ReplaySSM, each request owns rows ``base_rows + t`` (t = 0..k) of the compact pool:
+        the SSM state after token t is stored in row t and read back from row ``num_accepted - 1``
+        (``load_rows``); the conv state lives in row k. With ReplaySSM (``replay_n is not None``),
+        each request owns a single row ``base_rows`` in both ``ssm_state`` and ``conv_state``, and
+        Pass 0 of ``gdn_verify_replay`` replays the previous step's ``replay_n`` accepted tokens
+        in closed form from ``self._gdn_replay_buf`` before verifying the new tokens in VLM.
         """
-        valid = (base_rows.view(-1, 1) >= 0).to(base_rows.dtype)  # arithmetic: HPU miscompiles int where()
-        offsets = torch.arange(tokens, device=base_rows.device, dtype=base_rows.dtype) * valid
-        store_rows = base_rows.view(-1, 1) + offsets
+        use_replay = (replay_n is not None and self._gdn_replay_buf is not None and hpu_gdn_tpc.STATE_KV
+                      and self._gdn_replay_buf.shape[0] == ssm_state.shape[0]
+                      and self._gdn_replay_buf.shape[2] >= tokens)
+        if replay_n is not None and not use_replay:
+            raise RuntimeError(
+                f"ReplaySSM requested (replay_n provided) but replay buffer is unavailable or incompatible: "
+                f"STATE_KV={hpu_gdn_tpc.STATE_KV}, buf_shape="
+                f"{None if self._gdn_replay_buf is None else tuple(self._gdn_replay_buf.shape)}, "
+                f"ssm_slots={ssm_state.shape[0]}, tokens={tokens}"
+            )
+        if not use_replay:
+            valid = (base_rows.view(-1, 1) >= 0).to(base_rows.dtype)  # arithmetic: HPU miscompiles int where()
+            offsets = torch.arange(tokens, device=base_rows.device, dtype=base_rows.dtype) * valid
+            store_rows = base_rows.view(-1, 1) + offsets
+            conv_slot_rows = store_rows[:, -1]
+        else:
+            store_rows = None
+            conv_slot_rows = base_rows.reshape(-1)
         if (self._use_tpc_gdn_prep_verify and hpu_gdn_tpc.STATE_KV and self.conv_taps is not None
                 and num_accepted is not None
                 and conv_state.ndim == 3 and conv_state.shape[1] == 2 + tokens and conv_state.is_contiguous()
                 and conv_state.dtype == torch.bfloat16 and ssm_state.ndim == 4 and ssm_state.is_contiguous()
                 and ssm_state.dtype in _TPC_GDN_STATE_DTYPES and tuple(ssm_state.shape[2:]) == (128, 128)
                 and mixed_qkv.dtype == torch.bfloat16 and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16):
-            conv_rows = torch.remainder(store_rows[:, -1], conv_state.shape[0]).to(torch.int32).contiguous()
+            conv_rows = torch.remainder(conv_slot_rows, conv_state.shape[0]).to(torch.int32).contiguous()
             num_acc_i32 = num_accepted.reshape(-1).to(torch.int32).contiguous()
             has_bias = 1 if self.conv_bias_f32 is not None else 0
             bias_t = self.conv_bias_f32 if has_bias else self._conv_bias_dummy
@@ -275,27 +311,46 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 self.head_k_dim**-0.5,
                 has_bias,
             )
-            rows = torch.cat((load_rows.reshape(-1, 1), store_rows), dim=1).to(torch.int32).contiguous()
-            out = torch.ops.custom_op.gdn_verify(ssm_state, kq, v_f32, decay, beta_f32, kqdot, rows)
+            if use_replay:
+                slots_i32 = base_rows.reshape(-1).to(torch.int32).contiguous()
+                replay_n_i32 = replay_n.reshape(-1).to(torch.int32).contiguous()
+                out = torch.ops.custom_op.gdn_verify_replay(
+                    ssm_state, kq, v_f32, decay, beta_f32, kqdot, slots_i32, replay_n_i32, self._gdn_replay_buf
+                )
+            else:
+                rows = torch.cat((load_rows.reshape(-1, 1), store_rows), dim=1).to(torch.int32).contiguous()
+                out = torch.ops.custom_op.gdn_verify(ssm_state, kq, v_f32, decay, beta_f32, kqdot, rows)
             if return_f32:
                 return out.reshape(batch * tokens, *out.shape[2:])
             return out.to(mixed_qkv.dtype).reshape(1, batch * tokens, *out.shape[2:])
         g, beta = hpu_fused_gdn_gating(self.A_log, a, b, self.dt_bias)
         conv = hpu_causal_conv1d_update_spec(mixed_qkv.view(batch, tokens, -1), conv_state, conv_weights,
-                                             self.conv1d.bias, self.activation, store_rows[:, -1], num_accepted)
+                                             self.conv1d.bias, self.activation, conv_slot_rows, num_accepted)
         query, key, value = self.rearrange_mixed_qkv(conv.reshape(batch * tokens, -1))
         if hpu_gdn_tpc.STATE_KV:
             # One TPC pass per request and head: the state stays in VLM across the T tokens.
             qk = _l2norm_last_dim(torch.stack((query, key)).float())
-            out = hpu_gdn_tpc.gdn_tpc_verify(qk[0].view(batch, tokens, -1, self.head_k_dim),
-                                             qk[1].view(batch, tokens, -1, self.head_k_dim),
-                                             value.view(batch, tokens, -1, self.head_v_dim),
-                                             g.view(batch, tokens, -1), beta.view(batch, tokens, -1), ssm_state,
-                                             load_rows.reshape(-1), store_rows, self.head_k_dim**-0.5,
-                                             self.num_v_heads // self.num_k_heads)
+            if use_replay:
+                out = hpu_gdn_tpc.gdn_tpc_verify_replay(qk[0].view(batch, tokens, -1, self.head_k_dim),
+                                                        qk[1].view(batch, tokens, -1, self.head_k_dim),
+                                                        value.view(batch, tokens, -1, self.head_v_dim),
+                                                        g.view(batch, tokens, -1), beta.view(batch, tokens, -1),
+                                                        ssm_state, base_rows, replay_n, self._gdn_replay_buf,
+                                                        self.head_k_dim**-0.5)
+            else:
+                out = hpu_gdn_tpc.gdn_tpc_verify(qk[0].view(batch, tokens, -1, self.head_k_dim),
+                                                 qk[1].view(batch, tokens, -1, self.head_k_dim),
+                                                 value.view(batch, tokens, -1, self.head_v_dim),
+                                                 g.view(batch, tokens, -1), beta.view(batch, tokens, -1), ssm_state,
+                                                 load_rows.reshape(-1), store_rows, self.head_k_dim**-0.5,
+                                                 self.num_v_heads // self.num_k_heads)
             if return_f32:
                 return out.reshape(batch * tokens, *out.shape[2:])
             return out.to(value.dtype).reshape(1, batch * tokens, *out.shape[2:])
+        if store_rows is None:
+            valid = (base_rows.view(-1, 1) >= 0).to(base_rows.dtype)
+            offsets = torch.arange(tokens, device=base_rows.device, dtype=base_rows.dtype) * valid
+            store_rows = base_rows.view(-1, 1) + offsets
         out = hpu_gdn_spec_verify(query.view(batch, tokens, -1, self.head_k_dim),
                                   key.view(batch, tokens, -1, self.head_k_dim),
                                   value.view(batch, tokens, -1, self.head_v_dim), g.view(batch, tokens, -1),
@@ -378,7 +433,7 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
         # === Metadata extraction (natural graph break) ===============
         (is_prompt, conv_state, ssm_state, state_indices, query_start_loc, has_initial_state, padding_mask_flat,
          num_decodes, mamba_block_size, prefill_num_seqs, prefill_seq_len, initial_state, store_indices,
-         direct_gdn_state, num_accepted, same_load_store) = self._extract_metadata(num_tokens)
+         direct_gdn_state, num_accepted, gdn_replay_n, same_load_store) = self._extract_metadata(num_tokens)
 
         # === Part 1: Input Projection ================================
         num_v_heads_local = self.num_v_heads // self.tp_size
@@ -535,7 +590,7 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                                      and hpu_gdn_tpc.STATE_KV)
                 spec_out = self._spec_verify(mixed_qkv, a, b, conv_state, conv_weights, ssm_state, state_indices,
                                              store_indices, num_accepted, num_decodes, spec_tokens,
-                                             return_f32=use_fused_norm_f8)
+                                             replay_n=gdn_replay_n, return_f32=use_fused_norm_f8)
                 if use_fused_norm_f8:
                     output = self._run_tpc_gdn_gated_norm_f8(
                         spec_out, z, num_tokens, num_v_heads_local, hidden_states.dtype
@@ -575,6 +630,17 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                     conv_col_offset,
                     has_bias,
                 )
+                if (gdn_replay_n is not None and self._gdn_replay_buf is not None
+                        and self._gdn_replay_buf.shape[0] == ssm_state.shape[0]):
+                    rep_n = gdn_replay_n.reshape(-1)
+                    if rep_n.numel() > num_tokens:
+                        rep_n = rep_n[:num_tokens]
+                    commit_dummy = torch.ops.custom_op.gdn_replay_commit(
+                        ssm_state, slots, rep_n.to(torch.int32).contiguous(), self._gdn_replay_buf
+                    )
+                    # Feed commit_dummy (guaranteed 0.0f) into gdn_decode's decay input to enforce a strict
+                    # gdn_replay_commit -> add -> gdn_decode dependency edge on ssm_state and prevent DCE.
+                    decay = decay + commit_dummy
                 out_f32 = torch.ops.custom_op.gdn_decode(
                     ssm_state, qk, v, decay, beta, kqdot, slots, self.head_k_dim**-0.5
                 )

@@ -714,6 +714,8 @@ class HPUWorker(WorkerBase):
                 profile_bs,
             )
             gdn_rows_per_req = getattr(self.model_runner, "_gdn_rows_per_req", 1)
+            gdn_replay_enabled = bool(getattr(self.model_runner, "_gdn_replay_enabled", False))
+            gdn_spec_tokens = int(getattr(self.model_runner, "_gdn_spec_tokens", gdn_rows_per_req))
 
             upstream_bytes_per_block = 0
             fixed_gdn_bytes = 0
@@ -760,6 +762,9 @@ class HPUWorker(WorkerBase):
                         real_mamba_layer = sum(
                             math.prod(sh) * get_dtype_size(dt) for sh, dt in zip(spec.shapes, spec.dtypes)
                         )
+                        if gdn_replay_enabled and len(spec.shapes) >= 2 and len(spec.shapes[1]) >= 1:
+                            # Shared ReplaySSM buffer [compact_total, HV, T, 320] f32 per unique ssm_state tensor.
+                            real_mamba_layer += int(spec.shapes[1][0]) * gdn_spec_tokens * 320 * 4
                         for layer_pos in range(len(g.layer_names)):
                             key = (spec, layer_pos)
                             if key not in seen_gdn_slots:
@@ -784,11 +789,16 @@ class HPUWorker(WorkerBase):
                 if fixed_gdn_bytes <= 0 and n_gdn > 0:
                     num_gdn_groups = max(1, math.ceil(n_gdn / max_group_layers))
                     compact_total = gdn_max_reqs * gdn_rows_per_req * num_gdn_groups + 2
-                    real_mamba = next(
-                        sum(math.prod(sh) * get_dtype_size(dt) for sh, dt in zip(s.shapes, s.dtypes))
-                        for s in kv_cache_spec.values()
+                    first_gdn_spec = next(
+                        s for s in kv_cache_spec.values()
                         if isinstance(s, MambaSpec) and s.mamba_type in _GDN_MAMBA_TYPES
                     )
+                    real_mamba = sum(
+                        math.prod(sh) * get_dtype_size(dt)
+                        for sh, dt in zip(first_gdn_spec.shapes, first_gdn_spec.dtypes)
+                    )
+                    if gdn_replay_enabled and len(first_gdn_spec.shapes) >= 2 and len(first_gdn_spec.shapes[1]) >= 1:
+                        real_mamba += int(first_gdn_spec.shapes[1][0]) * gdn_spec_tokens * 320 * 4
                     fixed_gdn_bytes = min(n_gdn, max_group_layers) * compact_total * real_mamba
 
             if actual_hpu_per_block <= 0:

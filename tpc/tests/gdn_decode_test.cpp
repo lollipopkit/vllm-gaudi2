@@ -10,6 +10,7 @@
 
 #include "gdn_decode_gaudi2.hpp"
 #include "gdn_verify_gaudi2.hpp"
+#include "gdn_verify_replay_gaudi2.hpp"
 #include "habana/tensor.h"
 #include "tpc_test_core_api.h"
 
@@ -437,6 +438,253 @@ int RunVerify(int heads, int batch, int tokens, int heads_per_key, bool test_sen
            ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
+template <typename PoolT>
+int RunVerifyReplay(int heads, int batch, int tokens, int heads_per_key)
+{
+    using Tr = PoolTraits<PoolT>;
+    const int keys = heads / heads_per_key;
+    const int slots = batch + 3;  // 1 row per request + untouched slots + sentinel at slots - 1
+    const uint64_t state_sz[] = {D, D, (uint64_t)heads, (uint64_t)slots};
+    const uint64_t kq_sz[] = {D, 2, (uint64_t)keys, (uint64_t)tokens, (uint64_t)batch};
+    const uint64_t rows4_sz[] = {D, (uint64_t)heads, (uint64_t)tokens, (uint64_t)batch};
+    const uint64_t head3_sz[] = {(uint64_t)heads, (uint64_t)tokens, (uint64_t)batch};
+    const uint64_t key3_sz[] = {(uint64_t)keys, (uint64_t)tokens, (uint64_t)batch};
+    const uint64_t b1_sz[] = {(uint64_t)batch};
+    const uint64_t rb_sz[] = {GdnVerifyReplayGaudi2::kReplayWidth, (uint64_t)tokens, (uint64_t)heads, (uint64_t)slots};
+    const uint64_t dummy_sz[] = {1};
+    const float scale = 1.f / std::sqrt((float)D);
+
+    test::Tensor<PoolT, 4> state(state_sz);
+    test::Tensor<float, 4> value(rows4_sz), out1(rows4_sz), out2(rows4_sz), replay_buf(rb_sz);
+    test::Tensor<float, 5> kq1(kq_sz), kq2(kq_sz);
+    test::Tensor<float, 4> val2(rows4_sz);
+    test::Tensor<float, 3> decay1(head3_sz), beta1(head3_sz), kqdot1(key3_sz);
+    test::Tensor<float, 3> decay2(head3_sz), beta2(head3_sz), kqdot2(key3_sz);
+    test::Tensor<int32_t, 1> slot_ids(b1_sz), rep_n1(b1_sz), rep_n2(b1_sz), rep_n3(b1_sz);
+    test::Tensor<float, 1> dummy_out(dummy_sz);
+
+    // Assign each batch item a distinct slot (last item = -1 sentinel if batch >= 4) and distinct n_acc in 1..tokens.
+    std::vector<bool> touched(slots, false);
+    for (int b = 0; b < batch; b++)
+    {
+        if (batch >= 5 && b == batch - 1)
+            slot_ids.Data()[b] = -1;
+        else
+        {
+            slot_ids.Data()[b] = 1 + b;
+            touched[1 + b] = true;
+        }
+        rep_n1.Data()[b] = 0;
+        rep_n2.Data()[b] = (tokens > 4 && batch <= 2) ? (tokens - 1 + b) : (1 + (b % tokens));
+        rep_n3.Data()[b] = (tokens > 4 && batch <= 2) ? (tokens - b) : (1 + ((b + 1) % tokens));
+    }
+
+    std::mt19937 rng(9101 + tokens);
+    std::uniform_real_distribution<float> u(-1.f, 1.f), pos(0.f, 1.f);
+    for (PoolT* p = state.Data(); p != state.Data() + (size_t)D * D * heads * slots; ++p)
+        *p = Tr::FromFloat(0.1f * u(rng));
+    auto fill_step = [&](test::Tensor<float, 5>& kq, test::Tensor<float, 4>& val,
+                         test::Tensor<float, 3>& dec, test::Tensor<float, 3>& bet, test::Tensor<float, 3>& kqd) {
+        for (float* p = val.Data(); p != val.Data() + (size_t)D * heads * tokens * batch; ++p)
+            *p = u(rng);
+        for (int i = 0; i < heads * tokens * batch; i++)
+        {
+            dec.Data()[i] = 0.5f + 0.5f * pos(rng);
+            bet.Data()[i] = pos(rng);
+        }
+        for (int b = 0; b < batch; b++)
+            for (int t = 0; t < tokens; t++)
+                for (int kh = 0; kh < keys; kh++)
+                {
+                    float* kv = kq.Data() + (((((size_t)b * tokens + t) * keys + kh) * 2 + 0) * D);
+                    float* qv = kq.Data() + (((((size_t)b * tokens + t) * keys + kh) * 2 + 1) * D);
+                    double nk = 0, nq = 0;
+                    for (int i = 0; i < D; i++)
+                    {
+                        kv[i] = u(rng); qv[i] = u(rng);
+                        nk += (double)kv[i] * kv[i]; nq += (double)qv[i] * qv[i];
+                    }
+                    float dot = 0;
+                    for (int i = 0; i < D; i++)
+                    {
+                        kv[i] = (float)(kv[i] / std::sqrt(nk));
+                        qv[i] = (float)(qv[i] / std::sqrt(nq)) * scale;
+                        dot += kv[i] * qv[i];
+                    }
+                    kqd.Data()[((size_t)b * tokens + t) * keys + kh] = dot;
+                }
+    };
+    fill_step(kq1, value, decay1, beta1, kqdot1);
+    fill_step(kq2, val2, decay2, beta2, kqdot2);
+
+    const std::vector<PoolT> initial(state.Data(), state.Data() + (size_t)D * D * heads * slots);
+    std::vector<char> elf(1 << 20);
+    auto run_vr = [&](test::Tensor<float, 5>& kq, test::Tensor<float, 4>& val, test::Tensor<float, 3>& dec,
+                      test::Tensor<float, 3>& bet, test::Tensor<float, 3>& kqd, test::Tensor<int32_t, 1>& rn,
+                      test::Tensor<float, 4>& out, unsigned& cycles_out) -> int {
+        tpc_lib_api::HabanaKernelParams in = {};
+        tpc_lib_api::HabanaKernelInstantiation inst = {};
+        std::vector<tpc_lib_api::Tensor> ins(9), outs(1);
+        std::vector<tpc_lib_api::TensorAccessPattern> in_ap(9), out_ap(1);
+        in.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+        strcpy(in.guid.name, GdnVerifyReplayGaudi2::kGuid);
+        in.inputTensors = ins.data(); in.inputTensorNr = 9;
+        in.outputTensors = outs.data(); in.outputTensorNr = 1;
+        Describe(&ins[0], Tr::kDt, state);
+        Describe(&ins[1], tpc_lib_api::DATA_F32, kq);
+        Describe(&ins[2], tpc_lib_api::DATA_F32, val);
+        Describe(&ins[3], tpc_lib_api::DATA_F32, dec);
+        Describe(&ins[4], tpc_lib_api::DATA_F32, bet);
+        Describe(&ins[5], tpc_lib_api::DATA_F32, kqd);
+        Describe(&ins[6], tpc_lib_api::DATA_I32, slot_ids);
+        Describe(&ins[7], tpc_lib_api::DATA_I32, rn);
+        Describe(&ins[8], tpc_lib_api::DATA_F32, replay_buf);
+        Describe(&outs[0], tpc_lib_api::DATA_F32, out);
+        inst.inputTensorAccessPattern = in_ap.data(); inst.outputTensorAccessPattern = out_ap.data();
+        inst.kernel.kernelElf = elf.data(); inst.kernel.elfSize = elf.size();
+        if (InstantiateTpcKernel(&in, &inst) != tpc_lib_api::GLUE_SUCCESS)
+            return 1;
+        std::vector<TensorDesc2> descs = {state.GetTensorDescriptor(), kq.GetTensorDescriptor(),
+                                          val.GetTensorDescriptor(), dec.GetTensorDescriptor(),
+                                          bet.GetTensorDescriptor(), kqd.GetTensorDescriptor(),
+                                          slot_ids.GetTensorDescriptor(), rn.GetTensorDescriptor(),
+                                          replay_buf.GetTensorDescriptor(), out.GetTensorDescriptor()};
+        VPEStats stats;
+        cycles_out = tpc_tests::RunSimulation(in, inst, descs, stats);
+        return 0;
+    };
+
+    unsigned cyc1 = 0, cyc2 = 0, cyc3 = 0;
+    if (run_vr(kq1, value, decay1, beta1, kqdot1, rep_n1, out1, cyc1) != 0)
+        return 1;
+    if (run_vr(kq2, val2, decay2, beta2, kqdot2, rep_n2, out2, cyc2) != 0)
+        return 1;
+    // Also test standalone gdn_replay_commit after step 2!
+    {
+        tpc_lib_api::HabanaKernelParams in = {};
+        tpc_lib_api::HabanaKernelInstantiation inst = {};
+        std::vector<tpc_lib_api::Tensor> ins(4), outs(1);
+        std::vector<tpc_lib_api::TensorAccessPattern> in_ap(4), out_ap(1);
+        in.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+        strcpy(in.guid.name, GdnReplayCommitGaudi2::kGuid);
+        in.inputTensors = ins.data(); in.inputTensorNr = 4;
+        in.outputTensors = outs.data(); in.outputTensorNr = 1;
+        Describe(&ins[0], Tr::kDt, state);
+        Describe(&ins[1], tpc_lib_api::DATA_I32, slot_ids);
+        Describe(&ins[2], tpc_lib_api::DATA_I32, rep_n3);
+        Describe(&ins[3], tpc_lib_api::DATA_F32, replay_buf);
+        Describe(&outs[0], tpc_lib_api::DATA_F32, dummy_out);
+        inst.inputTensorAccessPattern = in_ap.data(); inst.outputTensorAccessPattern = out_ap.data();
+        inst.kernel.kernelElf = elf.data(); inst.kernel.elfSize = elf.size();
+        if (InstantiateTpcKernel(&in, &inst) != tpc_lib_api::GLUE_SUCCESS)
+            return 1;
+        std::vector<TensorDesc2> descs = {state.GetTensorDescriptor(), slot_ids.GetTensorDescriptor(),
+                                          rep_n3.GetTensorDescriptor(), replay_buf.GetTensorDescriptor(),
+                                          dummy_out.GetTensorDescriptor()};
+        VPEStats stats;
+        cyc3 = tpc_tests::RunSimulation(in, inst, descs, stats);
+    }
+
+    // Double-precision reference across step 1 -> accept rep_n2 -> step 2 -> commit rep_n3
+    double max_err_o = 0, max_ref_o = 0, max_err_s = 0, max_ref_s = 0;
+    bool all_finite = true;
+    for (int b = 0; b < batch; b++)
+    {
+        const int sl = slot_ids.Data()[b];
+        if (sl < 0 || sl >= slots)
+            continue;
+        for (int h = 0; h < heads; h++)
+        {
+            std::vector<double> cur((size_t)D * D);
+            const size_t base = ((size_t)sl * heads + h) * D * D;
+            for (size_t idx = 0; idx < (size_t)D * D; idx++)
+                cur[idx] = Tr::ToDouble(initial[base + idx]);
+            std::vector<double> saved_after_s1((size_t)D * D);
+            // Step 1
+            for (int t = 0; t < tokens; t++)
+            {
+                const float* k = kq1.Data() + (((((size_t)b * tokens + t) * keys + h / heads_per_key) * 2 + 0) * D);
+                const float* q = kq1.Data() + (((((size_t)b * tokens + t) * keys + h / heads_per_key) * 2 + 1) * D);
+                const size_t h_idx = ((size_t)b * tokens + t) * heads + h;
+                const double dk = decay1.Data()[h_idx], bt = beta1.Data()[h_idx];
+                for (int v = 0; v < D; v++)
+                {
+                    double sk = 0;
+                    for (int i = 0; i < D; i++) sk += cur[(size_t)i * D + v] * k[i];
+                    const double delta = (value.Data()[h_idx * D + v] - dk * sk) * bt;
+                    double o = 0;
+                    for (int i = 0; i < D; i++)
+                    {
+                        cur[(size_t)i * D + v] = dk * cur[(size_t)i * D + v] + delta * k[i];
+                        o += cur[(size_t)i * D + v] * q[i];
+                    }
+                    const double got_o = out1.Data()[h_idx * D + v];
+                    if (!std::isfinite(got_o)) all_finite = false;
+                    max_err_o = std::fmax(max_err_o, std::fabs(o - got_o));
+                    max_ref_o = std::fmax(max_ref_o, std::fabs(o));
+                }
+                if (t + 1 == rep_n2.Data()[b])
+                    saved_after_s1 = cur;
+            }
+            cur = saved_after_s1;
+            // Step 2
+            std::vector<double> saved_after_s2((size_t)D * D);
+            for (int t = 0; t < tokens; t++)
+            {
+                const float* k = kq2.Data() + (((((size_t)b * tokens + t) * keys + h / heads_per_key) * 2 + 0) * D);
+                const float* q = kq2.Data() + (((((size_t)b * tokens + t) * keys + h / heads_per_key) * 2 + 1) * D);
+                const size_t h_idx = ((size_t)b * tokens + t) * heads + h;
+                const double dk = decay2.Data()[h_idx], bt = beta2.Data()[h_idx];
+                for (int v = 0; v < D; v++)
+                {
+                    double sk = 0;
+                    for (int i = 0; i < D; i++) sk += cur[(size_t)i * D + v] * k[i];
+                    const double delta = (val2.Data()[h_idx * D + v] - dk * sk) * bt;
+                    double o = 0;
+                    for (int i = 0; i < D; i++)
+                    {
+                        cur[(size_t)i * D + v] = dk * cur[(size_t)i * D + v] + delta * k[i];
+                        o += cur[(size_t)i * D + v] * q[i];
+                    }
+                    const double got_o = out2.Data()[h_idx * D + v];
+                    if (!std::isfinite(got_o)) all_finite = false;
+                    max_err_o = std::fmax(max_err_o, std::fabs(o - got_o));
+                    max_ref_o = std::fmax(max_ref_o, std::fabs(o));
+                }
+                if (t + 1 == rep_n3.Data()[b])
+                    saved_after_s2 = cur;
+            }
+            for (size_t idx = 0; idx < (size_t)D * D; idx++)
+            {
+                const double got_s = Tr::ToDouble(state.Data()[base + idx]);
+                if (!std::isfinite(got_s)) all_finite = false;
+                max_err_s = std::fmax(max_err_s, std::fabs(saved_after_s2[idx] - got_s));
+                max_ref_s = std::fmax(max_ref_s, std::fabs(saved_after_s2[idx]));
+            }
+        }
+    }
+    for (int sl = 0; sl < slots; sl++)
+    {
+        if (touched[sl])
+            continue;
+        for (size_t i = 0; i < (size_t)heads * D * D; i++)
+            if (!Tr::BitEq(state.Data()[(size_t)sl * heads * D * D + i], initial[(size_t)sl * heads * D * D + i]))
+            {
+                printf("verify_replay[%s] untouched slot %d modified\n", Tr::kName, sl);
+                return 1;
+            }
+    }
+    const double rel_s = max_err_s / max_ref_s, rel_o = max_err_o / max_ref_o;
+    // Note: in 16-bit modes, step 2 commits step 1's state into 16-bit pool before continuing, so step 2's out
+    // reflects 16-bit state quantization (same bound as state tol for 16-bit, 1e-4 for f32).
+    const double out_tol = (Tr::kDt == tpc_lib_api::DATA_F32) ? 1e-4 : (Tr::kStateTol * 2.0);
+    const double st_tol = (Tr::kDt == tpc_lib_api::DATA_F32) ? 1e-5 : (Tr::kStateTol * 2.5);
+    const bool ok = all_finite && rel_s < st_tol && rel_o < out_tol;
+    printf("verify_replay[%s] heads=%d hpk=%d batch=%d T=%d cyc=(%u,%u,%u) state rel %.2e out rel %.2e -> %s\n",
+           Tr::kName, heads, heads_per_key, batch, tokens, cyc1, cyc2, cyc3, rel_s, rel_o, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int TestInvalidPoolDtype()
 {
     const uint64_t state_sz[] = {D, D, 4, 4};
@@ -554,6 +802,151 @@ int TestFp16Saturation()
     printf("fp16_saturation (SW_CLIP_FP) -> %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
+
+int TestReplayEdgeCases()
+{
+    // 1. Verify tokens > kMaxReplay (9) is rejected by GdnVerifyReplayGaudi2 glue.
+    {
+        const uint64_t state_sz[] = {D, D, 2, 2};
+        const uint64_t kq_sz[] = {D, 2, 1, 9, 1};
+        const uint64_t val_sz[] = {D, 2, 9, 1};
+        const uint64_t hd_sz[] = {2, 9, 1};
+        const uint64_t kd_sz[] = {1, 9, 1};
+        const uint64_t b_sz[] = {1};
+        const uint64_t rb_sz[] = {320, 9, 2, 2};
+        test::Tensor<float, 4> pool(state_sz), val(val_sz), out(val_sz), rbuf(rb_sz);
+        test::Tensor<float, 5> kq(kq_sz);
+        test::Tensor<float, 3> dec(hd_sz), bet(hd_sz), kqd(kd_sz);
+        test::Tensor<int32_t, 1> sl(b_sz), rn(b_sz);
+        tpc_lib_api::HabanaKernelParams in = {};
+        tpc_lib_api::HabanaKernelInstantiation inst = {};
+        std::vector<tpc_lib_api::Tensor> ins(9), outs(1);
+        std::vector<tpc_lib_api::TensorAccessPattern> in_ap(9), out_ap(1);
+        std::vector<char> elf(1 << 20);
+        in.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+        strcpy(in.guid.name, GdnVerifyReplayGaudi2::kGuid);
+        in.inputTensors = ins.data();
+        in.inputTensorNr = 9;
+        in.outputTensors = outs.data();
+        in.outputTensorNr = 1;
+        Describe(&ins[0], tpc_lib_api::DATA_F32, pool);
+        Describe(&ins[1], tpc_lib_api::DATA_F32, kq);
+        Describe(&ins[2], tpc_lib_api::DATA_F32, val);
+        Describe(&ins[3], tpc_lib_api::DATA_F32, dec);
+        Describe(&ins[4], tpc_lib_api::DATA_F32, bet);
+        Describe(&ins[5], tpc_lib_api::DATA_F32, kqd);
+        Describe(&ins[6], tpc_lib_api::DATA_I32, sl);
+        Describe(&ins[7], tpc_lib_api::DATA_I32, rn);
+        Describe(&ins[8], tpc_lib_api::DATA_F32, rbuf);
+        Describe(&outs[0], tpc_lib_api::DATA_F32, out);
+        inst.inputTensorAccessPattern = in_ap.data();
+        inst.outputTensorAccessPattern = out_ap.data();
+        inst.kernel.kernelElf = elf.data();
+        inst.kernel.elfSize = elf.size();
+        const auto rc = InstantiateTpcKernel(&in, &inst);
+        if (rc != tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE)
+        {
+            printf("replay_max_tokens_reject rc=%d -> FAIL\n", (int)rc);
+            return 1;
+        }
+    }
+    // 2. FP16 ReplaySSM SW_CLIP_FP saturation + gdn_replay_commit n_rep==0 no-op.
+    const uint64_t state_sz[] = {D, D, 2, 2};
+    const uint64_t kq_sz[] = {D, 2, 1, 1, 1};
+    const uint64_t val_sz[] = {D, 2, 1, 1};
+    const uint64_t hd_sz[] = {2, 1, 1};
+    const uint64_t kd_sz[] = {1, 1, 1};
+    const uint64_t b_sz[] = {1};
+    const uint64_t rb_sz[] = {320, 2, 2, 2};
+    const uint64_t d_sz[] = {1};
+    test::Tensor<float16, 4> pool(state_sz);
+    test::Tensor<float, 5> kq(kq_sz);
+    test::Tensor<float, 4> val(val_sz), out(val_sz), rbuf(rb_sz);
+    test::Tensor<float, 3> dec(hd_sz), bet(hd_sz), kqd(kd_sz);
+    test::Tensor<float, 1> dummy(d_sz);
+    test::Tensor<int32_t, 1> sl(b_sz), rn(b_sz);
+    sl.Data()[0] = 0;
+    rn.Data()[0] = 0;
+    for (size_t i = 0; i < (size_t)D * D * 2 * 2; i++) pool.Data()[i] = float16(0.25f);
+    for (size_t i = 0; i < (size_t)320 * 2 * 2 * 2; i++) rbuf.Data()[i] = 0.0f;
+    for (int i = 0; i < D; i++) { kq.Data()[i] = (i == 0) ? 1.0f : 0.0f; kq.Data()[D + i] = (i == 0) ? 1.0f : 0.0f; }
+    for (int i = 0; i < 2 * D; i++) val.Data()[i] = (i & 1) ? -100000.0f : 100000.0f;
+    for (int i = 0; i < 2; i++) { dec.Data()[i] = 1.0f; bet.Data()[i] = 1.0f; }
+    kqd.Data()[0] = 1.0f;
+    std::vector<char> elf(1 << 20);
+    auto run_commit = [&](int n_val) -> int {
+        rn.Data()[0] = n_val;
+        tpc_lib_api::HabanaKernelParams in = {};
+        tpc_lib_api::HabanaKernelInstantiation inst = {};
+        std::vector<tpc_lib_api::Tensor> ins(4), outs(1);
+        std::vector<tpc_lib_api::TensorAccessPattern> in_ap(4), out_ap(1);
+        in.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+        strcpy(in.guid.name, GdnReplayCommitGaudi2::kGuid);
+        in.inputTensors = ins.data(); in.inputTensorNr = 4;
+        in.outputTensors = outs.data(); in.outputTensorNr = 1;
+        Describe(&ins[0], tpc_lib_api::DATA_F16, pool);
+        Describe(&ins[1], tpc_lib_api::DATA_I32, sl);
+        Describe(&ins[2], tpc_lib_api::DATA_I32, rn);
+        Describe(&ins[3], tpc_lib_api::DATA_F32, rbuf);
+        Describe(&outs[0], tpc_lib_api::DATA_F32, dummy);
+        inst.inputTensorAccessPattern = in_ap.data();
+        inst.outputTensorAccessPattern = out_ap.data();
+        inst.kernel.kernelElf = elf.data(); inst.kernel.elfSize = elf.size();
+        if (InstantiateTpcKernel(&in, &inst) != tpc_lib_api::GLUE_SUCCESS) return 1;
+        std::vector<TensorDesc2> descs = {pool.GetTensorDescriptor(), sl.GetTensorDescriptor(),
+                                          rn.GetTensorDescriptor(), rbuf.GetTensorDescriptor(),
+                                          dummy.GetTensorDescriptor()};
+        VPEStats stats;
+        tpc_tests::RunSimulation(in, inst, descs, stats);
+        return 0;
+    };
+    // n_rep == 0 commit must be a bit-exact no-op and emit 0.0f in dummy.
+    if (run_commit(0) != 0 || dummy.Data()[0] != 0.0f) return 1;
+    for (size_t i = 0; i < (size_t)D * D * 2; i++)
+        if (float16ToFP32(pool.Data()[i]) != 0.25f) return 1;
+    // Run verify_replay (T=1, n_rep=0) to record ±100000 delta into rbuf, then commit (n_rep=1) -> ±65504!
+    {
+        tpc_lib_api::HabanaKernelParams in = {};
+        tpc_lib_api::HabanaKernelInstantiation inst = {};
+        std::vector<tpc_lib_api::Tensor> ins(9), outs(1);
+        std::vector<tpc_lib_api::TensorAccessPattern> in_ap(9), out_ap(1);
+        in.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+        strcpy(in.guid.name, GdnVerifyReplayGaudi2::kGuid);
+        in.inputTensors = ins.data(); in.inputTensorNr = 9;
+        in.outputTensors = outs.data(); in.outputTensorNr = 1;
+        Describe(&ins[0], tpc_lib_api::DATA_F16, pool);
+        Describe(&ins[1], tpc_lib_api::DATA_F32, kq);
+        Describe(&ins[2], tpc_lib_api::DATA_F32, val);
+        Describe(&ins[3], tpc_lib_api::DATA_F32, dec);
+        Describe(&ins[4], tpc_lib_api::DATA_F32, bet);
+        Describe(&ins[5], tpc_lib_api::DATA_F32, kqd);
+        Describe(&ins[6], tpc_lib_api::DATA_I32, sl);
+        Describe(&ins[7], tpc_lib_api::DATA_I32, rn);
+        Describe(&ins[8], tpc_lib_api::DATA_F32, rbuf);
+        Describe(&outs[0], tpc_lib_api::DATA_F32, out);
+        inst.inputTensorAccessPattern = in_ap.data();
+        inst.outputTensorAccessPattern = out_ap.data();
+        inst.kernel.kernelElf = elf.data(); inst.kernel.elfSize = elf.size();
+        if (InstantiateTpcKernel(&in, &inst) != tpc_lib_api::GLUE_SUCCESS) return 1;
+        std::vector<TensorDesc2> descs = {pool.GetTensorDescriptor(), kq.GetTensorDescriptor(),
+                                          val.GetTensorDescriptor(), dec.GetTensorDescriptor(),
+                                          bet.GetTensorDescriptor(), kqd.GetTensorDescriptor(),
+                                          sl.GetTensorDescriptor(), rn.GetTensorDescriptor(),
+                                          rbuf.GetTensorDescriptor(), out.GetTensorDescriptor()};
+        VPEStats stats;
+        tpc_tests::RunSimulation(in, inst, descs, stats);
+    }
+    if (run_commit(1) != 0) return 1;
+    bool ok = true;
+    for (int v = 0; v < D; v++)
+    {
+        const float got = float16ToFP32(pool.Data()[v]);
+        const float want = (v & 1) ? -65504.0f : 65504.0f;
+        if (!std::isfinite(got) || got != want) ok = false;
+    }
+    printf("replay_edge_cases (T>8 reject, commit n=0 noop, f16 SW_CLIP_FP) -> %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
 }  // namespace
 
 int main(int argc, char** argv)
@@ -583,8 +976,15 @@ int main(int argc, char** argv)
         rc |= RunVerify<float>(6, 2, 3, 3, false); // 3:1 Qwen3.8 spec verify
         rc |= RunVerify<float16>(6, 2, 3, 3, false);
         rc |= RunVerify<bfloat16>(6, 2, 3, 3, false);
+        rc |= RunVerifyReplay<float>(4, 5, 4, 2);     // Qwen4 k=3 (T=4), tests n_acc = 1,2,3,4 + sentinel!
+        rc |= RunVerifyReplay<float16>(4, 5, 4, 2);
+        rc |= RunVerifyReplay<bfloat16>(4, 5, 4, 2);
+        rc |= RunVerifyReplay<float>(4, 2, 1, 2);     // T=1 edge case
+        rc |= RunVerifyReplay<float>(6, 2, 6, 3);     // hpk=3 + n_acc=5..6 generic replay loop
+        rc |= RunVerifyReplay<float16>(6, 2, 6, 3);
         rc |= TestInvalidPoolDtype();
         rc |= TestFp16Saturation();
+        rc |= TestReplayEdgeCases();
     }
     return rc;
 }

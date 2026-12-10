@@ -18,6 +18,7 @@ import torch
 from vllm_gaudi import envs
 
 STATE_KV = envs.VLLM_HPU_GDN_TPC_DECODE
+_HAS_GDN_VERIFY_REPLAY: bool | None = None
 
 
 def _load_torch_op() -> None:
@@ -92,6 +93,44 @@ def gdn_tpc_verify(q: torch.Tensor, k: torch.Tensor, value: torch.Tensor, log_de
     return torch.ops.custom_op.gdn_verify(pool, kq.contiguous(), value.float().contiguous(),
                                           torch.exp(log_decay.float()).contiguous(), beta.float().contiguous(),
                                           kq_dot.contiguous(), rows)
+
+
+def has_gdn_verify_replay() -> bool:
+    """Whether ReplaySSM deferred-commit GDN verify/commit TPC kernels are loaded."""
+    global _HAS_GDN_VERIFY_REPLAY
+    if _HAS_GDN_VERIFY_REPLAY is not None:
+        return _HAS_GDN_VERIFY_REPLAY
+    if not (STATE_KV and envs.VLLM_HPU_GDN_REPLAY_SSM):
+        _HAS_GDN_VERIFY_REPLAY = False
+        return False
+    from vllm_gaudi.ops.hpu_gaudi2_fp8_tpc import _gc_kernel_has_guid
+    _HAS_GDN_VERIFY_REPLAY = (
+        hasattr(torch.ops.custom_op, "gdn_verify_replay")
+        and hasattr(torch.ops.custom_op, "gdn_replay_commit")
+        and _gc_kernel_has_guid(b"gdn_verify_replay_gaudi2\x00")
+        and _gc_kernel_has_guid(b"gdn_replay_commit_gaudi2\x00")
+    )
+    return _HAS_GDN_VERIFY_REPLAY
+
+
+def gdn_tpc_verify_replay(q: torch.Tensor, k: torch.Tensor, value: torch.Tensor, log_decay: torch.Tensor,
+                          beta: torch.Tensor, pool: torch.Tensor, slots: torch.Tensor, replay_n: torch.Tensor,
+                          replay_buf: torch.Tensor, scale: float) -> torch.Tensor:
+    """Spec-decode verification with deferred rank-n closed-form replay on a 1-row-per-request pool."""
+    q = q * scale
+    kq = torch.stack((k, q), dim=3)  # [B, T, H, 2, K]
+    kq_dot = (k * q).sum(-1)  # [B, T, H]
+    return torch.ops.custom_op.gdn_verify_replay(
+        pool,
+        kq.contiguous(),
+        value.float().contiguous(),
+        torch.exp(log_decay.float()).contiguous(),
+        beta.float().contiguous(),
+        kq_dot.contiguous(),
+        slots.reshape(-1).to(torch.int32).contiguous(),
+        replay_n.reshape(-1).to(torch.int32).contiguous(),
+        replay_buf,
+    )
 
 
 def packed_decode_kv(packed_qkv: torch.Tensor, log_decay: torch.Tensor, beta: torch.Tensor, pool: torch.Tensor,

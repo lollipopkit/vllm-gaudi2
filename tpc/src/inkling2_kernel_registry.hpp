@@ -7,6 +7,7 @@
 #include "gaudi2_fp8_ops_gaudi2.hpp"
 #include "gdn_decode_gaudi2.hpp"
 #include "gdn_verify_gaudi2.hpp"
+#include "gdn_verify_replay_gaudi2.hpp"
 #include "inkling2_attn_res_gaudi2.hpp"
 #include "inkling2_moe_gaudi2.hpp"
 #include "inkling2_paged_attn_gaudi2.hpp"
@@ -16,6 +17,8 @@
 #define GAUDI2_TPC_KERNELS(X)                   \
     X(GdnDecodeGaudi2)                          \
     X(GdnVerifyGaudi2)                          \
+    X(GdnVerifyReplayGaudi2)                    \
+    X(GdnReplayCommitGaudi2)                    \
     X(Gaudi2AddRmsNormF8Gaudi2)                 \
     X(Gaudi2SandwichRmsNormF8Gaudi2)            \
     X(Gaudi2SiluMulF8Gaudi2)                    \

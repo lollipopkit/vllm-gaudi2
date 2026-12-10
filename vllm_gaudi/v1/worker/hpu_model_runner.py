@@ -913,9 +913,10 @@ def _async_spec_shift_impl(
     prev_num_valid_src: torch.Tensor,
     prev_resume_src: Optional[torch.Tensor],
     use_compact_gdn_spec: bool,
-    gdn_rows_per_req: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Derive per-request async spec delta, num_valid, and resume_valid using pure int32 arithmetic."""
+    gdn_spec_tokens: int,
+    gdn_replay: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Derive per-request async spec delta, num_valid, resume_valid, and replay_n using pure int32 arithmetic."""
     prev_rows = meta_i32[0]
     prev_num_drafts = meta_i32[1]
     host_num_valid = meta_i32[2]
@@ -924,17 +925,24 @@ def _async_spec_shift_impl(
     prev_nv = prev_num_valid_src.index_select(0, safe_rows)
     num_valid = in_prev * prev_nv + (1 - in_prev) * host_num_valid
     delta = in_prev * (prev_num_drafts + 1 - prev_nv)
+    replay_n = num_valid
     if use_compact_gdn_spec:
         is_zero_drafts = (prev_num_drafts == 0).to(torch.int32)
-        gdn_prev_resume = is_zero_drafts * gdn_rows_per_req + (1 - is_zero_drafts) * prev_nv
-        resume_valid = in_prev * gdn_prev_resume + (1 - in_prev) * host_num_valid
+        if gdn_replay:
+            prev_replay = (1 - is_zero_drafts) * prev_nv
+            replay_n = in_prev * prev_replay + (1 - in_prev) * host_num_valid
+            is_zero_rep = (replay_n == 0).to(torch.int32)
+            resume_valid = is_zero_rep * gdn_spec_tokens + (1 - is_zero_rep) * replay_n
+        else:
+            gdn_prev_resume = is_zero_drafts * gdn_spec_tokens + (1 - is_zero_drafts) * prev_nv
+            resume_valid = in_prev * gdn_prev_resume + (1 - in_prev) * host_num_valid
     elif prev_resume_src is not None:
         safe_res_rows = prev_rows.clamp(min=0, max=prev_resume_src.shape[0] - 1)
         prev_rv = prev_resume_src.index_select(0, safe_res_rows)
         resume_valid = in_prev * prev_rv + (1 - in_prev) * host_num_valid
     else:
         resume_valid = num_valid
-    return delta, num_valid, resume_valid
+    return delta, num_valid, resume_valid, replay_n
 
 
 def _scatter_async_spec_tokens_impl(
@@ -974,11 +982,12 @@ def _fused_async_spec_gdn_prep_impl(
     slot_variants: torch.Tensor,
     store_indices: torch.Tensor,
     target_logits_indices_plus1: torch.Tensor,
-    gdn_rows_per_req: int,
+    gdn_spec_tokens: int,
     uses_mrope: bool,
     slot_dtype: torch.dtype,
+    gdn_replay: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-           torch.Tensor, torch.Tensor]:
+           torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused static-shape device prep for compact-GDN async speculative decode (pure int32)."""
     batch_size, num_tokens = host_token_ids.shape
     prev_rows = meta_i32[0]
@@ -992,8 +1001,15 @@ def _fused_async_spec_gdn_prep_impl(
     prev_nv = prev_num_valid_src.index_select(0, safe_rows)
     delta = in_prev * (prev_num_drafts + 1 - prev_nv)
     is_zero_drafts = (prev_num_drafts == 0).to(torch.int32)
-    gdn_prev_resume = is_zero_drafts * gdn_rows_per_req + (1 - is_zero_drafts) * prev_nv
-    resume_valid = in_prev * gdn_prev_resume + (1 - in_prev) * host_num_valid
+    if gdn_replay:
+        prev_replay = (1 - is_zero_drafts) * prev_nv
+        replay_n = in_prev * prev_replay + (1 - in_prev) * host_num_valid
+        is_zero_rep = (replay_n == 0).to(torch.int32)
+        resume_valid = is_zero_rep * gdn_spec_tokens + (1 - is_zero_rep) * replay_n
+    else:
+        gdn_prev_resume = is_zero_drafts * gdn_spec_tokens + (1 - is_zero_drafts) * prev_nv
+        resume_valid = in_prev * gdn_prev_resume + (1 - in_prev) * host_num_valid
+        replay_n = resume_valid
 
     delta_rows = delta.view(-1, 1).expand(-1, num_tokens).reshape(-1)
     delta_pos = delta_rows.view(1, -1) if uses_mrope else delta_rows.view(-1, 1)
@@ -1017,9 +1033,12 @@ def _fused_async_spec_gdn_prep_impl(
     token_ids_out = torch.cat([col0, rest], dim=1).reshape(batch_size * num_tokens, 1)
     draft_token_ids = token_ids_out.index_select(0, target_logits_indices_plus1)
 
-    valid_store = (store_indices >= 0).to(store_indices.dtype)
-    load_offset = (resume_valid - 1).clamp(min=0).to(store_indices.dtype).view(1, -1)
-    load_indices_out = store_indices + load_offset * valid_store
+    if gdn_replay:
+        load_indices_out = store_indices
+    else:
+        valid_store = (store_indices >= 0).to(store_indices.dtype)
+        load_offset = (resume_valid - 1).clamp(min=0).to(store_indices.dtype).view(1, -1)
+        load_indices_out = store_indices + load_offset * valid_store
 
     decode_total_seq_lens_out = (total_seq_lens - delta.to(total_seq_lens.dtype)).clamp(min=0)
 
@@ -1027,6 +1046,7 @@ def _fused_async_spec_gdn_prep_impl(
         delta,
         delta_rows,
         resume_valid,
+        replay_n,
         positions_out,
         slot_mapping_out,
         token_ids_out,
@@ -1050,12 +1070,13 @@ def _fused_async_spec_steady_prep_impl(
     num_decodes: int,
     num_tokens: int,
     block_size: int,
-    gdn_rows_per_req: int,
+    gdn_spec_tokens: int,
     uses_mrope: bool,
     slot_dtype: torch.dtype,
     usage_dtype: torch.dtype,
+    gdn_replay: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-           torch.Tensor, torch.Tensor, torch.Tensor]:
+           torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Single-H2D steady-state fused device prep for compact-GDN async speculative decode (pure int32)."""
     batch_size = meta_i32.shape[1]
     device = meta_i32.device
@@ -1071,8 +1092,15 @@ def _fused_async_spec_steady_prep_impl(
     prev_nv = prev_num_valid_src.index_select(0, safe_rows)
     delta = in_prev * (prev_num_drafts + 1 - prev_nv)
     is_zero_drafts = (prev_num_drafts == 0).to(torch.int32)
-    gdn_prev_resume = is_zero_drafts * gdn_rows_per_req + (1 - is_zero_drafts) * prev_nv
-    resume_valid = in_prev * gdn_prev_resume + (1 - in_prev) * host_num_valid
+    if gdn_replay:
+        prev_replay = (1 - is_zero_drafts) * prev_nv
+        replay_n = in_prev * prev_replay + (1 - in_prev) * host_num_valid
+        is_zero_rep = (replay_n == 0).to(torch.int32)
+        resume_valid = is_zero_rep * gdn_spec_tokens + (1 - is_zero_rep) * replay_n
+    else:
+        gdn_prev_resume = is_zero_drafts * gdn_spec_tokens + (1 - is_zero_drafts) * prev_nv
+        resume_valid = in_prev * gdn_prev_resume + (1 - in_prev) * host_num_valid
+        replay_n = resume_valid
 
     seq_idx = torch.arange(batch_size, dtype=torch.int32, device=device)
     is_real_seq = (seq_idx < num_decodes).to(torch.int32)
@@ -1118,15 +1146,19 @@ def _fused_async_spec_steady_prep_impl(
     token_ids_out = torch.cat([col0, rest], dim=1).reshape(batch_size * num_tokens, 1)
     draft_token_ids = token_ids_out.index_select(0, target_logits_indices_plus1)
 
-    valid_store = (store_indices >= 0).to(store_indices.dtype)
-    load_offset = (resume_valid - 1).clamp(min=0).to(store_indices.dtype).view(1, -1)
-    load_indices_out = store_indices + load_offset * valid_store
+    if gdn_replay:
+        load_indices_out = store_indices
+    else:
+        valid_store = (store_indices >= 0).to(store_indices.dtype)
+        load_offset = (resume_valid - 1).clamp(min=0).to(store_indices.dtype).view(1, -1)
+        load_indices_out = store_indices + load_offset * valid_store
 
     decode_total_seq_lens_out = (total_seq_lens - delta.to(total_seq_lens.dtype)).clamp(min=0)
 
     return (
         delta,
         resume_valid,
+        replay_n,
         positions_out,
         slot_mapping_out,
         token_ids_out,
@@ -1771,7 +1803,7 @@ def trim_attn_metadata(metadata: HPUAttentionMetadataV1) -> object:
         'has_initial_states_p', 'last_chunk_indices_p', 'load_indices_tensor', 'store_indices_tensor',
         'query_start_loc', 'query_start_loc_p', 'padding_mask_flat', 'blocks_caching_range',
         'mamba_chunks_to_block_mapping', 'seqlens_offsets_for_blocks', 'image_seg_ids', 'indexer_block_index',
-        'direct_gdn_state', 'gdn_num_accepted', 'mamba_spec_load_indices', 'mamba_spec_store_indices',
+        'direct_gdn_state', 'gdn_num_accepted', 'gdn_replay_n', 'mamba_spec_load_indices', 'mamba_spec_store_indices',
         'mamba_spec_conv_offsets', 'decode_total_seq_lens_tensor', 'qsa_dense_decode_ok',
         'qsa_block_table_dev', 'qsa_max_blocks'
     ])
@@ -2110,16 +2142,25 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Tensor size: max_num_reqs * num_gdn_groups + 2.
         self._compact_gdn_enabled = os.environ.get("VLLM_COMPACT_GDN", "1").strip().lower() in ("1", "true")
         # Direct-state decode (FlashInfer-Gaudi GDN): request i owns base slot i.
-        # Spec decode: each request owns 1 + k compact GDN rows per group (see compact_gdn_state_index).
-        self._gdn_rows_per_req = 1 + (self.speculative_config.num_speculative_tokens if self.speculative_config else 0)
-        self._gdn_num_accepted: dict[str, int] = {}  # req_id -> accepted tokens of its last spec step
+        # Spec decode: without ReplaySSM each request owns 1 + k compact GDN rows per group;
+        # with ReplaySSM each request owns 1 row per group plus a tiny per-layer replay buffer.
+        self._gdn_spec_tokens = 1 + (self.speculative_config.num_speculative_tokens if self.speculative_config else 0)
+        self._gdn_replay_enabled = False
+        if (self._compact_gdn_enabled and not self.vllm_config.cache_config.enable_prefix_caching
+                and 1 < self._gdn_spec_tokens <= 8
+                and gaudi_envs.VLLM_HPU_GDN_TPC_DECODE and gaudi_envs.VLLM_HPU_GDN_REPLAY_SSM):
+            from vllm_gaudi.ops.hpu_gdn_tpc import has_gdn_verify_replay
+            self._gdn_replay_enabled = has_gdn_verify_replay()
+        self._gdn_rows_per_req = 1 if self._gdn_replay_enabled else self._gdn_spec_tokens
+        self._gdn_num_accepted: dict[str, int] = {}  # req_id -> accepted tokens of its last spec step (0 if committed)
+        self._async_spec_gdn_replay_n: Optional[torch.Tensor] = None
         # Qwen4 with TPC GDN decode (gdn_prep_decode + gdn_decode) always addresses
         # state rows via indexed [B] int32 slots and never uses the direct_gdn_state
         # contiguous-view fallback. Leaving direct_gdn_state enabled on Qwen4 splits
         # warmup (ordered slots -> True) from multi-user serving (recycled out-of-order
         # slots -> False), forcing full ~40s TorchDynamo recompiles per decode bucket.
         self._direct_gdn_state_enabled = (gaudi_envs.VLLM_HPU_FLASHINFER_GDN and gaudi_envs.VLLM_HPU_GDN_DIRECT_STATE
-                                          and self._gdn_rows_per_req == 1
+                                          and self._gdn_spec_tokens == 1
                                           and not (self.is_qwen4_exp and gaudi_envs.VLLM_HPU_GDN_TPC_DECODE))
         self._logged_direct_gdn_state = False
         self._direct_gdn_state_misses = 0
@@ -2714,7 +2755,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 and self._async_spec_prev_num_valid is not None)
 
     def _use_compact_gdn_spec(self) -> bool:
-        return self._gdn_rows_per_req > 1 and bool(self._compact_gdn_group_ids)
+        return getattr(self, "_gdn_spec_tokens", self._gdn_rows_per_req) > 1 and bool(self._compact_gdn_group_ids)
 
     def _async_spec_shift(self, req_ids: list[str], target_bs: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Per request (padded to target_bs): how far its counts are ahead, on the device.
@@ -2735,17 +2776,20 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         prev_rows = [prev_req_id_to_index.get(req_id, -1) for req_id in req_ids]
         prev_num_drafts = [int(self._async_spec_prev_num_drafts[row]) if row >= 0 else 0 for row in prev_rows]
         use_compact_gdn_spec = bool(getattr(self, "_use_compact_gdn_spec", lambda: False)())
-        gdn_rows_per_req = int(getattr(self, "_gdn_rows_per_req", 1))
+        gdn_spec_tokens = int(getattr(self, "_gdn_spec_tokens", getattr(self, "_gdn_rows_per_req", 1)))
+        gdn_replay = use_compact_gdn_spec and bool(getattr(self, "_gdn_replay_enabled", False))
         if use_compact_gdn_spec:
-            host_num_valid = [self._gdn_num_accepted.get(req_id, gdn_rows_per_req) for req_id in req_ids]
+            default_host = 0 if gdn_replay else gdn_spec_tokens
+            host_num_valid = [self._gdn_num_accepted.get(req_id, default_host) for req_id in req_ids]
         else:
             host_num_valid = [self._mamba_num_accepted.get(req_id, 1) for req_id in req_ids]
         pad = target_bs - len(req_ids)
+        pad_host = 0 if gdn_replay else 1
         meta_cpu = torch.tensor(
             [
                 prev_rows + [-1] * pad,
                 prev_num_drafts + [0] * pad,
-                host_num_valid + [1] * pad,
+                host_num_valid + [pad_host] * pad,
             ],
             dtype=torch.int32,
         )
@@ -2754,33 +2798,42 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         prev_resume = None if use_compact_gdn_spec else self._async_spec_prev_resume_valid
         can_compile = bool(getattr(self, "_can_compile_prep_graph", lambda: False)()) and prev_nv_src.device.type == "hpu"
         if not can_compile:
-            return _async_spec_shift_impl(meta_t, prev_nv_src, prev_resume, use_compact_gdn_spec, gdn_rows_per_req)
+            delta, num_valid, resume_valid, replay_n = _async_spec_shift_impl(
+                meta_t, prev_nv_src, prev_resume, use_compact_gdn_spec, gdn_spec_tokens, gdn_replay
+            )
+            self._async_spec_gdn_replay_n = replay_n if gdn_replay else None
+            return delta, num_valid, resume_valid
         graphs = self._async_spec_shift_graphs
         key = (
             target_bs,
             tuple(prev_nv_src.shape),
             None if prev_resume is None else tuple(prev_resume.shape),
             use_compact_gdn_spec,
-            gdn_rows_per_req,
+            gdn_spec_tokens,
+            gdn_replay,
         )
         fn = graphs.get(key)
         if fn is None:
             if prev_resume is None:
                 fn = torch.compile(
-                    lambda m, pnv, _c=use_compact_gdn_spec, _g=gdn_rows_per_req: _async_spec_shift_impl(
-                        m, pnv, None, _c, _g),
+                    lambda m, pnv, _c=use_compact_gdn_spec, _g=gdn_spec_tokens, _r=gdn_replay: _async_spec_shift_impl(
+                        m, pnv, None, _c, _g, _r),
                     backend="hpu_backend",
                     dynamic=False,
                 )
             else:
                 fn = torch.compile(
-                    lambda m, pnv, pr, _c=use_compact_gdn_spec, _g=gdn_rows_per_req: _async_spec_shift_impl(
-                        m, pnv, pr, _c, _g),
+                    lambda m, pnv, pr, _c=use_compact_gdn_spec, _g=gdn_spec_tokens, _r=gdn_replay: _async_spec_shift_impl(
+                        m, pnv, pr, _c, _g, _r),
                     backend="hpu_backend",
                     dynamic=False,
                 )
             graphs[key] = fn
-        return fn(meta_t, prev_nv_src) if prev_resume is None else fn(meta_t, prev_nv_src, prev_resume)
+        delta, num_valid, resume_valid, replay_n = (
+            fn(meta_t, prev_nv_src) if prev_resume is None else fn(meta_t, prev_nv_src, prev_resume)
+        )
+        self._async_spec_gdn_replay_n = replay_n if gdn_replay else None
+        return delta, num_valid, resume_valid
 
     def _async_mamba_spec_load_idxs(self,
                                     req_indices,
@@ -2903,13 +2956,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         target_logits_indices_plus1: torch.Tensor,
         slot_dtype: torch.dtype,
     ):
-        gdn_rows_per_req = self._gdn_rows_per_req
+        gdn_spec_tokens = self._gdn_spec_tokens
+        gdn_replay = bool(self._gdn_replay_enabled)
         uses_mrope = bool(self.uses_mrope)
         if not self._can_compile_prep_graph() or host_token_ids.device.type != "hpu":
             return _fused_async_spec_gdn_prep_impl(meta_t, prev_nv_src, prev_token_ids, drafts, host_token_ids,
                                                    positions_in, slot_variants, store_indices,
-                                                   target_logits_indices_plus1, gdn_rows_per_req, uses_mrope,
-                                                   slot_dtype)
+                                                   target_logits_indices_plus1, gdn_spec_tokens, uses_mrope,
+                                                   slot_dtype, gdn_replay)
         key = (
             tuple(host_token_ids.shape),
             host_token_ids.dtype,
@@ -2923,15 +2977,16 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             tuple(store_indices.shape),
             store_indices.dtype,
             tuple(target_logits_indices_plus1.shape),
-            gdn_rows_per_req,
+            gdn_spec_tokens,
+            gdn_replay,
             uses_mrope,
             slot_dtype,
         )
         fn = self._async_spec_prep_graphs.get(key)
         if fn is None:
             fn = torch.compile(
-                lambda m, pnv, pt, dr, ht, pos, sv, si, tli, _g=gdn_rows_per_req, _mr=uses_mrope, _sd=slot_dtype:
-                _fused_async_spec_gdn_prep_impl(m, pnv, pt, dr, ht, pos, sv, si, tli, _g, _mr, _sd),
+                lambda m, pnv, pt, dr, ht, pos, sv, si, tli, _g=gdn_spec_tokens, _mr=uses_mrope, _sd=slot_dtype, _r=gdn_replay:
+                _fused_async_spec_gdn_prep_impl(m, pnv, pt, dr, ht, pos, sv, si, tli, _g, _mr, _sd, _r),
                 backend="hpu_backend",
                 dynamic=False,
             )
@@ -2963,14 +3018,15 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         block_size: int,
         slot_dtype: torch.dtype,
     ):
-        gdn_rows_per_req = self._gdn_rows_per_req
+        gdn_spec_tokens = self._gdn_spec_tokens
+        gdn_replay = bool(self._gdn_replay_enabled)
         uses_mrope = bool(self.uses_mrope)
         usage_dtype = self.model_config.dtype
         if not self._can_compile_prep_graph() or meta_t.device.type != "hpu":
             return _fused_async_spec_steady_prep_impl(
                 meta_t, prev_nv_src, prev_token_ids, drafts, store_indices, target_logits_indices_plus1,
                 block_table_dev, pad_slots_dev, block_ends_base, block_groups_base,
-                num_decodes, num_tokens, block_size, gdn_rows_per_req, uses_mrope, slot_dtype, usage_dtype)
+                num_decodes, num_tokens, block_size, gdn_spec_tokens, uses_mrope, slot_dtype, usage_dtype, gdn_replay)
         key = (
             "steady",
             num_decodes,
@@ -2990,7 +3046,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             tuple(block_ends_base.shape),
             tuple(block_groups_base.shape),
             block_size,
-            gdn_rows_per_req,
+            gdn_spec_tokens,
+            gdn_replay,
             uses_mrope,
             slot_dtype,
             usage_dtype,
@@ -2999,11 +3056,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if fn is None:
             fn = torch.compile(
                 lambda m, pnv, pt, dr, si, tli, bt, ps, beb, bgb,
-                _nd=num_decodes, _nt=num_tokens, _bs=block_size, _g=gdn_rows_per_req,
-                _mr=uses_mrope, _sd=slot_dtype, _ud=usage_dtype:
+                _nd=num_decodes, _nt=num_tokens, _bs=block_size, _g=gdn_spec_tokens,
+                _mr=uses_mrope, _sd=slot_dtype, _ud=usage_dtype, _r=gdn_replay:
                 _fused_async_spec_steady_prep_impl(
                     m, pnv, pt, dr, si, tli, bt, ps, beb, bgb,
-                    _nd, _nt, _bs, _g, _mr, _sd, _ud),
+                    _nd, _nt, _bs, _g, _mr, _sd, _ud, _r),
                 backend="hpu_backend",
                 dynamic=False,
             )
@@ -3110,9 +3167,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         Waiting for the copy on the main thread instead stalls it every step,
         and with it the overlap of async scheduling.
         """
-        mamba_accepted = self._mamba_num_accepted if self._mamba_spec_decode else None
-        gdn_accepted = self._gdn_num_accepted if self._use_compact_gdn_spec() else None
-        gdn_rows_per_req = self._gdn_rows_per_req
+        mamba_accepted = self._mamba_num_accepted if getattr(self, "_mamba_spec_decode", True) else None
+        gdn_accepted = (self._gdn_num_accepted if getattr(self, "_use_compact_gdn_spec", lambda: False)() else None)
+        gdn_spec_tokens = int(getattr(self, "_gdn_spec_tokens", getattr(self, "_gdn_rows_per_req", 1)))
+        gdn_replay_enabled = bool(getattr(self, "_gdn_replay_enabled", False))
         drafts_copy = None if prev_num_drafts is None else prev_num_drafts.tolist()
         requests = self.requests
         # _update_states drops finished and preempted requests from the mapping in place, on the main thread,
@@ -3126,9 +3184,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         # With prefix caching, the count the state resumes with.
                         mamba_accepted[req_id] = max(resume[row] if resume is not None else len(valid_rows[row]), 1)
                     if gdn_accepted is not None:
-                        # Prefill (drafts == 0) leaves committed GDN+PLE state in row k (gdn_rows_per_req).
+                        # Prefill (drafts == 0) leaves committed GDN+PLE state (0 replay for ReplaySSM, row k otherwise).
                         if drafts_copy is not None and row < len(drafts_copy) and drafts_copy[row] == 0:
-                            gdn_accepted[req_id] = gdn_rows_per_req
+                            gdn_accepted[req_id] = 0 if gdn_replay_enabled else gdn_spec_tokens
                         else:
                             gdn_accepted[req_id] = max(len(valid_rows[row]), 1)
 
@@ -3142,6 +3200,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self._async_spec_prev_num_drafts = None
         self._async_spec_prev_resume_valid = None
         self._async_spec_delta = None
+        self._async_spec_gdn_replay_n = None
         self._async_spec_pending = None
         self._async_spec_propose_req_ids = []
         self._draft_token_ids = None
@@ -3409,6 +3468,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             # prefix cache hit if there is one (as upstream's cleanup_mamba_state_idx).
             self._mamba_num_accepted.pop(req_id, None)
             self._mamba_state_col.pop(req_id, None)
+            self._gdn_num_accepted.pop(req_id, None)
             # A request both preempted and finished in this step (e.g. aborted after a cache reset) is finished.
             if req_id in scheduler_output.finished_req_ids:
                 self._preempted_generators.pop(req_id, None)
@@ -3424,6 +3484,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             for req_id in list(self._mamba_num_accepted):
                 if req_id not in self.requests:
                     self._mamba_num_accepted.pop(req_id, None)
+        if (self.use_async_spec_decode and self._use_compact_gdn_spec()
+                and len(self._gdn_num_accepted) > 2 * len(self.requests) + 64):
+            for req_id in list(self._gdn_num_accepted):
+                if req_id not in self.requests:
+                    self._gdn_num_accepted.pop(req_id, None)
 
         # Remove the finished requests from the persistent batch.
         # NOTE(woosuk): There could be an edge case where finished_req_ids and
@@ -3495,6 +3560,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # Add new requests to the cached states.
         for new_req_data in scheduler_output.scheduled_new_reqs:
             req_id = new_req_data.req_id
+            self._gdn_num_accepted.pop(req_id, None)
             sampling_params = new_req_data.sampling_params
             pooling_params = new_req_data.pooling_params
             # A request preempted and re-admitted in the same step (reset_prefix_cache) was removed above; this
@@ -3644,10 +3710,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self.input_batch.add_request(req_state, req_index)
 
         # Allocate GDN compact base-slots for newly added requests.
+        # Do NOT clear _gdn_num_accepted here: req_ids_to_add also contains temporarily
+        # paused (unscheduled) requests resuming decode without re-prefilling, whose
+        # pending ReplaySSM/conv state must stay intact.
         if self._compact_gdn_group_ids:
             for req_id in req_ids_to_add:
-                # New or resumed requests (re)prefill: their committed GDN state is in row k again.
-                self._gdn_num_accepted.pop(req_id, None)
                 if req_id not in self._gdn_req_to_base_slot:
                     req_index = self.input_batch.req_id_to_index[req_id]
                     if self._direct_gdn_state_enabled and req_index in self._gdn_slot_free_list:
@@ -4848,6 +4915,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 )
 
             req_indices = [self.input_batch.req_id_to_index[req_id] for req_id in contents.req_ids]
+            if self._compact_gdn_group_ids:
+                # Prefill overwrites the committed GDN state (row k or single ReplaySSM slot);
+                # clear any stale spec-verify accepted/replay count (e.g. after KV-load rollback).
+                for req_id in contents.req_ids:
+                    self._gdn_num_accepted.pop(req_id, None)
             if self.use_prefix_caching:
                 load_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices, block_idx_last_computed_token_cpu,
                                                                        target_bs)
@@ -5156,6 +5228,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         use_spec_decode = (scheduler_output is not None and len(scheduler_output.scheduled_spec_decode_tokens) > 0)
         async_spec_shift = self._async_spec_shift_active(scheduler_output)
         self._async_spec_delta = None
+        self._async_spec_gdn_replay_n = None
         fast_async_spec_prep = os.environ.get("VLLM_HPU_FAST_ASYNC_SPEC_PREP", "1") != "0"
         pa_cache_steady = self._decode_pa_cache if pa_cache_hit else None
         uniform_tokens = (num_tokens > 1 and num_decodes > 0
@@ -5225,7 +5298,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
              bonus_logits_indices_device) = spec_static
 
             prev_num_drafts = [int(self._async_spec_prev_num_drafts[r]) for r in steady_prev_rows]
-            host_num_valid = [self._gdn_num_accepted.get(rid, self._gdn_rows_per_req) for rid in steady_req_ids_dec]
+            default_host_nv = 0 if self._gdn_replay_enabled else self._gdn_spec_tokens
+            pad_host_nv = 0 if self._gdn_replay_enabled else 1
+            host_num_valid = [self._gdn_num_accepted.get(rid, default_host_nv) for rid in steady_req_ids_dec]
             pad_b = padded_batch_size - num_decodes
             total_seq_lens_list = total_seq_lens_per_req.tolist() + [0] * pad_b
             context_lens_list = np.asarray(context_lens[:num_decodes], dtype=np.int32).tolist() + [0] * pad_b
@@ -5234,7 +5309,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     [
                         steady_prev_rows + [-1] * pad_b,
                         prev_num_drafts + [0] * pad_b,
-                        host_num_valid + [1] * pad_b,
+                        host_num_valid + [pad_host_nv] * pad_b,
                         num_tokens_per_req,
                         total_seq_lens_list,
                         context_lens_list,
@@ -5246,6 +5321,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             (
                 delta,
                 resume_valid_prev,
+                replay_n_prev,
                 positions_device,
                 slot_mapping_device,
                 token_ids_device,
@@ -5320,6 +5396,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 indexer_block_index=None,
                 direct_gdn_state=False,
                 gdn_num_accepted=resume_valid_prev,
+                gdn_replay_n=replay_n_prev if self._gdn_replay_enabled else None,
                 block_logical_idx=pa_cache_steady.get('block_logical_idx_device'),
                 mamba_spec_load_indices=None,
                 mamba_spec_store_indices=None,
@@ -5572,7 +5649,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             req_ids_dec = self.input_batch.req_ids[:num_decodes]
             prev_rows = [prev_req_id_to_index.get(rid, -1) for rid in req_ids_dec]
             prev_num_drafts = [int(self._async_spec_prev_num_drafts[r]) if r >= 0 else 0 for r in prev_rows]
-            host_num_valid = [self._gdn_num_accepted.get(rid, self._gdn_rows_per_req) for rid in req_ids_dec]
+            default_host_nv = 0 if self._gdn_replay_enabled else self._gdn_spec_tokens
+            pad_host_nv = 0 if self._gdn_replay_enabled else 1
+            host_num_valid = [self._gdn_num_accepted.get(rid, default_host_nv) for rid in req_ids_dec]
             pad_b = padded_batch_size - num_decodes
             total_seq_lens_list = total_seq_lens_per_req.tolist() + [0] * pad_b
             meta_t = async_h2d_copy(
@@ -5580,7 +5659,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     [
                         prev_rows + [-1] * pad_b,
                         prev_num_drafts + [0] * pad_b,
-                        host_num_valid + [1] * pad_b,
+                        host_num_valid + [pad_host_nv] * pad_b,
                         num_tokens_per_req,
                         total_seq_lens_list,
                     ],
@@ -5598,6 +5677,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 delta,
                 delta_rows,
                 resume_valid_prev,
+                replay_n_prev,
                 positions_device,
                 slot_mapping_device,
                 token_ids_device,
@@ -5865,6 +5945,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if use_fused_async_gdn_prep:
             direct_gdn_state = False
             gdn_num_accepted = resume_valid_prev
+            gdn_replay_n = replay_n_prev if self._gdn_replay_enabled else None
             mamba_spec_load_indices = mamba_spec_store_indices = mamba_spec_conv_offsets = None
             seq_key = (num_decodes, padded_batch_size, num_tokens, tuple(num_tokens_per_req[:num_decodes]), False)
             cached_seq = self._decode_mamba_seq_cache.get(seq_key)
@@ -5886,6 +5967,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 seq_lens_tensor, query_start_loc_p = cached_seq
         elif self.num_mamba_like_layers > 0:
             gdn_num_accepted_cpu = None
+            gdn_replay_n_cpu = None
             req_indices = list(range(num_decodes))
             spec_window_cols = None
             mamba_state_key = ((decode_req_ids_tuple, padded_batch_size) if not self.use_prefix_caching
@@ -5923,21 +6005,32 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices,
                                                                             block_idx_last_scheduled_token_cpu,
                                                                             padded_batch_size)
-                elif num_tokens > 1 and self._gdn_rows_per_req > 1 and self._compact_gdn_group_ids:
-                    # Spec verify: read the state of each request's last accepted token (row a - 1) and write
-                    # the state after every verify token into rows 0..k (base row 0 here).
+                elif num_tokens > 1 and self._gdn_spec_tokens > 1 and self._compact_gdn_group_ids:
+                    # Spec verify: without ReplaySSM read row (a - 1) and write rows 0..k;
+                    # with ReplaySSM each request owns 1 row and replays replay_n tokens in Pass 0.
                     zeros = [0] * len(req_indices)
                     store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices,
                                                                             zeros,
                                                                             padded_batch_size,
                                                                             gdn_rows=zeros)
                     if async_spec_shift:
-                        # Device-side rollback below derives load_indices_tensor and gdn_num_accepted from
-                        # resume_valid_prev; keep load_state_indices_cpu populated for diagnostic logging.
+                        # Device-side rollback below derives load_indices_tensor, gdn_num_accepted, and
+                        # gdn_replay_n from resume_valid_prev; keep load_state_indices_cpu populated for logs.
                         load_state_indices_cpu = store_state_indices_cpu
+                    elif self._gdn_replay_enabled:
+                        replay_ns = [
+                            self._gdn_num_accepted.get(self.input_batch.req_ids[i], 0)
+                            for i in req_indices
+                        ]
+                        accepted = [self._gdn_spec_tokens if r == 0 else r for r in replay_ns]
+                        load_state_indices_cpu = store_state_indices_cpu
+                        gdn_num_accepted_cpu = torch.ones(padded_batch_size, dtype=torch.int32)
+                        gdn_num_accepted_cpu[:len(accepted)] = torch.tensor(accepted, dtype=torch.int32)
+                        gdn_replay_n_cpu = torch.zeros(padded_batch_size, dtype=torch.int32)
+                        gdn_replay_n_cpu[:len(replay_ns)] = torch.tensor(replay_ns, dtype=torch.int32)
                     else:
                         accepted = [
-                            self._gdn_num_accepted.get(self.input_batch.req_ids[i], self._gdn_rows_per_req)
+                            self._gdn_num_accepted.get(self.input_batch.req_ids[i], self._gdn_spec_tokens)
                             for i in req_indices
                         ]
                         load_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices,
@@ -5947,7 +6040,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         gdn_num_accepted_cpu = torch.ones(padded_batch_size, dtype=torch.int32)
                         gdn_num_accepted_cpu[:len(accepted)] = torch.tensor(accepted, dtype=torch.int32)
                 else:
-                    if self._gdn_rows_per_req > 1 and self._compact_gdn_group_ids and not self.warmup_mode:
+                    if self._gdn_spec_tokens > 1 and self._compact_gdn_group_ids and not self.warmup_mode:
                         # The non-spec GDN decode reads the committed row k / last conv columns, but after a verify
                         # step the committed state is at row (accepted - 1): fail instead of decoding garbage.
                         # TODO: pad such steps to 1 + k tokens and route them through the verify path.
@@ -5983,10 +6076,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
                 if async_spec_shift and num_tokens > 1 and self._use_compact_gdn_spec():
                     store_indices_tensor = async_h2d_copy(store_state_indices_cpu, device=self.device)
-                    # Pure int32 arithmetic preserves -1 padding without int32 torch.where.
-                    valid = (store_indices_tensor >= 0).to(store_indices_tensor.dtype)
-                    load_offset = (resume_valid_prev - 1).clamp(min=0).to(store_indices_tensor.dtype).view(1, -1)
-                    load_indices_tensor = store_indices_tensor + load_offset * valid
+                    if self._gdn_replay_enabled:
+                        load_indices_tensor = store_indices_tensor
+                    else:
+                        # Pure int32 arithmetic preserves -1 padding without int32 torch.where.
+                        valid = (store_indices_tensor >= 0).to(store_indices_tensor.dtype)
+                        load_offset = (resume_valid_prev - 1).clamp(min=0).to(store_indices_tensor.dtype).view(1, -1)
+                        load_indices_tensor = store_indices_tensor + load_offset * valid
                 else:
                     load_indices_tensor = async_h2d_copy(load_state_indices_cpu, device=self.device)
                     store_indices_tensor = (load_indices_tensor if store_state_indices_cpu is load_state_indices_cpu else
@@ -6070,9 +6166,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
             if async_spec_shift and num_tokens > 1 and self._use_compact_gdn_spec():
                 gdn_num_accepted = resume_valid_prev
+                gdn_replay_n = self._async_spec_gdn_replay_n if self._gdn_replay_enabled else None
             else:
                 gdn_num_accepted = (async_h2d_copy(gdn_num_accepted_cpu, device=self.device)
                                     if gdn_num_accepted_cpu is not None else None)
+                gdn_replay_n = (async_h2d_copy(gdn_replay_n_cpu, device=self.device)
+                                if gdn_replay_n_cpu is not None else None)
 
             mamba_spec_load_indices = mamba_spec_store_indices = mamba_spec_conv_offsets = None
             if self._mamba_spec_decode:
@@ -6093,6 +6192,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             query_start_loc_p = None
             direct_gdn_state = False
             gdn_num_accepted = None
+            gdn_replay_n = None
             mamba_spec_load_indices = mamba_spec_store_indices = mamba_spec_conv_offsets = None
 
         if use_fused_async_gdn_prep:
@@ -6233,6 +6333,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             if indexer_block_index is not None else None,
             direct_gdn_state=direct_gdn_state,
             gdn_num_accepted=gdn_num_accepted,
+            gdn_replay_n=gdn_replay_n,
             block_logical_idx=block_logical_idx_device,
             mamba_spec_load_indices=mamba_spec_load_indices,
             mamba_spec_store_indices=mamba_spec_store_indices,
@@ -7616,8 +7717,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                             decode_sampled_token_ids = decode_sampled_token_ids[:num_decodes]
                             # convert decode_sampled_token_ids as list of tensor
                             spec_decode_num_tokens = [len(v) for v in decode_sampled_token_ids]
-                            if self._gdn_rows_per_req > 1 and self._compact_gdn_group_ids:
-                                # Next verify step reads GDN state row (accepted - 1) of each request.
+                            if self._gdn_spec_tokens > 1 and self._compact_gdn_group_ids:
+                                # Next verify step reads GDN state row (accepted - 1) or replays `n` tokens.
                                 for req_id, n in zip(pd_info.decode_req_ids, spec_decode_num_tokens):
                                     self._gdn_num_accepted[req_id] = n
                             decode_sampled_token_ids = [
@@ -8742,13 +8843,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 if graphed_bucket in self.graphed_buckets:
                     continue
                 decode_reqs, ctx_tokens, decode_num_tokens = batch_size, None, 1
-                if (not is_prompt and not self._mamba_spec_decode and self._gdn_rows_per_req > 1
+                if (not is_prompt and not self._mamba_spec_decode and self._gdn_spec_tokens > 1
                         and (bool(self._compact_gdn_group_ids)
                              or (self.speculative_config is not None and self.speculative_config.use_dflash()))):
                     # Compact GDN / DFlash spec decode runs every decode graph on bs * (1 + k) verify rows
                     # (bs = padded requests), with the block bucket of those rows: warm each (rows, blocks)
                     # bucket with its bs requests and 1 + k tokens per request.
-                    rows_per_req = self._gdn_rows_per_req
+                    rows_per_req = self._gdn_spec_tokens
                     decode_reqs = batch_size // rows_per_req
                     if batch_size % rows_per_req or decode_reqs not in self._seed_decode_batch_sizes():
                         continue
@@ -9014,7 +9115,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         num_blocks) bucket: the verify rows' block lists (one per row, non-contiguous count) add up to at most
         num_blocks, using rows that cross into the next block for the remainder. The DFlash drafter's row
         block buckets follow from the same lengths."""
-        t = self._gdn_rows_per_req
+        t = self._gdn_spec_tokens
         num_reqs = rows // t
         blocks = max(1, num_blocks // rows)
         crossing = min(t - 1, (num_blocks - rows * blocks) // num_reqs)
@@ -10008,11 +10109,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     if self.is_qwen4_exp and os.environ.get("VLLM_HPU_QWEN4_WARM_ALL_SPARSE_BUCKETS", "0") == "1":
                         use_compact_spec = (
                             not self._mamba_spec_decode
-                            and self._gdn_rows_per_req > 1
+                            and self._gdn_spec_tokens > 1
                             and (bool(self._compact_gdn_group_ids)
                                  or (self.speculative_config is not None and self.speculative_config.use_dflash()))
                         )
-                        sparse_decode_num_tokens = self._gdn_rows_per_req if use_compact_spec else 1
+                        sparse_decode_num_tokens = self._gdn_spec_tokens if use_compact_spec else 1
                         warmed_qsa_buckets: list[int] = []
                         for target_qsa_blks in (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192):
                             sparse_ctx = self._qwen4_sparse_warmup_ctx_tokens(
@@ -10483,7 +10584,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                             raise ValueError(
                                 f"Compact GDN state needs {compact_total} rows per layer but the KV budget covers "
                                 f"{num_blocks + 1}: lower max_num_seqs ({gdn_max_reqs}) or the number of speculative "
-                                f"tokens ({self._gdn_rows_per_req - 1}), or raise gpu_memory_utilization")
+                                f"tokens ({self._gdn_spec_tokens - 1}), or raise gpu_memory_utilization")
                         kv_caches[layer_name] = _mamba_state_tensors(kv_cache_spec, layer_pos, compact_total)
                         self._track_compact_gdn_state(kv_caches[layer_name])
                     elif isinstance(kv_cache_spec, MambaSpec) and \
@@ -10697,6 +10798,26 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             logger.info("GDN compact: %d groups, %d base_slots, tensor_dim0=%d vs baseline=%d, free_list_len=%d",
                         len(self._compact_gdn_group_ids), gdn_max_reqs, compact_total, num_blocks + 1,
                         len(self._gdn_slot_free_list))
+            if self._gdn_replay_enabled:
+                shared_replay_bufs: dict[int, torch.Tensor] = {}
+                for m in self.model.modules():
+                    init_fn = getattr(m, "init_gdn_replay_buf", None)
+                    if callable(init_fn):
+                        kv = getattr(m, "kv_cache", None)
+                        ssm_id = id(kv[1]) if (isinstance(kv, (tuple, list)) and len(kv) >= 2) else id(m)
+                        buf = init_fn(compact_total, self._gdn_spec_tokens, self.device,
+                                      shared_buf=shared_replay_bufs.get(ssm_id))
+                        shared_replay_bufs[ssm_id] = buf
+                    if hasattr(m, "_replay_stride"):
+                        m._replay_stride = self._gdn_spec_tokens
+                logger.info(
+                    "GDN ReplaySSM enabled: compact_total=%d (1 row/req vs %d), max_spec_tokens=%d, "
+                    "unique_replay_bufs=%d",
+                    compact_total, self._gdn_spec_tokens, self._gdn_spec_tokens, len(shared_replay_bufs),
+                )
+        elif self._gdn_replay_enabled:
+            self._gdn_replay_enabled = False
+            self._gdn_rows_per_req = self._gdn_spec_tokens
 
         if has_kv_transfer_group():
             # Registers the caches with the KV transfer group.
@@ -11035,8 +11156,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             if idx is None:
                 continue
             tokens = [t for t in tokens if t != -1]
-            if row < step.num_decodes and self._gdn_rows_per_req > 1 and self._compact_gdn_group_ids:
-                # The next verify step reads GDN state row (accepted - 1).
+            if row < step.num_decodes and self._gdn_spec_tokens > 1 and self._compact_gdn_group_ids:
+                # The next verify step reads GDN state row (accepted - 1) or replays `len(tokens)` tokens.
                 self._gdn_num_accepted[req_id] = len(tokens)
             start = int(self.input_batch.num_tokens_no_spec[idx])
             # A request the scheduler stops on these tokens can still be scheduled once more.

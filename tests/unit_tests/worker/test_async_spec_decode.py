@@ -324,3 +324,94 @@ def test_output_recorder_counts_the_valid_tokens_of_live_requests():
     # A row the output dropped (e.g. a partial prefill) still resumes from slot 0.
     record([[], [7]])
     assert runner._mamba_num_accepted == {"a": 1, "b": 1}
+
+
+def test_gdn_replay_ssm_shift_and_recorder():
+    runner = types.SimpleNamespace(
+        device=DEVICE,
+        input_batch=types.SimpleNamespace(prev_req_id_to_index={"a": 0, "b": 1, "p": 2}),
+        _async_spec_prev_num_drafts=np.array([3, 3, 0], dtype=np.int32),
+        _async_spec_prev_num_valid=torch.tensor([4, 2, 1], dtype=torch.int32, device=DEVICE),
+        _async_spec_prev_resume_valid=None,
+        _compact_gdn_group_ids={0},
+        _gdn_spec_tokens=4,
+        _gdn_rows_per_req=1,
+        _gdn_replay_enabled=True,
+        _gdn_num_accepted={"c": 3, "d": 0},
+        _mamba_num_accepted={},
+        _mamba_spec_decode=False,
+        requests={"a": object(), "b": object(), "p": object()},
+    )
+    runner._use_compact_gdn_spec = lambda: HPUModelRunner._use_compact_gdn_spec(runner)
+    delta, num_valid, resume_valid = HPUModelRunner._async_spec_shift(runner, ["a", "b", "p", "c", "d"], 6)
+    # a: spec accepted 4 -> delta=0, replay_n=4, resume_valid=4
+    # b: spec accepted 2 -> delta=2, replay_n=2, resume_valid=2
+    # p: prefill (drafts=0) -> delta=0, replay_n=0, resume_valid=4
+    # c: skipped prev step, had 3 accepted -> delta=0, replay_n=3, resume_valid=3
+    # d: skipped prev step, committed (0) -> delta=0, replay_n=0, resume_valid=4
+    # pad slot 5 -> delta=0, replay_n=0, resume_valid=4
+    assert delta.cpu().tolist() == [0, 2, 0, 0, 0, 0]
+    assert resume_valid.cpu().tolist() == [4, 2, 4, 3, 4, 4]
+    assert runner._async_spec_gdn_replay_n.cpu().tolist() == [4, 2, 0, 3, 0, 0]
+
+    # Recorder stores 0 for prefill (drafts == 0) and accepted count for spec steps.
+    record = HPUModelRunner._async_spec_accepted_recorder(
+        runner, {"a": 0, "b": 1, "p": 2}, np.array([3, 3, 0], dtype=np.int32)
+    )
+    record([[10, 11, 12, 13], [20, 21], [30]])
+    assert runner._gdn_num_accepted["a"] == 4
+    assert runner._gdn_num_accepted["b"] == 2
+    assert runner._gdn_num_accepted["p"] == 0
+
+
+def test_gdn_replay_fused_prep_keeps_single_slot_and_derives_replay_n():
+    from vllm_gaudi.v1.worker.hpu_model_runner import (
+        _fused_async_spec_gdn_prep_impl,
+        _fused_async_spec_steady_prep_impl,
+    )
+    # Batch of 4 (3 real + 1 pad), T=4:
+    # row 0: in_prev=0, drafts=3, prev_nv=2 -> replay_n=2, resume_valid=2
+    # row 1: in_prev=1, drafts=0 (prefill), prev_nv=1 -> replay_n=0, resume_valid=4
+    # row 2: not in prev, paused after spec accepting 3 -> replay_n=3, resume_valid=3
+    # row 3: pad (not in prev, host=0) -> replay_n=0, resume_valid=4
+    meta = torch.tensor([
+        [0, 1, -1, -1],   # prev_rows
+        [3, 0, 0, 0],     # prev_num_drafts
+        [0, 0, 3, 0],     # host_replay_n
+        [4, 4, 4, 4],     # num_tokens_per_req
+        [20, 15, 30, 0],  # total_seq_lens
+        [16, 11, 26, 0],  # context_lens (used by steady)
+    ], dtype=torch.int32, device=DEVICE)
+    prev_nv = torch.tensor([2, 1], dtype=torch.int32, device=DEVICE)
+    prev_toks = torch.tensor([[10, 11, -1, -1], [20, -1, -1, -1]], dtype=torch.int32, device=DEVICE)
+    drafts = torch.tensor([[101, 102, 103], [201, 202, 203]], dtype=torch.int32, device=DEVICE)
+    host_toks = torch.zeros((4, 4), dtype=torch.int32, device=DEVICE)
+    pos_in = torch.zeros((16, 1), dtype=torch.int32, device=DEVICE)
+    slot_vars = torch.zeros((4, 16), dtype=torch.int32, device=DEVICE)
+    store_idx = torch.tensor([[1, 2, 3, -1]], dtype=torch.int32, device=DEVICE)
+    tli = torch.arange(12, dtype=torch.long, device=DEVICE)
+
+    out = _fused_async_spec_gdn_prep_impl(
+        meta[:5], prev_nv, prev_toks, drafts, host_toks, pos_in, slot_vars, store_idx, tli,
+        gdn_spec_tokens=4, uses_mrope=False, slot_dtype=torch.int32, gdn_replay=True,
+    )
+    delta, _, resume_valid, replay_n, _, _, _, _, load_idx, _ = out
+    assert delta.cpu().tolist() == [2, 0, 0, 0]
+    assert resume_valid.cpu().tolist() == [2, 4, 3, 4]
+    assert replay_n.cpu().tolist() == [2, 0, 3, 0]
+    assert load_idx.cpu().tolist() == store_idx.cpu().tolist()
+
+    bt = torch.zeros((4, 4), dtype=torch.int32, device=DEVICE)
+    pad_slots = torch.zeros((16,), dtype=torch.int32, device=DEVICE)
+    beb = torch.zeros((4,), dtype=torch.int32, device=DEVICE)
+    bgb = torch.full((4,), -1, dtype=torch.int32, device=DEVICE)
+    out_s = _fused_async_spec_steady_prep_impl(
+        meta, prev_nv, prev_toks, drafts, store_idx, tli, bt, pad_slots, beb, bgb,
+        num_decodes=3, num_tokens=4, block_size=128, gdn_spec_tokens=4, uses_mrope=False,
+        slot_dtype=torch.int32, usage_dtype=torch.bfloat16, gdn_replay=True,
+    )
+    delta_s, resume_s, replay_s, _, _, _, _, load_s, _, _, _ = out_s
+    assert delta_s.cpu().tolist() == [2, 0, 0, 0]
+    assert resume_s.cpu().tolist() == [2, 4, 3, 4]
+    assert replay_s.cpu().tolist() == [2, 0, 3, 0]
+    assert load_s.cpu().tolist() == store_idx.cpu().tolist()

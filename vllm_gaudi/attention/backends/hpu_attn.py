@@ -165,6 +165,8 @@ class HPUAttentionMetadata(HPUPagedAttentionMetadata, AttentionMetadata):
     direct_gdn_state: bool = False
     # Spec decode: per-request accepted count of the previous step (1..1+k); GDN reads state row a - 1.
     gdn_num_accepted: Optional[torch.Tensor] = None  # shape: [batch,]
+    # ReplaySSM spec decode: per-request pending replay token count (0 after prefill/commit, 1..1+k after verify).
+    gdn_replay_n: Optional[torch.Tensor] = None  # shape: [batch,]
 
 
 @dataclass

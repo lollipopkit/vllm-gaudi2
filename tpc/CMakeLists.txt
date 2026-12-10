@@ -23,6 +23,8 @@ set(TPC_KERNEL_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/kernels/gdn_16b_common.h
     ${CMAKE_CURRENT_SOURCE_DIR}/kernels/gdn_decode_16b_common.h
     ${CMAKE_CURRENT_SOURCE_DIR}/kernels/gdn_verify_16b_common.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernels/gdn_verify_replay_common.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernels/gdn_replay_commit_common.h
     ${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_moe_softmax_topk_common.h
     ${CMAKE_CURRENT_SOURCE_DIR}/kernels/qwen4_moe_w4a8_common.h)
 
@@ -47,6 +49,12 @@ add_tpc_kernel(gdn_decode_bf16_gaudi2)
 add_tpc_kernel(gdn_verify_f32_gaudi2)
 add_tpc_kernel(gdn_verify_f16_gaudi2)
 add_tpc_kernel(gdn_verify_bf16_gaudi2)
+add_tpc_kernel(gdn_verify_replay_f32_gaudi2)
+add_tpc_kernel(gdn_verify_replay_f16_gaudi2)
+add_tpc_kernel(gdn_verify_replay_bf16_gaudi2)
+add_tpc_kernel(gdn_replay_commit_f32_gaudi2)
+add_tpc_kernel(gdn_replay_commit_f16_gaudi2)
+add_tpc_kernel(gdn_replay_commit_bf16_gaudi2)
 add_tpc_kernel(gaudi2_add_rms_norm_f8_f32w_gaudi2)
 add_tpc_kernel(gaudi2_add_rms_norm_f8_bf16_f32w_gaudi2)
 add_tpc_kernel(gaudi2_add_rms_norm_f8_bf16w_gaudi2)
@@ -96,6 +104,7 @@ add_tpc_kernel(inkling2_rel_paged_attn_gqa3_gaudi2)
 set(GLUE_SOURCES
     src/gdn_decode_gaudi2.cpp
     src/gdn_verify_gaudi2.cpp
+    src/gdn_verify_replay_gaudi2.cpp
     src/gaudi2_fp8_ops_gaudi2.cpp
     src/inkling2_moe_gaudi2.cpp
     src/inkling2_attn_res_gaudi2.cpp

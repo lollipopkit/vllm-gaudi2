@@ -363,17 +363,50 @@ class HpuQwen4ExpForwardMetadata:
         valid = torch.ones(self.num_tokens, dtype=torch.bool, device=self.device)
         return safe, valid
 
-    def decode_spec_slots(self, num_slots: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def decode_spec_slots(
+        self,
+        num_slots: int,
+        replay_stride: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Static-shape (load_safe [B], store_safe [B, T], valid [B]) for decode / spec-verify.
 
         Mirrors ``HPUGatedDeltaNetAttention._spec_verify``: each request owns compact
         pool rows ``base + t`` (t = 0..T-1) where ``base = store_indices[b]``, and
-        reads its initial state from ``load_indices[b]``. Padding requests (< 0) route
-        to scratch slot ``num_slots - 1``.
+        reads its initial state from ``load_indices[b]``. When ReplaySSM is enabled
+        (``replay_stride > 1``), GDN owns 1 compact slot ``s`` per request while PLE
+        keeps ``replay_stride`` rows at ``s * replay_stride + t``. Padding requests (< 0)
+        route to scratch slot ``num_slots - 1``.
         """
         pad_slot = num_slots - 1
         batch = self.num_decodes
         tokens = self.spec_tokens
+        if replay_stride > 1:
+            src = self.store_indices if self.store_indices is not None else self.state_indices
+            if src is not None:
+                base_raw = src.reshape(-1)[:batch].to(torch.int32)
+                valid = base_raw >= 0
+                bv_i32 = valid.to(torch.int32)
+            else:
+                base_raw = torch.arange(batch, dtype=torch.int32, device=self.device)
+                valid = torch.ones(batch, dtype=torch.bool, device=self.device)
+                bv_i32 = torch.ones(batch, dtype=torch.int32, device=self.device)
+            ple_base = base_raw * replay_stride
+            gdn_acc = getattr(self.raw_attn_metadata, "gdn_num_accepted", None)
+            if gdn_acc is not None:
+                acc_off = (gdn_acc.reshape(-1)[:batch].to(torch.int32) - 1).clamp(0, replay_stride - 1)
+            else:
+                acc_off = replay_stride - 1
+            load_safe = ((ple_base + acc_off) * bv_i32 + pad_slot * (1 - bv_i32)).clamp(0, pad_slot)
+            if tokens == 1:
+                store_safe = ((ple_base + (replay_stride - 1)) * bv_i32 + pad_slot * (1 - bv_i32)).clamp(
+                    0, pad_slot
+                ).unsqueeze(1)
+            else:
+                offsets = torch.arange(tokens, device=self.device, dtype=torch.int32).unsqueeze(0)
+                raw_store = ple_base.unsqueeze(1) + offsets
+                bv_2d = bv_i32.unsqueeze(1)
+                store_safe = (raw_store * bv_2d + pad_slot * (1 - bv_2d)).clamp(0, pad_slot)
+            return load_safe, store_safe, valid
         if self.state_indices is not None:
             load_raw = self.state_indices.reshape(-1)[:batch].to(torch.int32)
             valid = load_raw >= 0
@@ -3222,6 +3255,7 @@ class HpuQwen4ExpPLELayer(nn.Module):
         self.conv1d.weight._no_reinit = True  # type: ignore[attr-defined]
 
         self.num_slots = num_slots
+        self._replay_stride: int = 1
         self.register_buffer(
             "conv_state",
             torch.zeros(num_slots, self.hc_hidden_size, self.conv_state_len, dtype=torch.bfloat16),
@@ -3275,7 +3309,9 @@ class HpuQwen4ExpPLELayer(nn.Module):
         if si is not None and si.numel():
             s0 = si.reshape(-1)[:1].to(device=device, dtype=torch.int32)
             valid_i32 = (s0 >= 0).to(torch.int32)
-            safe_s0 = valid_i32 * s0
+            stride = self._replay_stride
+            mapped = s0 * stride + (stride - 1) if stride > 1 else s0
+            safe_s0 = valid_i32 * mapped
             return torch.remainder(safe_s0, max(self.num_slots, 1)).to(torch.int64)
         return torch.zeros(1, dtype=torch.int64, device=device)
 
@@ -3321,7 +3357,9 @@ class HpuQwen4ExpPLELayer(nn.Module):
             s0 = md.store_indices.reshape(-1)[:1].to(device=device, dtype=torch.int32)
             valid_i32 = (s0 >= 0).to(torch.int32)
             mod = max(self.num_slots, 1)
-            safe_store = torch.remainder(valid_i32 * s0, mod)
+            stride = self._replay_stride
+            mapped = s0 * stride + (stride - 1) if stride > 1 else s0
+            safe_store = torch.remainder(valid_i32 * mapped, mod)
             slot_i32 = slot_t.to(torch.int32)
             write_slot_t = (valid_i32 * safe_store + (1 - valid_i32) * slot_i32).to(torch.int64)
         state.index_copy_(0, write_slot_t, values.to(state.dtype).T.unsqueeze(0).contiguous())
@@ -3470,7 +3508,7 @@ class HpuQwen4ExpPLELayer(nn.Module):
             return self._forward_prefill(hidden_states, input_ids, md)
 
         flat_ids = input_ids.reshape(-1).to(torch.int64)
-        load_safe, store_safe, _ = md.decode_spec_slots(self.num_slots)
+        load_safe, store_safe, _ = md.decode_spec_slots(self.num_slots, replay_stride=self._replay_stride)
         step_fn = getattr(self, "_compiled_ple_decode_step", None)
         if step_fn is None:
             step_fn = self._ple_decode_step
@@ -3805,6 +3843,7 @@ class HpuQwen4ExpDecodeEntryGroup(nn.Module):
         positions: torch.Tensor,
         load_indices: torch.Tensor,
         store_indices: torch.Tensor,
+        gdn_num_accepted: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
         hidden_states = self._embed_tokens(flat_input_ids).repeat(1, self._hc_count)
         block_output: torch.Tensor | None = None
@@ -3834,18 +3873,38 @@ class HpuQwen4ExpDecodeEntryGroup(nn.Module):
         tokens = num_tokens // batch if (batch > 0 and num_tokens >= batch and num_tokens % batch == 0) else 1
 
         # Pure int32 arithmetic: HPU miscompiles int32 torch.where inside torch.compile.
-        load_raw = load_indices.reshape(-1)[:batch].to(torch.int32)
-        load_valid = (load_raw >= 0).to(torch.int32)
-        load_safe = (load_raw * load_valid + pad_slot * (1 - load_valid)).clamp(0, pad_slot)
-
-        base_raw = store_indices.reshape(-1)[:batch].to(torch.int32)
-        bv_i32 = (base_raw >= 0).to(torch.int32).unsqueeze(1)
-        if tokens == 1:
-            store_safe = (base_raw.unsqueeze(1) * bv_i32 + pad_slot * (1 - bv_i32)).clamp(0, pad_slot)
+        replay_stride = ple._replay_stride
+        if replay_stride > 1:
+            base_raw = store_indices.reshape(-1)[:batch].to(torch.int32)
+            bv_1d = (base_raw >= 0).to(torch.int32)
+            ple_base = base_raw * replay_stride
+            if gdn_num_accepted is not None:
+                acc_off = (gdn_num_accepted.reshape(-1)[:batch].to(torch.int32) - 1).clamp(0, replay_stride - 1)
+            else:
+                acc_off = replay_stride - 1
+            load_safe = ((ple_base + acc_off) * bv_1d + pad_slot * (1 - bv_1d)).clamp(0, pad_slot)
+            if tokens == 1:
+                store_safe = ((ple_base + (replay_stride - 1)) * bv_1d + pad_slot * (1 - bv_1d)).clamp(
+                    0, pad_slot
+                ).unsqueeze(1)
+            else:
+                offsets = torch.arange(tokens, device=base_raw.device, dtype=torch.int32).unsqueeze(0)
+                raw_store = ple_base.unsqueeze(1) + offsets
+                bv_i32 = bv_1d.unsqueeze(1)
+                store_safe = (raw_store * bv_i32 + pad_slot * (1 - bv_i32)).clamp(0, pad_slot)
         else:
-            offsets = torch.arange(tokens, device=base_raw.device, dtype=torch.int32).unsqueeze(0)
-            raw_store = base_raw.unsqueeze(1) + offsets
-            store_safe = (raw_store * bv_i32 + pad_slot * (1 - bv_i32)).clamp(0, pad_slot)
+            load_raw = load_indices.reshape(-1)[:batch].to(torch.int32)
+            load_valid = (load_raw >= 0).to(torch.int32)
+            load_safe = (load_raw * load_valid + pad_slot * (1 - load_valid)).clamp(0, pad_slot)
+
+            base_raw = store_indices.reshape(-1)[:batch].to(torch.int32)
+            bv_i32 = (base_raw >= 0).to(torch.int32).unsqueeze(1)
+            if tokens == 1:
+                store_safe = (base_raw.unsqueeze(1) * bv_i32 + pad_slot * (1 - bv_i32)).clamp(0, pad_slot)
+            else:
+                offsets = torch.arange(tokens, device=base_raw.device, dtype=torch.int32).unsqueeze(0)
+                raw_store = base_raw.unsqueeze(1) + offsets
+                store_safe = (raw_store * bv_i32 + pad_slot * (1 - bv_i32)).clamp(0, pad_slot)
 
         flat_ids_i64 = flat_input_ids.to(torch.int64)
         hidden_states, ple_gated = ple._ple_decode_step(hidden_states, flat_ids_i64, load_safe, store_safe)
@@ -4243,7 +4302,7 @@ class HpuQwen4ExpModel(nn.Module):
         _gdn_groups = 2  # conservative; matches runner's _num_gdn_groups when compact
         _spec_cfg = vllm_config.speculative_config
         _num_spec = int(_spec_cfg.num_speculative_tokens) if (_spec_cfg and _spec_cfg.num_speculative_tokens) else 0
-        self.num_slots = profile_bs * _gdn_groups * (_num_spec + 1) + 8
+        self.num_slots = profile_bs * _gdn_groups * (_num_spec + 1) + (_num_spec + 1) + 8
         self._return_mtp_multi_hidden = (
             _spec_cfg is not None and getattr(_spec_cfg, "method", None) == "mtp"
         )
@@ -4827,6 +4886,7 @@ class HpuQwen4ExpModel(nn.Module):
                 store_idx = ple_md.store_indices
                 assert store_idx is not None
                 gdn_acc = getattr(raw_md, "gdn_num_accepted", None)
+                gdn_rep = getattr(raw_md, "gdn_replay_n", None)
                 qsa_bt = getattr(raw_md, "qsa_block_table_dev", None)
                 dtsl = getattr(raw_md, "decode_total_seq_lens_tensor", None)
                 sl_t = getattr(raw_md, "seq_lens_tensor", None)
@@ -4854,6 +4914,7 @@ class HpuQwen4ExpModel(nn.Module):
                     tuple(store_idx.shape),
                     store_idx.dtype,
                     tuple(gdn_acc.shape) if gdn_acc is not None else None,
+                    tuple(gdn_rep.shape) if gdn_rep is not None else None,
                     tuple(positions.shape),
                     tuple(positions.stride()),
                     positions.dtype,
@@ -4867,7 +4928,7 @@ class HpuQwen4ExpModel(nn.Module):
                 )
                 with guard_ctx:
                     hidden_states, block_output, injection, _ = decode_groups[0](
-                        flat_input_ids, positions, load_idx, store_idx
+                        flat_input_ids, positions, load_idx, store_idx, gdn_acc
                     )
                     for grp in decode_groups[1:]:
                         hidden_states, block_output, injection = grp(
@@ -4892,6 +4953,7 @@ class HpuQwen4ExpModel(nn.Module):
                 store_idx = ple_md.store_indices
                 assert store_idx is not None
                 gdn_acc = getattr(raw_md, "gdn_num_accepted", None)
+                gdn_rep = getattr(raw_md, "gdn_replay_n", None)
                 sparse_dec_key = (
                     "sparse",
                     num_tokens,
@@ -4901,6 +4963,7 @@ class HpuQwen4ExpModel(nn.Module):
                     tuple(store_idx.shape),
                     store_idx.dtype,
                     tuple(gdn_acc.shape) if gdn_acc is not None else None,
+                    tuple(gdn_rep.shape) if gdn_rep is not None else None,
                     tuple(positions.shape),
                     tuple(positions.stride()),
                     positions.dtype,
@@ -4910,11 +4973,11 @@ class HpuQwen4ExpModel(nn.Module):
                 if skip_now:
                     with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
                         hidden_states, block_output, injection, _ = sparse_entry(
-                            flat_input_ids, positions, load_idx, store_idx
+                            flat_input_ids, positions, load_idx, store_idx, gdn_acc
                         )
                 else:
                     hidden_states, block_output, injection, _ = sparse_entry(
-                        flat_input_ids, positions, load_idx, store_idx
+                        flat_input_ids, positions, load_idx, store_idx, gdn_acc
                     )
                 for kind, target in sparse_steps:
                     if kind == "gdn_group":
@@ -4974,6 +5037,7 @@ class HpuQwen4ExpModel(nn.Module):
             load_idx = getattr(raw_md, "load_indices_tensor", None)
             store_idx = getattr(raw_md, "store_indices_tensor", None)
             gdn_acc = getattr(raw_md, "gdn_num_accepted", None)
+            gdn_rep = getattr(raw_md, "gdn_replay_n", None)
             qsa_bt = getattr(raw_md, "qsa_block_table_dev", None)
             dtsl = getattr(raw_md, "decode_total_seq_lens_tensor", None)
             sl_t = getattr(raw_md, "seq_lens_tensor", None)
@@ -4997,6 +5061,7 @@ class HpuQwen4ExpModel(nn.Module):
                 tuple(load_idx.shape) if load_idx is not None else None,
                 tuple(store_idx.shape) if store_idx is not None else None,
                 tuple(gdn_acc.shape) if gdn_acc is not None else None,
+                tuple(gdn_rep.shape) if gdn_rep is not None else None,
                 tuple(positions.shape),
                 tuple(positions.stride()),
                 positions.dtype,
