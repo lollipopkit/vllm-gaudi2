@@ -6,6 +6,10 @@
 
 extern unsigned char _binary___gdn_decode_f32_gaudi2_o_start;
 extern unsigned char _binary___gdn_decode_f32_gaudi2_o_end;
+extern unsigned char _binary___gdn_decode_f16_gaudi2_o_start;
+extern unsigned char _binary___gdn_decode_f16_gaudi2_o_end;
+extern unsigned char _binary___gdn_decode_bf16_gaudi2_o_start;
+extern unsigned char _binary___gdn_decode_bf16_gaudi2_o_end;
 
 namespace
 {
@@ -68,7 +72,7 @@ tpc_lib_api::GlueCodeReturn GdnDecodeGaudi2::GetGcDefinitions(tpc_lib_api::Haban
     const uint64_t* v = in_defs->inputTensors[VALUE].geometry.maxSizes;
     const uint64_t heads = p[2], slots = p[3], batch = v[2];
     const uint64_t keys = qk_sz[1] / 2;
-    if (keys == 0 || qk_sz[1] % 2 != 0 || heads % keys != 0 || slots == 0 || batch == 0)
+    if (heads == 0 || keys == 0 || qk_sz[1] % 2 != 0 || heads % keys != 0 || slots == 0 || batch == 0)
         return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
     const uint64_t pool[] = {kDim, kDim, heads, slots};
     const uint64_t qk[] = {kDim, 2 * keys, batch};
@@ -77,7 +81,29 @@ tpc_lib_api::GlueCodeReturn GdnDecodeGaudi2::GetGcDefinitions(tpc_lib_api::Haban
     const uint64_t perKey[] = {keys, batch};
     const uint64_t slotIdx[] = {batch};
     const auto f32 = tpc_lib_api::DATA_F32;
-    if (!Is(in_defs->inputTensors[POOL], f32, 4, pool) || !Is(in_defs->inputTensors[QK], f32, 3, qk) ||
+    const auto pool_dt = in_defs->inputTensors[POOL].geometry.dataType;
+    const unsigned char* elf_start = nullptr;
+    const unsigned char* elf_end = nullptr;
+    if (pool_dt == tpc_lib_api::DATA_F32)
+    {
+        elf_start = &_binary___gdn_decode_f32_gaudi2_o_start;
+        elf_end = &_binary___gdn_decode_f32_gaudi2_o_end;
+    }
+    else if (pool_dt == tpc_lib_api::DATA_F16)
+    {
+        elf_start = &_binary___gdn_decode_f16_gaudi2_o_start;
+        elf_end = &_binary___gdn_decode_f16_gaudi2_o_end;
+    }
+    else if (pool_dt == tpc_lib_api::DATA_BF16)
+    {
+        elf_start = &_binary___gdn_decode_bf16_gaudi2_o_start;
+        elf_end = &_binary___gdn_decode_bf16_gaudi2_o_end;
+    }
+    else
+    {
+        return tpc_lib_api::GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+    if (!Is(in_defs->inputTensors[POOL], pool_dt, 4, pool) || !Is(in_defs->inputTensors[QK], f32, 3, qk) ||
         !Is(in_defs->inputTensors[VALUE], f32, 3, rows) || !Is(in_defs->inputTensors[DECAY], f32, 2, perHead) ||
         !Is(in_defs->inputTensors[BETA], f32, 2, perHead) || !Is(in_defs->inputTensors[KQDOT], f32, 2, perKey) ||
         !Is(in_defs->inputTensors[SLOTS], tpc_lib_api::DATA_I32, 1, slotIdx) ||
@@ -98,11 +124,11 @@ tpc_lib_api::GlueCodeReturn GdnDecodeGaudi2::GetGcDefinitions(tpc_lib_api::Haban
     out_defs->kernel.paramsNr = 1;
     memcpy(&out_defs->kernel.scalarParams[0], &params->scale, sizeof(float));
 
-    const unsigned isaSize = &_binary___gdn_decode_f32_gaudi2_o_end - &_binary___gdn_decode_f32_gaudi2_o_start;
+    const unsigned isaSize = elf_end - elf_start;
     const unsigned given = out_defs->kernel.elfSize;
     out_defs->kernel.elfSize = isaSize;
     if (given < isaSize)
         return tpc_lib_api::GLUE_INSUFFICIENT_ELF_BUFFER;
-    memcpy(out_defs->kernel.kernelElf, &_binary___gdn_decode_f32_gaudi2_o_start, isaSize);
+    memcpy(out_defs->kernel.kernelElf, elf_start, isaSize);
     return tpc_lib_api::GLUE_SUCCESS;
 }

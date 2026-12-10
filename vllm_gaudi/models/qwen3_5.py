@@ -34,6 +34,9 @@ from vllm_gaudi.ops.flashinfer_gaudi_adapter import (
 )
 
 
+_TPC_GDN_STATE_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+
+
 def _save_ssm_state(core_attn_out, final_state, ssm_state, state_indices):
     """Persist GDN final_state into ssm_state cache for chunked prefill.
 
@@ -43,8 +46,12 @@ def _save_ssm_state(core_attn_out, final_state, ssm_state, state_indices):
     the call — HPU drops dynamo-disabled calls whose results are unused.
     """
     safe_si = torch.remainder(state_indices, ssm_state.shape[0]).long()
-    ssm_state.index_copy_(0, safe_si, hpu_gdn_tpc.from_vk(final_state.to(device=ssm_state.device,
-                                                                         dtype=ssm_state.dtype)))
+    to_save = final_state
+    if ssm_state.dtype == torch.float16:
+        # Match TPC SW_CLIP_FP saturation so extreme prefill state outliers cannot become ±Inf -> NaN.
+        to_save = to_save.clamp(-65504.0, 65504.0)
+    ssm_state.index_copy_(0, safe_si, hpu_gdn_tpc.from_vk(to_save.to(device=ssm_state.device,
+                                                                     dtype=ssm_state.dtype)))
     return core_attn_out
 
 
@@ -248,7 +255,7 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                 and num_accepted is not None
                 and conv_state.ndim == 3 and conv_state.shape[1] == 2 + tokens and conv_state.is_contiguous()
                 and conv_state.dtype == torch.bfloat16 and ssm_state.ndim == 4 and ssm_state.is_contiguous()
-                and ssm_state.dtype == torch.float32 and tuple(ssm_state.shape[2:]) == (128, 128)
+                and ssm_state.dtype in _TPC_GDN_STATE_DTYPES and tuple(ssm_state.shape[2:]) == (128, 128)
                 and mixed_qkv.dtype == torch.bfloat16 and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16):
             conv_rows = torch.remainder(store_rows[:, -1], conv_state.shape[0]).to(torch.int32).contiguous()
             num_acc_i32 = num_accepted.reshape(-1).to(torch.int32).contiguous()
@@ -539,7 +546,7 @@ class HPUGatedDeltaNetAttention(QwenGatedDeltaNetAttention):
                     and same_load_store and state_indices is not None
                     and conv_state.ndim == 3 and conv_state.shape[1] >= 3 and conv_state.is_contiguous()
                     and conv_state.dtype == torch.bfloat16 and ssm_state.ndim == 4
-                    and ssm_state.is_contiguous() and ssm_state.dtype == torch.float32
+                    and ssm_state.is_contiguous() and ssm_state.dtype in _TPC_GDN_STATE_DTYPES
                     and tuple(ssm_state.shape[2:]) == (128, 128)
                     and conv_state.shape[0] == ssm_state.shape[0]
                     and mixed_qkv.dtype == torch.bfloat16 and a.dtype == torch.bfloat16

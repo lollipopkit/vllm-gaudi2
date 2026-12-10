@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Glue code for the single-pass Gated DeltaNet decode kernel (gdn_decode_f32_gaudi2, KV-major state).
+// Glue code for the single-pass Gated DeltaNet decode kernel (gdn_decode_f32_gaudi2, f32/f16/bf16 KV-major state).
 #pragma once
 
 #include "gc_interface.h"

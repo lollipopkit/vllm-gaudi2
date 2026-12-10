@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single-pass GDN decode recurrence on the custom Gaudi2 TPC kernel (``tpc/`` in the repo root).
 
-With ``VLLM_HPU_GDN_TPC_DECODE=1`` the f32 SSM state pool is KV-major (``[slots, HV, K, V]``): the kernel's
+With ``VLLM_HPU_GDN_TPC_DECODE=1`` the SSM state pool (f32, f16, or bf16) is KV-major (``[slots, HV, K, V]``): the kernel's
 projections are lane-parallel over the value index. Every other reader/writer of the pool (prefill
 initial/final state, the indexed decode fallback) transposes at its boundary. The kernel library must be on
 ``GC_KERNEL_PATH`` before the process opens the device (``host/vm/serve.sh`` sets it).
@@ -69,8 +69,9 @@ def gdn_tpc_decode_direct(qk: torch.Tensor, value: torch.Tensor, log_decay: torc
         slots = row_offset.reshape(-1).to(torch.int32).contiguous()
     else:
         slots = torch.arange(row_offset, row_offset + value.shape[0], dtype=torch.int32, device=pool.device)
-    return torch.ops.custom_op.gdn_decode(pool, qk, value.float(), torch.exp(log_decay.float()), beta.float(), kq_dot,
-                                          slots, scale)
+    return torch.ops.custom_op.gdn_decode(pool, qk.contiguous(), value.float().contiguous(),
+                                          torch.exp(log_decay.float()).contiguous(), beta.float().contiguous(),
+                                          kq_dot.contiguous(), slots, scale)
 
 
 def gdn_tpc_verify(q: torch.Tensor, k: torch.Tensor, value: torch.Tensor, log_decay: torch.Tensor,
@@ -88,8 +89,9 @@ def gdn_tpc_verify(q: torch.Tensor, k: torch.Tensor, value: torch.Tensor, log_de
     kq = torch.stack((k, q), dim=3)  # [B, T, H, 2, K]
     kq_dot = (k * q).sum(-1)  # [B, T, H]
     rows = torch.cat((load_rows.reshape(-1, 1), store_rows), dim=1).to(torch.int32).contiguous()
-    return torch.ops.custom_op.gdn_verify(pool, kq, value.float(), torch.exp(log_decay.float()), beta.float(),
-                                          kq_dot, rows)
+    return torch.ops.custom_op.gdn_verify(pool, kq.contiguous(), value.float().contiguous(),
+                                          torch.exp(log_decay.float()).contiguous(), beta.float().contiguous(),
+                                          kq_dot.contiguous(), rows)
 
 
 def packed_decode_kv(packed_qkv: torch.Tensor, log_decay: torch.Tensor, beta: torch.Tensor, pool: torch.Tensor,

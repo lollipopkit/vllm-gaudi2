@@ -214,7 +214,11 @@ def maybe_run_gdn_fused_decode_step(
     if (conv_state.ndim != 3 or conv_state.shape[1] < 3 or conv_state.shape[2] != packed_width
             or conv_state.dtype != torch.bfloat16):
         return None
-    if ssm_state.ndim != 4 or tuple(ssm_state.shape[1:]) != (value_heads, 128, 128) or ssm_state.dtype != torch.float32:
+    allowed_ssm_dtypes = ((torch.float32, torch.float16, torch.bfloat16)
+                          if hpu_gdn_tpc.STATE_KV else (torch.float32, ))
+    if (ssm_state.ndim != 4 or tuple(ssm_state.shape[1:]) != (value_heads, 128, 128)
+            or ssm_state.dtype not in allowed_ssm_dtypes
+            or (hpu_gdn_tpc.STATE_KV and not ssm_state.is_contiguous())):
         return None
 
     conv_view = direct_state_rows(conv_state, rows, direct_state_group_count, direct_state_group_offset)

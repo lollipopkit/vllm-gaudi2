@@ -6,6 +6,10 @@
 
 extern unsigned char _binary___gdn_verify_f32_gaudi2_o_start;
 extern unsigned char _binary___gdn_verify_f32_gaudi2_o_end;
+extern unsigned char _binary___gdn_verify_f16_gaudi2_o_start;
+extern unsigned char _binary___gdn_verify_f16_gaudi2_o_end;
+extern unsigned char _binary___gdn_verify_bf16_gaudi2_o_start;
+extern unsigned char _binary___gdn_verify_bf16_gaudi2_o_end;
 
 namespace
 {
@@ -64,7 +68,29 @@ tpc_lib_api::GlueCodeReturn GdnVerifyGaudi2::GetGcDefinitions(tpc_lib_api::Haban
     const uint64_t perKey[] = {key_heads, tokens, batch};
     const uint64_t rows[] = {tokens + 1, batch};
     const auto f32 = tpc_lib_api::DATA_F32;
-    if (!Is(in_defs->inputTensors[POOL], f32, 4, pool) || !Is(in_defs->inputTensors[KQ], f32, 5, kq) ||
+    const auto pool_dt = in_defs->inputTensors[POOL].geometry.dataType;
+    const unsigned char* elf_start = nullptr;
+    const unsigned char* elf_end = nullptr;
+    if (pool_dt == tpc_lib_api::DATA_F32)
+    {
+        elf_start = &_binary___gdn_verify_f32_gaudi2_o_start;
+        elf_end = &_binary___gdn_verify_f32_gaudi2_o_end;
+    }
+    else if (pool_dt == tpc_lib_api::DATA_F16)
+    {
+        elf_start = &_binary___gdn_verify_f16_gaudi2_o_start;
+        elf_end = &_binary___gdn_verify_f16_gaudi2_o_end;
+    }
+    else if (pool_dt == tpc_lib_api::DATA_BF16)
+    {
+        elf_start = &_binary___gdn_verify_bf16_gaudi2_o_start;
+        elf_end = &_binary___gdn_verify_bf16_gaudi2_o_end;
+    }
+    else
+    {
+        return tpc_lib_api::GLUE_INCOMPATIBLE_DATA_TYPE;
+    }
+    if (!Is(in_defs->inputTensors[POOL], pool_dt, 4, pool) || !Is(in_defs->inputTensors[KQ], f32, 5, kq) ||
         !Is(in_defs->inputTensors[VALUE], f32, 4, rows4) || !Is(in_defs->inputTensors[DECAY], f32, 3, perHead) ||
         !Is(in_defs->inputTensors[BETA], f32, 3, perHead) || !Is(in_defs->inputTensors[KQDOT], f32, 3, perKey) ||
         !Is(in_defs->inputTensors[ROWS], tpc_lib_api::DATA_I32, 2, rows) ||
@@ -82,11 +108,11 @@ tpc_lib_api::GlueCodeReturn GdnVerifyGaudi2::GetGcDefinitions(tpc_lib_api::Haban
     MapRows(out_defs->inputTensorAccessPattern[VALUE], tokens);
     MapRows(out_defs->outputTensorAccessPattern[OUT], tokens);
 
-    const unsigned isaSize = &_binary___gdn_verify_f32_gaudi2_o_end - &_binary___gdn_verify_f32_gaudi2_o_start;
+    const unsigned isaSize = elf_end - elf_start;
     const unsigned given = out_defs->kernel.elfSize;
     out_defs->kernel.elfSize = isaSize;
     if (given < isaSize)
         return tpc_lib_api::GLUE_INSUFFICIENT_ELF_BUFFER;
-    memcpy(out_defs->kernel.kernelElf, &_binary___gdn_verify_f32_gaudi2_o_start, isaSize);
+    memcpy(out_defs->kernel.kernelElf, elf_start, isaSize);
     return tpc_lib_api::GLUE_SUCCESS;
 }
