@@ -5903,6 +5903,173 @@ class HpuQwen4ExpMultiTokenPredictor(nn.Module):
         return sample_hidden, multi_hidden
 
 
+def build_qwen4_draft_vocab_ids(
+    vocab_size: int,
+    target_size: int,
+    special_ids: Iterable[int] = (),
+    vocab_file: str | None = None,
+) -> list[int]:
+    """Build a sorted, 128-aligned shortlist of token IDs for truncated MTP drafting.
+
+    Always preserves single-byte tokens (0..255) and special/added tokens so chat
+    boundaries, thinking tags, and byte fallbacks remain draftable. For Qwen4's
+    248,320-token vocabulary (where [0..95500) is BPE-ranked ASCII/code and
+    [95500..147456) is BPE-ranked CJK), allocates a bilingual EN/code + CJK split
+    unless an explicit calibrated ``vocab_file`` is supplied.
+    """
+    special_list = [
+        int(sid) for sid in special_ids
+        if not isinstance(sid, bool) and 0 <= int(sid) < vocab_size
+    ]
+    must_have: set[int] = set(range(min(256, vocab_size)))
+    must_have.update(special_list)
+    if vocab_size == 248320 and not special_list:
+        must_have.update(range(248044, 248077))
+
+    file_ids: list[int] | None = None
+    if vocab_file:
+        import json
+        try:
+            with open(vocab_file, encoding="utf-8") as f:
+                raw_text = f.read().strip()
+        except OSError as exc:
+            raise ValueError(
+                f"Failed to read VLLM_HPU_QWEN4_MTP_DRAFT_VOCAB_FILE={vocab_file!r}: {exc}"
+            ) from exc
+        if not raw_text:
+            raise ValueError(
+                f"VLLM_HPU_QWEN4_MTP_DRAFT_VOCAB_FILE={vocab_file!r} is empty"
+            )
+        if raw_text.startswith("{") or raw_text.startswith("["):
+            try:
+                parsed = json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Invalid JSON in VLLM_HPU_QWEN4_MTP_DRAFT_VOCAB_FILE={vocab_file!r}: {exc}"
+                ) from exc
+            if isinstance(parsed, dict):
+                if "token_ids" not in parsed or not isinstance(parsed["token_ids"], list):
+                    raise ValueError(
+                        f"VLLM_HPU_QWEN4_MTP_DRAFT_VOCAB_FILE={vocab_file!r} dict must contain a 'token_ids' list"
+                    )
+                raw_ids = parsed["token_ids"]
+            elif isinstance(parsed, list):
+                raw_ids = parsed
+            else:
+                raise ValueError(
+                    f"VLLM_HPU_QWEN4_MTP_DRAFT_VOCAB_FILE={vocab_file!r} must be a JSON list or dict"
+                )
+        else:
+            raw_ids = raw_text.split()
+        file_ids = []
+        for entry in raw_ids:
+            if isinstance(entry, bool):
+                raise ValueError(
+                    f"Boolean token id {entry!r} in VLLM_HPU_QWEN4_MTP_DRAFT_VOCAB_FILE={vocab_file!r}"
+                )
+            try:
+                itid = int(entry)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Invalid token id {entry!r} in VLLM_HPU_QWEN4_MTP_DRAFT_VOCAB_FILE={vocab_file!r}"
+                ) from exc
+            if 0 <= itid < vocab_size:
+                file_ids.append(itid)
+        if not file_ids:
+            raise ValueError(
+                f"VLLM_HPU_QWEN4_MTP_DRAFT_VOCAB_FILE={vocab_file!r} contained no valid token IDs in [0, {vocab_size})"
+            )
+        if target_size <= 0:
+            inferred = len(must_have | set(file_ids))
+            target_size = ((inferred + 127) // 128) * 128
+
+    if target_size <= 0 or target_size >= vocab_size:
+        return list(range(vocab_size))
+    min_aligned = ((len(must_have) + 127) // 128) * 128
+    aligned = max(256, min_aligned, (target_size // 128) * 128)
+    if aligned >= vocab_size:
+        return list(range(vocab_size))
+
+    chosen: set[int] = set(must_have)
+    if file_ids is not None:
+        for itid in file_ids:
+            if len(chosen) >= aligned:
+                break
+            chosen.add(itid)
+    elif vocab_size == 248320:
+        # Bilingual BPE allocation: cover ASCII/EN/code ([0..95500)) + top CJK ([95500..147456)).
+        # At >=128K this keeps 100% of [0..95500) plus >35K CJK tokens.
+        cjk_start = 95500
+        cjk_end = 147456
+        en_target = min(cjk_start, max(256, int(aligned * 0.75)))
+        for tid in range(256, en_target):
+            if len(chosen) >= aligned:
+                break
+            chosen.add(tid)
+        cjk_budget = max(0, aligned - len(chosen))
+        for tid in range(cjk_start, min(cjk_end, cjk_start + cjk_budget)):
+            if len(chosen) >= aligned:
+                break
+            chosen.add(tid)
+        for tid in range(en_target, cjk_start):
+            if len(chosen) >= aligned:
+                break
+            chosen.add(tid)
+    # Deterministic BPE prefix fallback for remaining slots / other vocab sizes.
+    for tid in range(vocab_size):
+        if len(chosen) >= aligned:
+            break
+        chosen.add(tid)
+    return sorted(chosen)
+
+
+class _HPUTruncatedDraftLMHead(nn.Module):
+    """Compact row-subset LM head for MTP drafting with direct token-ID remapping."""
+
+    def __init__(
+        self,
+        weight: torch.Tensor,
+        token_id_map: torch.Tensor,
+        weight_scale_inv: torch.Tensor | None = None,
+        bias: torch.Tensor | None = None,
+    ) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(weight.contiguous(), requires_grad=False)
+        self.register_buffer("token_id_map", token_id_map.to(torch.int32).contiguous())
+        if weight_scale_inv is not None:
+            self.weight_scale_inv: nn.Parameter | None = nn.Parameter(
+                weight_scale_inv.contiguous(), requires_grad=False
+            )
+        else:
+            self.weight_scale_inv = None
+        if bias is not None:
+            self.bias: nn.Parameter | None = nn.Parameter(bias.contiguous(), requires_grad=False)
+        else:
+            self.bias = None
+        self.is_fp8 = self.weight.dtype == torch.float8_e4m3fn and self.weight_scale_inv is not None
+        if self.is_fp8:
+            import vllm_gaudi.extension.ops as hpu_ops
+            self._hpu_ops: Any = hpu_ops
+        else:
+            self._hpu_ops = None
+
+    def forward_argmax(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        x2d = hidden_states.reshape(-1, hidden_states.shape[-1])
+        if x2d.shape[0] == 0:
+            return x2d.new_empty((0, ), dtype=torch.int32)
+        if self.is_fp8:
+            logits = self._hpu_ops.apply_fp8_linear_hpu(
+                x2d,
+                self.weight,
+                self.weight_scale_inv,
+                bias=self.bias,
+            )
+        else:
+            logits = torch.nn.functional.linear(x2d, self.weight, self.bias)
+        local_ids = logits.argmax(dim=-1).to(torch.int32)
+        return self.token_id_map.index_select(0, local_ids)
+
+
 class HpuQwen4ExpMTP(nn.Module):
     """HPU Qwen4Exp MTP draft model for native 1-layer speculative decoding."""
 
@@ -5970,6 +6137,160 @@ class HpuQwen4ExpMTP(nn.Module):
             and self.model.num_mtp_layers == 1
             and isinstance(self.model.layers[0].self_attn, HpuQwen4ExpQSAAttention)
         )
+        raw_draft_vocab = os.environ.get("VLLM_HPU_QWEN4_MTP_DRAFT_VOCAB_SIZE", "0").strip()
+        try:
+            self._draft_vocab_size: int = max(0, int(raw_draft_vocab))
+        except ValueError:
+            self._draft_vocab_size = 0
+        self._draft_vocab_file: str | None = (
+            os.environ.get("VLLM_HPU_QWEN4_MTP_DRAFT_VOCAB_FILE", "").strip() or None
+        )
+        self._draft_lm_head: _HPUTruncatedDraftLMHead | None = None
+
+    def _collect_special_token_ids(self) -> list[int]:
+        ids: set[int] = set()
+        for attr in ("eos_token_id", "bos_token_id", "pad_token_id"):
+            val = getattr(self.config, attr, None)
+            if isinstance(val, int) and not isinstance(val, bool):
+                ids.add(val)
+            elif isinstance(val, (list, tuple, set)):
+                for item in val:
+                    if isinstance(item, int) and not isinstance(item, bool):
+                        ids.add(item)
+        vllm_cfg = getattr(self, "vllm_config", None)
+        model_cfg = getattr(vllm_cfg, "model_config", None) if vllm_cfg is not None else None
+        if model_cfg is not None:
+            try:
+                from vllm.tokenizers import cached_tokenizer_from_config
+                tok = cached_tokenizer_from_config(model_cfg)
+                added = getattr(tok, "added_tokens_decoder", None)
+                if isinstance(added, dict):
+                    ids.update(int(k) for k in added.keys())
+                all_spec = getattr(tok, "all_special_ids", None)
+                if isinstance(all_spec, (list, tuple, set)):
+                    ids.update(int(x) for x in all_spec if isinstance(x, int) and not isinstance(x, bool))
+            except Exception:
+                pass
+        return sorted(ids)
+
+    def setup_truncated_draft_lm_head(
+        self,
+        source_lm_head: nn.Module | None = None,
+        special_ids: Iterable[int] = (),
+    ) -> bool:
+        """Slice a compact row-subset LM head from ``source_lm_head`` for MTP drafting."""
+        self._draft_lm_head = None
+        if self._draft_vocab_size <= 0 and self._draft_vocab_file is None:
+            return False
+        head = source_lm_head if source_lm_head is not None else self.lm_head
+        if head is None or not hasattr(head, "weight"):
+            return False
+
+        # Only slice when the full unsharded vocabulary lives on this rank (TP=1).
+        tp_size = int(getattr(head, "tp_size", 1) or 1)
+        if tp_size == 1:
+            try:
+                from vllm.distributed import get_tensor_model_parallel_world_size
+                tp_size = int(get_tensor_model_parallel_world_size())
+            except Exception:
+                tp_size = 1
+        if tp_size != 1:
+            logger.warning(
+                "HpuQwen4ExpMTP: skipping truncated draft vocab under TP=%d",
+                tp_size,
+            )
+            return False
+
+        weight = head.weight.data
+        vocab_size = int(self.config.vocab_size)
+        if weight.ndim != 2 or int(weight.shape[0]) < vocab_size:
+            logger.warning(
+                "HpuQwen4ExpMTP: skipping truncated draft vocab (weight rows=%s < vocab_size=%d)",
+                tuple(weight.shape),
+                vocab_size,
+            )
+            return False
+        num_rows = int(weight.shape[0])
+
+        qmethod = getattr(head, "quant_method", None)
+        qmethod_name = type(qmethod).__name__ if qmethod is not None else None
+        if qmethod_name not in (None, "UnquantizedEmbeddingMethod", "HPUFp8LMHeadMethod"):
+            logger.warning(
+                "HpuQwen4ExpMTP: skipping truncated draft vocab for unsupported quant_method=%s",
+                qmethod_name,
+            )
+            return False
+
+        scale_param = getattr(head, "weight_scale_inv", None)
+        has_valid_fp8_scale = (
+            scale_param is not None
+            and scale_param.ndim == 1
+            and int(scale_param.shape[0]) == num_rows
+        )
+        if weight.dtype == torch.float8_e4m3fn:
+            if not has_valid_fp8_scale:
+                logger.warning(
+                    "HpuQwen4ExpMTP: skipping truncated draft vocab (FP8 weight without 1-D per-row weight_scale_inv)"
+                )
+                return False
+        elif weight.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+            logger.warning(
+                "HpuQwen4ExpMTP: skipping truncated draft vocab for unsupported weight dtype=%s",
+                weight.dtype,
+            )
+            return False
+
+        spec_list = list(special_ids)
+        if not spec_list:
+            spec_list = self._collect_special_token_ids()
+        ids = build_qwen4_draft_vocab_ids(
+            vocab_size=vocab_size,
+            target_size=self._draft_vocab_size,
+            special_ids=spec_list,
+            vocab_file=self._draft_vocab_file,
+        )
+        if len(ids) >= vocab_size:
+            return False
+        device = weight.device
+        ids_i32 = torch.tensor(ids, dtype=torch.int32, device=device)
+        sel_idx = ids_i32 if device.type == "hpu" else ids_i32.to(torch.int64)
+        sub_w = weight.index_select(0, sel_idx).contiguous()
+        sub_scale = (
+            scale_param.data.index_select(0, sel_idx).contiguous()
+            if weight.dtype == torch.float8_e4m3fn and has_valid_fp8_scale
+            else None
+        )
+        bias_param = getattr(head, "bias", None)
+        sub_bias = (
+            bias_param.data.index_select(0, sel_idx).contiguous()
+            if bias_param is not None and bias_param.ndim == 1 and int(bias_param.shape[0]) == num_rows
+            else None
+        )
+        self._draft_lm_head = _HPUTruncatedDraftLMHead(
+            weight=sub_w,
+            token_id_map=ids_i32,
+            weight_scale_inv=sub_scale,
+            bias=sub_bias,
+        )
+        if device.type == "hpu":
+            try:
+                import habana_frameworks.torch.core as htcore
+                htcore.mark_step()
+            except ImportError:
+                pass
+        logger.info(
+            "HpuQwen4ExpMTP: enabled truncated draft lm_head (%d -> %d rows, %.1f MiB, fp8=%s)",
+            vocab_size,
+            len(ids),
+            sub_w.numel() * sub_w.element_size() / (1024 * 1024),
+            self._draft_lm_head.is_fp8,
+        )
+        return True
+
+    def _draft_argmax(self, selected: torch.Tensor) -> torch.Tensor:
+        if self._draft_lm_head is not None:
+            return self._draft_lm_head.forward_argmax(selected)
+        return self.logits_processor(self.lm_head, selected).argmax(dim=-1).to(torch.int32)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -5985,8 +6306,7 @@ class HpuQwen4ExpMTP(nn.Module):
             flat_input_ids, positions, hidden_flat
         )
         selected = sample_hidden.index_select(0, last_token_indices)
-        logits = self.logits_processor(self.lm_head, selected)
-        return logits.argmax(dim=-1).to(torch.int32)
+        return self._draft_argmax(selected)
 
     def _forward_decode_and_next_impl(
         self,
@@ -5999,7 +6319,7 @@ class HpuQwen4ExpMTP(nn.Module):
             flat_input_ids, positions, hidden_flat
         )
         selected_sample = sample_hidden.index_select(0, last_token_indices)
-        draft_token_ids = self.logits_processor(self.lm_head, selected_sample).argmax(dim=-1).to(torch.int32)
+        draft_token_ids = self._draft_argmax(selected_sample)
         next_hidden = multi_hidden.index_select(0, last_token_indices)
         pos_1d = (
             positions[0]
@@ -6020,7 +6340,7 @@ class HpuQwen4ExpMTP(nn.Module):
             flat_input_ids, positions, hidden_flat, return_qsa_indexer_state=True
         )
         selected_sample = sample_hidden.index_select(0, last_token_indices)
-        draft_token_ids = self.logits_processor(self.lm_head, selected_sample).argmax(dim=-1).to(torch.int32)
+        draft_token_ids = self._draft_argmax(selected_sample)
         next_hidden = multi_hidden.index_select(0, last_token_indices)
         pos_1d = (
             positions[0]
@@ -6049,7 +6369,7 @@ class HpuQwen4ExpMTP(nn.Module):
             return_qsa_indexer_state=True,
         )
         selected_sample = sample_hidden.index_select(0, last_token_indices)
-        draft_token_ids = self.logits_processor(self.lm_head, selected_sample).argmax(dim=-1).to(torch.int32)
+        draft_token_ids = self._draft_argmax(selected_sample)
         next_hidden = multi_hidden.index_select(0, last_token_indices)
         pos_1d = (
             positions[0]
@@ -6077,8 +6397,7 @@ class HpuQwen4ExpMTP(nn.Module):
             reuse_qsa_indexer_state=(reused_best_idx, reused_visible),
         )
         selected = sample_hidden.index_select(0, last_token_indices)
-        logits = self.logits_processor(self.lm_head, selected)
-        return logits.argmax(dim=-1).to(torch.int32)
+        return self._draft_argmax(selected)
 
     def forward(
         self,
@@ -6227,8 +6546,7 @@ class HpuQwen4ExpMTP(nn.Module):
         last_token_indices: torch.Tensor,
     ) -> torch.Tensor:
         sample_hidden = hidden_states.index_select(0, last_token_indices)
-        logits = self.logits_processor(self.lm_head, sample_hidden)
-        return logits.argmax(dim=-1).to(torch.int32)
+        return self._draft_argmax(sample_hidden)
 
     def select_and_argmax(
         self,

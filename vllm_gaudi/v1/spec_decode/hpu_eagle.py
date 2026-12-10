@@ -145,72 +145,76 @@ class HpuEagleProposer(EagleProposer):
             and (getattr(self.model, "shares_target_embed_and_lm_head", False)
                  or type(self.model).__name__ == "HpuQwen4ExpMTP")
         )
-        if not wants_mtp_share:
-            return
+        if wants_mtp_share:
+            target_lm = (target_model.get_language_model()
+                         if hasattr(target_model, "get_language_model")
+                         else getattr(target_model, "language_model", target_model))
+            target_inner = getattr(target_lm, "model", None)
+            draft_inner = getattr(self.model, "model", None)
+            freed_duplicate = False
 
-        target_lm = (target_model.get_language_model()
-                     if hasattr(target_model, "get_language_model")
-                     else getattr(target_model, "language_model", target_model))
-        target_inner = getattr(target_lm, "model", None)
-        draft_inner = getattr(self.model, "model", None)
-        freed_duplicate = False
+            if target_inner is not None and draft_inner is not None:
+                target_embed = getattr(target_inner, "embed_tokens", None)
+                draft_embed = getattr(draft_inner, "embed_tokens", None)
+                if target_embed is not None and draft_embed is not target_embed:
+                    can_share_embed = draft_embed is None
+                    if not can_share_embed:
+                        tw = getattr(target_embed, "weight", None)
+                        dw = getattr(draft_embed, "weight", None)
+                        can_share_embed = (
+                            isinstance(tw, torch.Tensor) and isinstance(dw, torch.Tensor)
+                            and tw.shape == dw.shape
+                            and type(getattr(target_embed, "quant_method", None))
+                            is type(getattr(draft_embed, "quant_method", None))
+                        )
+                    if can_share_embed:
+                        if hasattr(draft_inner, "embed_tokens"):
+                            del draft_inner.embed_tokens
+                        draft_inner.embed_tokens = target_embed
+                        if draft_embed is not None:
+                            del draft_embed
+                            freed_duplicate = True
+                        logger.info("Shared target model embed_tokens with %s.", type(self.model).__name__)
 
-        if target_inner is not None and draft_inner is not None:
-            target_embed = getattr(target_inner, "embed_tokens", None)
-            draft_embed = getattr(draft_inner, "embed_tokens", None)
-            if target_embed is not None and draft_embed is not target_embed:
-                can_share_embed = draft_embed is None
-                if not can_share_embed:
-                    tw = getattr(target_embed, "weight", None)
-                    dw = getattr(draft_embed, "weight", None)
-                    can_share_embed = (
+            target_lm_head = getattr(target_lm, "lm_head", None)
+            draft_lm_head = getattr(self.model, "lm_head", None)
+            if target_lm_head is not None and draft_lm_head is not target_lm_head:
+                can_share_head = draft_lm_head is None
+                if not can_share_head:
+                    tw = getattr(target_lm_head, "weight", None)
+                    dw = getattr(draft_lm_head, "weight", None)
+                    can_share_head = (
                         isinstance(tw, torch.Tensor) and isinstance(dw, torch.Tensor)
                         and tw.shape == dw.shape
-                        and type(getattr(target_embed, "quant_method", None))
-                        is type(getattr(draft_embed, "quant_method", None))
+                        and type(getattr(target_lm_head, "quant_method", None))
+                        is type(getattr(draft_lm_head, "quant_method", None))
                     )
-                if can_share_embed:
-                    if hasattr(draft_inner, "embed_tokens"):
-                        del draft_inner.embed_tokens
-                    draft_inner.embed_tokens = target_embed
-                    if draft_embed is not None:
-                        del draft_embed
+                if can_share_head:
+                    if hasattr(self.model, "lm_head"):
+                        del self.model.lm_head
+                    self.model.lm_head = target_lm_head
+                    if draft_lm_head is not None:
+                        del draft_lm_head
                         freed_duplicate = True
-                    logger.info("Shared target model embed_tokens with %s.", type(self.model).__name__)
+                    logger.info("Shared target model lm_head with %s.", type(self.model).__name__)
 
-        target_lm_head = getattr(target_lm, "lm_head", None)
-        draft_lm_head = getattr(self.model, "lm_head", None)
-        if target_lm_head is not None and draft_lm_head is not target_lm_head:
-            can_share_head = draft_lm_head is None
-            if not can_share_head:
-                tw = getattr(target_lm_head, "weight", None)
-                dw = getattr(draft_lm_head, "weight", None)
-                can_share_head = (
-                    isinstance(tw, torch.Tensor) and isinstance(dw, torch.Tensor)
-                    and tw.shape == dw.shape
-                    and type(getattr(target_lm_head, "quant_method", None))
-                    is type(getattr(draft_lm_head, "quant_method", None))
-                )
-            if can_share_head:
-                if hasattr(self.model, "lm_head"):
-                    del self.model.lm_head
-                self.model.lm_head = target_lm_head
-                if draft_lm_head is not None:
-                    del draft_lm_head
-                    freed_duplicate = True
-                logger.info("Shared target model lm_head with %s.", type(self.model).__name__)
+            if getattr(self.model, "shares_target_embed_and_lm_head", False):
+                if getattr(draft_inner, "embed_tokens", None) is None or getattr(self.model, "lm_head", None) is None:
+                    raise RuntimeError(
+                        f"{type(self.model).__name__} expected shared embed_tokens/lm_head from target model "
+                        f"{type(target_model).__name__}, but one or both remained None."
+                    )
 
-        if getattr(self.model, "shares_target_embed_and_lm_head", False):
-            if getattr(draft_inner, "embed_tokens", None) is None or getattr(self.model, "lm_head", None) is None:
-                raise RuntimeError(
-                    f"{type(self.model).__name__} expected shared embed_tokens/lm_head from target model "
-                    f"{type(target_model).__name__}, but one or both remained None."
-                )
+            if freed_duplicate:
+                gc.collect()
+                if hasattr(torch, "hpu") and hasattr(torch.hpu, "empty_cache"):
+                    torch.hpu.empty_cache()
 
-        if freed_duplicate:
-            gc.collect()
-            if hasattr(torch, "hpu") and hasattr(torch.hpu, "empty_cache"):
-                torch.hpu.empty_cache()
+        # Build truncated draft lm_head AFTER _quantize_lm_heads and duplicate
+        # HBM reclaim so both shared and dedicated FP8/BF16 heads slice cleanly.
+        setup_trunc = getattr(self.model, "setup_truncated_draft_lm_head", None)
+        if callable(setup_trunc):
+            setup_trunc(getattr(self.model, "lm_head", None))
 
     def propose(
         self,
