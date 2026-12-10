@@ -2233,13 +2233,20 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
         v: torch.Tensor,
         gate: torch.Tensor,
         md: HpuQwen4ExpForwardMetadata,
-    ) -> torch.Tensor:
-        """Zero-graph-break inline compiled sparse QSA decode (>2048..262K ctx).
+        reuse_indexer_state: tuple[torch.Tensor, torch.Tensor] | None = None,
+        return_indexer_state: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Zero-graph-break inline compiled sparse QSA decode (>2048..1M ctx).
 
         Uses pure int32 index arithmetic (zero int32/int64 torch.where or
         masked_fill, zero 2-D int64 gather, zero host syncs, all ranks <= 4D)
         so the entire decode step compiles cleanly inside 6-layer decode groups
         and single-graph MTP drafter graphs on HPU.
+
+        When ``reuse_indexer_state`` is provided (MTP draft steps 1..k-1), skips
+        indexer query projection, Q norm/RoPE, full-context BMM scoring, and
+        top-k selection; maintains key-only paged indexer cache updates and
+        patches any newly completed 4-token group boundary in pure int32.
         """
         num_tokens = hidden_states.shape[0]
         device = hidden_states.device
@@ -2254,18 +2261,29 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
         positions_1d = hpu_qsa_positions_1d(rope_positions, num_tokens=num_tokens)
         pos_i32 = positions_1d[:num_tokens].to(torch.int32)
 
-        # 2. Indexer Q/K projection, Q norm + RoPE.
+        # 2. Indexer Q/K projection (key-only when reusing indexer selection).
         nh = self.indexer.index_n_heads
         hd = self.indexer.index_head_dim
-        projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
-        q_idx, raw_keys = projected_qk.split(
-            [nh * hd, self.indexer.index_kv_heads * hd],
-            dim=-1,
-        )
-        q_idx = q_idx.reshape(num_tokens, nh, hd)
-        raw_k = raw_keys.reshape(num_tokens, self.indexer.index_kv_heads, hd)[:, 0, :]
-        q_idx = self.indexer.q_layernorm(q_idx.reshape(-1, hd)).reshape(num_tokens, nh, hd)
-        q_idx = hpu_apply_qsa_rope(self.rotary_emb, positions_1d[:num_tokens], q_idx)
+        if reuse_indexer_state is not None:
+            k_w = getattr(self.indexer, "_index_k_weight", None)
+            if k_w is not None and hidden_states.dtype == k_w.dtype:
+                raw_k = torch.nn.functional.linear(hidden_states, k_w)
+            else:
+                projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
+                raw_k = projected_qk[:, nh * hd:].reshape(
+                    num_tokens, self.indexer.index_kv_heads, hd
+                )[:, 0, :]
+            q_idx = None
+        else:
+            projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
+            q_idx, raw_keys = projected_qk.split(
+                [nh * hd, self.indexer.index_kv_heads * hd],
+                dim=-1,
+            )
+            q_idx = q_idx.reshape(num_tokens, nh, hd)
+            raw_k = raw_keys.reshape(num_tokens, self.indexer.index_kv_heads, hd)[:, 0, :]
+            q_idx = self.indexer.q_layernorm(q_idx.reshape(-1, hd)).reshape(num_tokens, nh, hd)
+            q_idx = hpu_apply_qsa_rope(self.rotary_emb, positions_1d[:num_tokens], q_idx)
 
         # 3. Sync-free paged indexer ring + compressed cache update.
         self._update_paged_indexer_decode(raw_k, positions_1d, md, raw_md, num_tokens)
@@ -2320,54 +2338,81 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
         ).clamp_min(0)
         visible_i32 = token_mask.to(torch.int32) * vis_raw
 
-        # 5. Single-shot whole-context MME BMM scoring (static 2-chunk fallback only if B * max_vis_blocks > 16384).
+        # 5. Single-shot whole-context MME BMM scoring, or reuse step-0 top-k selection.
         k = self.indexer.block_topk
-        gpb = self.indexer.groups_per_block
-        total_blocks = self.indexer.total_blocks
-        max_vis_blocks = min(int(md.qsa_max_blocks), max_cols)
-        max_vis_groups = max_vis_blocks * gpb
-        cc = self.indexer.compressed_cache  # [total_blocks, gpb, hd] BF16
-        q_bf16 = q_idx.to(cc.dtype).view(B, toks_per_req * nh, hd)
+        if reuse_indexer_state is not None:
+            reused_best_idx, prev_visible_i32 = reuse_indexer_state
+            reused_best_idx = reused_best_idx.to(torch.int32)
+            prev_visible_i32 = prev_visible_i32.to(torch.int32)
+            # Prepend newly completed 4-token group(s) (dropping lowest-scoring tail
+            # slot(s)) in pure int32 so recent draft tokens are never dropped when
+            # tail_count wraps back to 0, while avoiding 0-width slices for any k >= 1.
+            # For short sequences in a mixed-length batch (visible_i32 <= k), select
+            # [0..k-1] exactly; clamp against visible_i32 - 1 as defense-in-depth.
+            patched_idx_i32 = reused_best_idx
+            if k >= 2:
+                d2 = ((visible_i32 > (prev_visible_i32 + 1)) & (visible_i32 > 1)).to(torch.int32).unsqueeze(1)
+                g2 = (visible_i32 - 2).clamp_min(0).unsqueeze(1)
+                shifted_2 = torch.cat((g2, patched_idx_i32[:, :-1]), dim=1)
+                patched_idx_i32 = d2 * shifted_2 + (1 - d2) * patched_idx_i32
+            d1 = ((visible_i32 > prev_visible_i32) & (visible_i32 > 0)).to(torch.int32).unsqueeze(1)
+            g1 = (visible_i32 - 1).clamp_min(0).unsqueeze(1)
+            shifted_1 = torch.cat((g1, patched_idx_i32[:, :-1]), dim=1) if k >= 2 else g1
+            patched_idx_i32 = d1 * shifted_1 + (1 - d1) * patched_idx_i32
 
-        if B * max_vis_blocks <= 16384:
-            blk_ids = bt[:, :max_vis_blocks].to(torch.int32).clamp(0, total_blocks - 1).reshape(-1).to(torch.int64)
-            keys_b = cc.index_select(0, blk_ids).view(B, max_vis_groups, hd)
-            scores_b = torch.bmm(q_bf16, keys_b.transpose(1, 2)).float().view(num_tokens, nh, max_vis_groups)
-            scores = torch.relu(scores_b).sum(dim=1)  # [num_tokens, max_vis_groups]
-            col_i32 = torch.arange(max_vis_groups, device=device, dtype=torch.int32)
-            scores = scores.masked_fill(col_i32.unsqueeze(0) >= visible_i32.unsqueeze(1), float("-inf"))
-            best_idx_i32 = torch.topk(scores, k=k, dim=1).indices.to(torch.int32)
+            use_all_i32 = (visible_i32 <= k).to(torch.int32).unsqueeze(1)
+            all_idx_i32 = torch.arange(k, device=device, dtype=torch.int32).unsqueeze(0)
+            best_idx_i32 = use_all_i32 * all_idx_i32 + (1 - use_all_i32) * patched_idx_i32
+            max_valid_grp = (visible_i32 - 1).clamp_min(0).unsqueeze(1)
+            best_idx_i32 = torch.minimum(best_idx_i32, max_valid_grp)
         else:
-            min_sparse_blocks = (k + gpb - 1) // gpb
-            blk_chunk = max(min_sparse_blocks, 16384 // B)
-            row_base_i32 = torch.arange(num_tokens, device=device, dtype=torch.int32).unsqueeze(1)
-            best_val_t: torch.Tensor | None = None
-            best_idx_t: torch.Tensor | None = None
-            for b0 in range(0, max_vis_blocks, blk_chunk):
-                b1 = min(b0 + blk_chunk, max_vis_blocks)
-                cb = b1 - b0
-                cg = cb * gpb
-                blk_ids = bt[:, b0:b1].to(torch.int32).clamp(0, total_blocks - 1).reshape(-1).to(torch.int64)
-                keys_b = cc.index_select(0, blk_ids).view(B, cg, hd)
-                scores_b = torch.bmm(q_bf16, keys_b.transpose(1, 2)).float().view(num_tokens, nh, cg)
-                scores = torch.relu(scores_b).sum(dim=1)
-                col_i32 = torch.arange(b0 * gpb, b1 * gpb, device=device, dtype=torch.int32)
+            assert q_idx is not None
+            gpb = self.indexer.groups_per_block
+            total_blocks = self.indexer.total_blocks
+            max_vis_blocks = min(int(md.qsa_max_blocks), max_cols)
+            max_vis_groups = max_vis_blocks * gpb
+            cc = self.indexer.compressed_cache  # [total_blocks, gpb, hd] BF16
+            q_bf16 = q_idx.to(cc.dtype).view(B, toks_per_req * nh, hd)
+
+            if B * max_vis_blocks <= 16384:
+                blk_ids = bt[:, :max_vis_blocks].to(torch.int32).clamp(0, total_blocks - 1).reshape(-1).to(torch.int64)
+                keys_b = cc.index_select(0, blk_ids).view(B, max_vis_groups, hd)
+                scores_b = torch.bmm(q_bf16, keys_b.transpose(1, 2)).float().view(num_tokens, nh, max_vis_groups)
+                scores = torch.relu(scores_b).sum(dim=1)  # [num_tokens, max_vis_groups]
+                col_i32 = torch.arange(max_vis_groups, device=device, dtype=torch.int32)
                 scores = scores.masked_fill(col_i32.unsqueeze(0) >= visible_i32.unsqueeze(1), float("-inf"))
-                if best_val_t is None:
-                    top = torch.topk(scores, k=k, dim=1)
-                    best_val_t = top.values
-                    best_idx_t = top.indices.to(torch.int32)
-                else:
-                    assert best_idx_t is not None
-                    merged_val = torch.cat((best_val_t, scores), dim=1)
-                    merged_idx = torch.cat((best_idx_t, col_i32.unsqueeze(0).expand(num_tokens, cg)), dim=1)
-                    top = torch.topk(merged_val, k=k, dim=1)
-                    best_val_t = top.values
-                    merged_w = k + cg
-                    flat_top = (row_base_i32 * merged_w + top.indices.to(torch.int32)).reshape(-1).to(torch.int64)
-                    best_idx_t = merged_idx.reshape(-1).index_select(0, flat_top).view(num_tokens, k)
-            assert best_idx_t is not None
-            best_idx_i32 = best_idx_t
+                best_idx_i32 = torch.topk(scores, k=k, dim=1).indices.to(torch.int32)
+            else:
+                min_sparse_blocks = (k + gpb - 1) // gpb
+                blk_chunk = max(min_sparse_blocks, 16384 // B)
+                row_base_i32 = torch.arange(num_tokens, device=device, dtype=torch.int32).unsqueeze(1)
+                best_val_t: torch.Tensor | None = None
+                best_idx_t: torch.Tensor | None = None
+                for b0 in range(0, max_vis_blocks, blk_chunk):
+                    b1 = min(b0 + blk_chunk, max_vis_blocks)
+                    cb = b1 - b0
+                    cg = cb * gpb
+                    blk_ids = bt[:, b0:b1].to(torch.int32).clamp(0, total_blocks - 1).reshape(-1).to(torch.int64)
+                    keys_b = cc.index_select(0, blk_ids).view(B, cg, hd)
+                    scores_b = torch.bmm(q_bf16, keys_b.transpose(1, 2)).float().view(num_tokens, nh, cg)
+                    scores = torch.relu(scores_b).sum(dim=1)
+                    col_i32 = torch.arange(b0 * gpb, b1 * gpb, device=device, dtype=torch.int32)
+                    scores = scores.masked_fill(col_i32.unsqueeze(0) >= visible_i32.unsqueeze(1), float("-inf"))
+                    if best_val_t is None:
+                        top = torch.topk(scores, k=k, dim=1)
+                        best_val_t = top.values
+                        best_idx_t = top.indices.to(torch.int32)
+                    else:
+                        assert best_idx_t is not None
+                        merged_val = torch.cat((best_val_t, scores), dim=1)
+                        merged_idx = torch.cat((best_idx_t, col_i32.unsqueeze(0).expand(num_tokens, cg)), dim=1)
+                        top = torch.topk(merged_val, k=k, dim=1)
+                        best_val_t = top.values
+                        merged_w = k + cg
+                        flat_top = (row_base_i32 * merged_w + top.indices.to(torch.int32)).reshape(-1).to(torch.int64)
+                        best_idx_t = merged_idx.reshape(-1).index_select(0, flat_top).view(num_tokens, k)
+                assert best_idx_t is not None
+                best_idx_i32 = best_idx_t
 
         # 6. Pure-int32 plan expansion.
         sel_width = self.indexer.output_width
@@ -2466,6 +2511,8 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
                 )
             attn_out = torch.cat(chunks, dim=0)
         output, _ = self.o_proj(attn_out.reshape(num_tokens, -1))
+        if return_indexer_state:
+            return output, best_idx_i32, visible_i32
         return output
 
     @torch.compiler.disable
@@ -2584,7 +2631,9 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
         hidden_states: torch.Tensor,
         prequant_f8: torch.Tensor | None = None,
         prequant_scale: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        reuse_indexer_state: tuple[torch.Tensor, torch.Tensor] | None = None,
+        return_indexer_state: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         num_tokens = hidden_states.shape[0]
         if prequant_f8 is not None and prequant_scale is not None:
             qkv_in: torch.Tensor | QuantizedActivation = QuantizedActivation(
@@ -2641,12 +2690,15 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
         md = _get_hpu_metadata(num_tokens)
         if md is None:
             # Profiling / dummy runs: zero output, no cache writes.
-            return torch.zeros(
+            zero_out = torch.zeros(
                 num_tokens,
                 self.hidden_size,
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
+            if return_indexer_state:
+                return zero_out, None, None
+            return zero_out
 
         # Fast static-shape decode path: when every active request has <=
         # indexer_budget (2048) tokens, QSA selects 100% of tokens, so HPU
@@ -2714,6 +2766,8 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
             attn_out = (attn_out.reshape(num_tokens, -1).float() *
                         torch.sigmoid(gate.reshape(num_tokens, -1).float())).to(query.dtype)
             output, _ = self.o_proj(attn_out)
+            if return_indexer_state:
+                return output, None, None
             return output
 
         bt = md.qsa_block_table_dev
@@ -2733,10 +2787,23 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
             and raw_md.slot_mapping.numel() >= num_tokens
         )
         if can_sparse_decode:
-            return self._forward_sparse_decode(hidden_states, rope_positions, query, key, v, gate, md)
+            return self._forward_sparse_decode(
+                hidden_states,
+                rope_positions,
+                query,
+                key,
+                v,
+                gate,
+                md,
+                reuse_indexer_state=reuse_indexer_state,
+                return_indexer_state=return_indexer_state,
+            )
 
         positions_1d = hpu_qsa_positions_1d(rope_positions, num_tokens=num_tokens)
-        return self._forward_sparse_or_prefill(hidden_states, positions_1d, query, key, v, gate, md)
+        output = self._forward_sparse_or_prefill(hidden_states, positions_1d, query, key, v, gate, md)
+        if return_indexer_state:
+            return output, None, None
+        return output
 
 
 # ---------------------------------------------------------------------------
@@ -3579,6 +3646,55 @@ class HpuQwen4ExpDecoderLayer(nn.Module):
             hidden_states, block_input, injection = mlp_hc.combine_and_mix(hidden_states, attn_out, injection)
         mlp_out = self._run_mlp(block_input, mlp_f8, mlp_sc)
         return hidden_states, mlp_out, injection
+
+    def forward_with_qsa_indexer(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        reuse_indexer_state: tuple[torch.Tensor, torch.Tensor] | None = None,
+        return_indexer_state: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        """Dedicated decode forward for single-layer MTP QSA with optional indexer reuse."""
+        attn_hc = self.attn_hyper_connection
+        attn_f8: torch.Tensor | None = None
+        attn_sc: torch.Tensor | None = None
+        if self._attn_hc_emit_f8:
+            hidden_states, block_input, injection, attn_f8, attn_sc = attn_hc.mix_f8(hidden_states)
+        else:
+            hidden_states, block_input, injection = attn_hc.mix(hidden_states)
+
+        qsa_state: tuple[torch.Tensor, torch.Tensor] | None = None
+        if return_indexer_state:
+            attn_out, best_idx, vis_i32 = self.self_attn(
+                positions=positions,
+                hidden_states=block_input,
+                prequant_f8=attn_f8,
+                prequant_scale=attn_sc,
+                reuse_indexer_state=reuse_indexer_state,
+                return_indexer_state=True,
+            )
+            if best_idx is not None and vis_i32 is not None:
+                qsa_state = (best_idx, vis_i32)
+        else:
+            attn_out = self.self_attn(
+                positions=positions,
+                hidden_states=block_input,
+                prequant_f8=attn_f8,
+                prequant_scale=attn_sc,
+                reuse_indexer_state=reuse_indexer_state,
+            )
+
+        mlp_hc = self.mlp_hyper_connection
+        mlp_f8: torch.Tensor | None = None
+        mlp_sc: torch.Tensor | None = None
+        if self._mlp_hc_emit_f8:
+            hidden_states, block_input, injection, mlp_f8, mlp_sc = mlp_hc.combine_and_mix_f8(
+                hidden_states, attn_out, injection
+            )
+        else:
+            hidden_states, block_input, injection = mlp_hc.combine_and_mix(hidden_states, attn_out, injection)
+        mlp_out = self._run_mlp(block_input, mlp_f8, mlp_sc)
+        return hidden_states, mlp_out, injection, qsa_state
 
     def forward_post_ple(
         self,
@@ -5538,7 +5654,9 @@ class HpuQwen4ExpMultiTokenPredictor(nn.Module):
         flat_input_ids: torch.Tensor,
         positions: torch.Tensor,
         hidden_flat: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        reuse_qsa_indexer_state: tuple[torch.Tensor, torch.Tensor] | None = None,
+        return_qsa_indexer_state: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         inputs_embeds = self.embed_input_ids(flat_input_ids)
         inputs_embeds = self.pre_fc_norm_embedding(inputs_embeds)
         inputs_embeds = self.fc_embedding(inputs_embeds)
@@ -5551,18 +5669,30 @@ class HpuQwen4ExpMultiTokenPredictor(nn.Module):
         hidden_states = (inputs_embeds.unsqueeze(-2) + hidden_branches).flatten(-2)
 
         layer = self.layers[0]
-        hidden_states, block_output, injection = layer(
-            hidden_states=hidden_states,
-            prev_block_output=None,
-            prev_injection=None,
-            positions=positions,
-            ple_md=None,
-            input_ids=None,
-            is_decode=True,
-        )
+        if reuse_qsa_indexer_state is not None or return_qsa_indexer_state:
+            hidden_states, block_output, injection, qsa_state = layer.forward_with_qsa_indexer(
+                hidden_states=hidden_states,
+                positions=positions,
+                reuse_indexer_state=reuse_qsa_indexer_state,
+                return_indexer_state=return_qsa_indexer_state,
+            )
+        else:
+            hidden_states, block_output, injection = layer(
+                hidden_states=hidden_states,
+                prev_block_output=None,
+                prev_injection=None,
+                positions=positions,
+                ple_md=None,
+                input_ids=None,
+                is_decode=True,
+            )
+            qsa_state = None
         multi_hidden, sample_hidden, _ = self.hyper_connection_mixer.combine_and_mix(
             hidden_states, block_output, injection
         )
+        if return_qsa_indexer_state:
+            assert qsa_state is not None
+            return sample_hidden, multi_hidden, qsa_state[0], qsa_state[1]
         return sample_hidden, multi_hidden
 
     def _forward_prefill_compiled(
@@ -5653,7 +5783,7 @@ class HpuQwen4ExpMultiTokenPredictor(nn.Module):
             if isinstance(qsa_attn, HpuQwen4ExpQSAAttention):
                 gpb = qsa_attn.indexer.groups_per_block
                 min_sparse_blocks = (qsa_attn.indexer.block_topk + gpb - 1) // gpb
-                total_blocks_ok = qsa_attn.indexer.total_blocks > 1
+                total_blocks_ok = qsa_attn.indexer.total_blocks > 1 and bool(qsa_attn._compile_sparse_qsa)
             else:
                 min_sparse_blocks = 16
                 total_blocks_ok = False
@@ -5826,8 +5956,19 @@ class HpuQwen4ExpMTP(nn.Module):
         self._warmed_argmax_keys: set[tuple[Any, ...]] = set()
         self._warmed_decode_argmax_keys: set[tuple[Any, ...]] = set()
         self._warmed_decode_next_keys: set[tuple[Any, ...]] = set()
+        self._warmed_decode_next_emit_qsa_keys: set[tuple[Any, ...]] = set()
+        self._warmed_decode_next_reuse_qsa_keys: set[tuple[Any, ...]] = set()
+        self._warmed_decode_argmax_reuse_qsa_keys: set[tuple[Any, ...]] = set()
         self._skip_decode_guards: bool = (
             os.environ.get("VLLM_HPU_QWEN4_SKIP_DECODE_GUARDS", "1") != "0"
+        )
+        self._reuse_qsa_indexer: bool = (
+            os.environ.get("VLLM_HPU_QWEN4_MTP_REUSE_INDEXER", "1") != "0"
+        )
+        self.supports_qsa_indexer_reuse: bool = (
+            self._reuse_qsa_indexer
+            and self.model.num_mtp_layers == 1
+            and isinstance(self.model.layers[0].self_attn, HpuQwen4ExpQSAAttention)
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -5868,6 +6009,77 @@ class HpuQwen4ExpMTP(nn.Module):
         next_positions = pos_1d.index_select(0, last_token_indices)
         return draft_token_ids, next_hidden, next_positions
 
+    def _forward_decode_and_next_emit_qsa_impl(
+        self,
+        flat_input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_flat: torch.Tensor,
+        last_token_indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        sample_hidden, multi_hidden, best_idx, visible_i32 = self.model._forward_decode_compiled(
+            flat_input_ids, positions, hidden_flat, return_qsa_indexer_state=True
+        )
+        selected_sample = sample_hidden.index_select(0, last_token_indices)
+        draft_token_ids = self.logits_processor(self.lm_head, selected_sample).argmax(dim=-1).to(torch.int32)
+        next_hidden = multi_hidden.index_select(0, last_token_indices)
+        pos_1d = (
+            positions[0]
+            if (positions.dim() == 2 and positions.shape[0] == 3 and positions.shape[1] == flat_input_ids.shape[0])
+            else positions.reshape(-1)
+        )
+        next_positions = pos_1d.index_select(0, last_token_indices)
+        reused_best_idx = best_idx.index_select(0, last_token_indices)
+        reused_visible = visible_i32.index_select(0, last_token_indices)
+        return draft_token_ids, next_hidden, next_positions, reused_best_idx, reused_visible
+
+    def _forward_decode_and_next_reuse_qsa_impl(
+        self,
+        flat_input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_flat: torch.Tensor,
+        last_token_indices: torch.Tensor,
+        reused_best_idx: torch.Tensor,
+        reused_visible: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        sample_hidden, multi_hidden, best_idx, visible_i32 = self.model._forward_decode_compiled(
+            flat_input_ids,
+            positions,
+            hidden_flat,
+            reuse_qsa_indexer_state=(reused_best_idx, reused_visible),
+            return_qsa_indexer_state=True,
+        )
+        selected_sample = sample_hidden.index_select(0, last_token_indices)
+        draft_token_ids = self.logits_processor(self.lm_head, selected_sample).argmax(dim=-1).to(torch.int32)
+        next_hidden = multi_hidden.index_select(0, last_token_indices)
+        pos_1d = (
+            positions[0]
+            if (positions.dim() == 2 and positions.shape[0] == 3 and positions.shape[1] == flat_input_ids.shape[0])
+            else positions.reshape(-1)
+        )
+        next_positions = pos_1d.index_select(0, last_token_indices)
+        next_best_idx = best_idx.index_select(0, last_token_indices)
+        next_visible = visible_i32.index_select(0, last_token_indices)
+        return draft_token_ids, next_hidden, next_positions, next_best_idx, next_visible
+
+    def _forward_decode_and_argmax_reuse_qsa_impl(
+        self,
+        flat_input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_flat: torch.Tensor,
+        last_token_indices: torch.Tensor,
+        reused_best_idx: torch.Tensor,
+        reused_visible: torch.Tensor,
+    ) -> torch.Tensor:
+        sample_hidden, _ = self.model._forward_decode_compiled(
+            flat_input_ids,
+            positions,
+            hidden_flat,
+            reuse_qsa_indexer_state=(reused_best_idx, reused_visible),
+        )
+        selected = sample_hidden.index_select(0, last_token_indices)
+        logits = self.logits_processor(self.lm_head, selected)
+        return logits.argmax(dim=-1).to(torch.int32)
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -5878,54 +6090,121 @@ class HpuQwen4ExpMTP(nn.Module):
         spec_step_idx: int = 0,
         last_token_indices: torch.Tensor | None = None,
         return_next_step_state: bool = False,
+        emit_qsa_indexer_state: bool = False,
+        reuse_qsa_indexer_state: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs: Any,
-    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor] | torch.Tensor:
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        | torch.Tensor
+    ):
         if (last_token_indices is not None and last_token_indices.numel() > 0
                 and hidden_states is not None and inputs_embeds is None and input_ids is not None):
-            compiled_fused = getattr(
-                self,
-                "_compiled_decode_and_next" if return_next_step_state else "_compiled_decode_and_argmax",
-                None,
+            hc_dim = self.model.hc_count * self.model.hidden_size
+            hidden_flat = hidden_states.reshape(-1, hc_dim)
+            num_tokens = int(hidden_flat.shape[0])
+            pos = positions
+            if not (pos.dim() == 2 and pos.shape[0] == 3 and pos.shape[1] == num_tokens):
+                pos = pos.reshape(-1)
+            dec_key = self.model._get_decode_compiled_key(num_tokens, input_ids, pos, hidden_flat)
+            is_sparse_decode = dec_key is not None and not bool(dec_key[3])
+            want_emit = bool(emit_qsa_indexer_state and return_next_step_state and self.supports_qsa_indexer_reuse and is_sparse_decode)
+            want_reuse = bool(
+                reuse_qsa_indexer_state is not None
+                and self.supports_qsa_indexer_reuse
+                and is_sparse_decode
+                and int(reuse_qsa_indexer_state[0].shape[0]) == num_tokens
+                and int(reuse_qsa_indexer_state[1].shape[0]) == num_tokens
             )
-            if compiled_fused is not None:
-                hc_dim = self.model.hc_count * self.model.hidden_size
-                hidden_flat = hidden_states.reshape(-1, hc_dim)
-                num_tokens = int(hidden_flat.shape[0])
-                pos = positions
-                if not (pos.dim() == 2 and pos.shape[0] == 3 and pos.shape[1] == num_tokens):
-                    pos = pos.reshape(-1)
-                dec_key = self.model._get_decode_compiled_key(num_tokens, input_ids, pos, hidden_flat)
-                if dec_key is not None:
-                    if last_token_indices.dtype not in (torch.int32, torch.int64):
-                        last_token_indices = last_token_indices.to(torch.int32)
+            if want_reuse:
+                compiled_attr = (
+                    "_compiled_decode_and_next_reuse_qsa"
+                    if return_next_step_state
+                    else "_compiled_decode_and_argmax_reuse_qsa"
+                )
+            elif want_emit:
+                compiled_attr = "_compiled_decode_and_next_emit_qsa"
+            else:
+                compiled_attr = (
+                    "_compiled_decode_and_next" if return_next_step_state else "_compiled_decode_and_argmax"
+                )
+            compiled_fused = getattr(self, compiled_attr, None)
+            if compiled_fused is not None and dec_key is not None:
+                if last_token_indices.dtype not in (torch.int32, torch.int64):
+                    last_token_indices = last_token_indices.to(torch.int32)
+                if want_reuse:
+                    assert reuse_qsa_indexer_state is not None
+                    r_idx, r_vis = reuse_qsa_indexer_state
+                    if r_idx.dtype != torch.int32:
+                        r_idx = r_idx.to(torch.int32)
+                    if r_vis.dtype != torch.int32:
+                        r_vis = r_vis.to(torch.int32)
+                    fused_key = (
+                        dec_key,
+                        tuple(last_token_indices.shape),
+                        last_token_indices.dtype,
+                        tuple(r_idx.shape),
+                        tuple(r_idx.stride()),
+                        r_idx.dtype,
+                        tuple(r_vis.shape),
+                        tuple(r_vis.stride()),
+                        r_vis.dtype,
+                    )
+                    warmed_set = (
+                        self._warmed_decode_next_reuse_qsa_keys
+                        if return_next_step_state
+                        else self._warmed_decode_argmax_reuse_qsa_keys
+                    )
+                    args = (input_ids.reshape(-1), pos, hidden_flat, last_token_indices, r_idx, r_vis)
+                elif want_emit:
+                    fused_key = (dec_key, tuple(last_token_indices.shape), last_token_indices.dtype)
+                    warmed_set = self._warmed_decode_next_emit_qsa_keys
+                    args = (input_ids.reshape(-1), pos, hidden_flat, last_token_indices)
+                else:
                     fused_key = (dec_key, tuple(last_token_indices.shape), last_token_indices.dtype)
                     warmed_set = (
                         self._warmed_decode_next_keys
                         if return_next_step_state
                         else self._warmed_decode_argmax_keys
                     )
-                    skip_now = self._skip_decode_guards and fused_key in warmed_set
-                    guard_ctx = (
-                        torch.compiler.set_stance(skip_guard_eval_unsafe=True)
-                        if skip_now
-                        else contextlib.nullcontext()
-                    )
-                    with guard_ctx:
-                        out = compiled_fused(input_ids.reshape(-1), pos, hidden_flat, last_token_indices)
-                    if not skip_now:
-                        warmed_set.add(fused_key)
-                    return out
-                md = _get_hpu_metadata(num_tokens)
-                if md is not None and not md.is_prompt and self.model.num_mtp_layers == 1:
-                    if last_token_indices.dtype not in (torch.int32, torch.int64):
-                        last_token_indices = last_token_indices.to(torch.int32)
+                    args = (input_ids.reshape(-1), pos, hidden_flat, last_token_indices)
+                skip_now = self._skip_decode_guards and fused_key in warmed_set
+                guard_ctx = (
+                    torch.compiler.set_stance(skip_guard_eval_unsafe=True)
+                    if skip_now
+                    else contextlib.nullcontext()
+                )
+                with guard_ctx:
+                    out = compiled_fused(*args)
+                if not skip_now:
+                    warmed_set.add(fused_key)
+                return out
+            md = _get_hpu_metadata(num_tokens)
+            if md is not None and not md.is_prompt and self.model.num_mtp_layers == 1:
+                if last_token_indices.dtype not in (torch.int32, torch.int64):
+                    last_token_indices = last_token_indices.to(torch.int32)
+                if want_reuse:
+                    assert reuse_qsa_indexer_state is not None
+                    r_idx, r_vis = reuse_qsa_indexer_state
                     if return_next_step_state:
-                        return self._forward_decode_and_next_impl(
-                            input_ids.reshape(-1), pos, hidden_flat, last_token_indices
+                        return self._forward_decode_and_next_reuse_qsa_impl(
+                            input_ids.reshape(-1), pos, hidden_flat, last_token_indices, r_idx, r_vis
                         )
-                    return self._forward_decode_and_argmax_impl(
+                    return self._forward_decode_and_argmax_reuse_qsa_impl(
+                        input_ids.reshape(-1), pos, hidden_flat, last_token_indices, r_idx, r_vis
+                    )
+                if want_emit:
+                    return self._forward_decode_and_next_emit_qsa_impl(
                         input_ids.reshape(-1), pos, hidden_flat, last_token_indices
                     )
+                if return_next_step_state:
+                    return self._forward_decode_and_next_impl(
+                        input_ids.reshape(-1), pos, hidden_flat, last_token_indices
+                    )
+                return self._forward_decode_and_argmax_impl(
+                    input_ids.reshape(-1), pos, hidden_flat, last_token_indices
+                )
         return self.model(
             input_ids=input_ids,
             positions=positions,
@@ -6002,6 +6281,25 @@ class HpuQwen4ExpMTP(nn.Module):
                 "_compiled_decode_and_next",
                 compile_fn(self._forward_decode_and_next_impl),
             )
+        if compiled and self.supports_qsa_indexer_reuse:
+            if getattr(self, "_compiled_decode_and_next_emit_qsa", None) is None:
+                object.__setattr__(
+                    self,
+                    "_compiled_decode_and_next_emit_qsa",
+                    compile_fn(self._forward_decode_and_next_emit_qsa_impl),
+                )
+            if getattr(self, "_compiled_decode_and_next_reuse_qsa", None) is None:
+                object.__setattr__(
+                    self,
+                    "_compiled_decode_and_next_reuse_qsa",
+                    compile_fn(self._forward_decode_and_next_reuse_qsa_impl),
+                )
+            if getattr(self, "_compiled_decode_and_argmax_reuse_qsa", None) is None:
+                object.__setattr__(
+                    self,
+                    "_compiled_decode_and_argmax_reuse_qsa",
+                    compile_fn(self._forward_decode_and_argmax_reuse_qsa_impl),
+                )
         return compiled
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

@@ -263,6 +263,13 @@ class HpuEagleProposer(EagleProposer):
                         and getattr(inner_model, "supports_fused_k1_argmax", False))
         use_fused_step_next = (self.num_speculative_tokens >= 2 and last_token_indices.numel() > 0
                                and getattr(inner_model, "supports_fused_step_with_next", False))
+        want_qsa_reuse = (
+            use_fused_step_next
+            and getattr(inner_model, "supports_qsa_indexer_reuse", False)
+            and common_attn_metadata is not None
+            and not common_attn_metadata.is_prompt
+            and not bool(getattr(common_attn_metadata, "qsa_dense_decode_ok", True))
+        )
         model_kwargs = {
             "input_ids": target_token_ids,
             "positions": _model_positions(target_positions, target_token_ids.numel(), model_runner),
@@ -275,13 +282,17 @@ class HpuEagleProposer(EagleProposer):
         elif use_fused_step_next:
             model_kwargs["last_token_indices"] = last_token_indices
             model_kwargs["return_next_step_state"] = True
+            if want_qsa_reuse:
+                model_kwargs["emit_qsa_indexer_state"] = True
         ret_hidden_states = self.model(**model_kwargs)
         if (use_fused_k1 and isinstance(ret_hidden_states, torch.Tensor) and ret_hidden_states.dim() == 1
                 and ret_hidden_states.dtype in (torch.int32, torch.int64)):
             return ret_hidden_states.view(-1, 1)
 
+        reused_qsa_state: tuple[torch.Tensor, torch.Tensor] | None = None
         used_fused_step_next = (
-            use_fused_step_next and isinstance(ret_hidden_states, tuple) and len(ret_hidden_states) == 3
+            use_fused_step_next and isinstance(ret_hidden_states, tuple)
+            and len(ret_hidden_states) in (3, 5)
         )
         select_and_argmax = getattr(self.model, "select_and_argmax", None)
         if select_and_argmax is None:
@@ -290,7 +301,11 @@ class HpuEagleProposer(EagleProposer):
                 select_and_argmax = getattr(inner, "select_and_argmax", None)
 
         if used_fused_step_next:
-            draft_token_ids, hidden_states, positions = ret_hidden_states
+            if len(ret_hidden_states) == 5:
+                draft_token_ids, hidden_states, positions, qsa_best_idx, qsa_vis = ret_hidden_states
+                reused_qsa_state = (qsa_best_idx, qsa_vis)
+            else:
+                draft_token_ids, hidden_states, positions = ret_hidden_states
             lti_i32 = (last_token_indices.to(torch.int32)
                        if last_token_indices.dtype != torch.int32 else last_token_indices)
         else:
@@ -430,9 +445,13 @@ class HpuEagleProposer(EagleProposer):
             }
             if use_fused_step_argmax:
                 step_kwargs["last_token_indices"] = step_arange_i32
+                if reused_qsa_state is not None:
+                    step_kwargs["reuse_qsa_indexer_state"] = reused_qsa_state
             elif use_fused_extra_next:
                 step_kwargs["last_token_indices"] = step_arange_i32
                 step_kwargs["return_next_step_state"] = True
+                if reused_qsa_state is not None:
+                    step_kwargs["reuse_qsa_indexer_state"] = reused_qsa_state
             ret_hidden_states = self.model(**step_kwargs)
             if (use_fused_step_argmax and isinstance(ret_hidden_states, torch.Tensor)
                     and ret_hidden_states.dim() == 1
@@ -440,8 +459,12 @@ class HpuEagleProposer(EagleProposer):
                 draft_token_ids_list.append(ret_hidden_states)
                 continue
             if (use_fused_extra_next and isinstance(ret_hidden_states, tuple)
-                    and len(ret_hidden_states) == 3):
-                draft_token_ids, hidden_states, _ = ret_hidden_states
+                    and len(ret_hidden_states) in (3, 5)):
+                if len(ret_hidden_states) == 5:
+                    draft_token_ids, hidden_states, _, qsa_best_idx, qsa_vis = ret_hidden_states
+                    reused_qsa_state = (qsa_best_idx, qsa_vis)
+                else:
+                    draft_token_ids, hidden_states, _ = ret_hidden_states
                 draft_token_ids_list.append(draft_token_ids)
                 continue
 
@@ -630,6 +653,20 @@ class HpuEagleProposer(EagleProposer):
         if not is_fake_hpu():
             attn_metadata.block_mapping = out_bm
             attn_metadata.attn_bias = out_ab
+        # Propagate and advance logical decode_total_seq_lens_tensor so multimodal
+        # requests with mrope_position_delta != 0 preserve exact KV lengths across
+        # MTP draft steps.
+        prev_dtsl = getattr(prev_attn_metadata, "decode_total_seq_lens_tensor", None)
+        if prev_dtsl is not None and prev_dtsl.numel() > 0:
+            batch_size = int(last_token_indices.shape[0])
+            flat_dtsl = prev_dtsl.reshape(-1)
+            if flat_dtsl.numel() > batch_size:
+                lti_sel = (last_token_indices.to(torch.int32)
+                           if last_token_indices.dtype != torch.int32 else last_token_indices)
+                sel_dtsl = flat_dtsl.index_select(0, lti_sel)
+            else:
+                sel_dtsl = flat_dtsl[:batch_size]
+            attn_metadata.decode_total_seq_lens_tensor = (sel_dtsl.to(torch.int32) + 1).clamp(max=max_model_len)
         return next_pos_track, clamped_pos, attn_metadata
 
     def _can_compile_prep(self, device: torch.device) -> bool:
@@ -657,7 +694,7 @@ class HpuEagleProposer(EagleProposer):
         """
         assert spec_decode_metadata is not None
         num_seqs, num_rows = sampled_token_ids.shape
-        if num_seqs == 0 or num_rows == 0 or not self._can_compile_prep(sampled_token_ids.device):
+        if num_seqs == 0 or num_rows == 0 or not HpuEagleProposer._can_compile_prep(self, sampled_token_ids.device):
             hidden_states_indices, last_token_indices = _prepare_eagle_indices_impl(sampled_token_ids)
             return common_attn_metadata, hidden_states_indices, last_token_indices
         cache = getattr(self, "_prepare_inputs_graphs", None)
