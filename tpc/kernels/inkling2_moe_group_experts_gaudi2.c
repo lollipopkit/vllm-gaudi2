@@ -29,7 +29,7 @@
     {                                                \
         int _e = (e_in);                             \
         if (_e < 0 || _e >= num_experts)             \
-            _e = 0;                                  \
+            break;                                   \
         int _g = e_to_grp[_e];                       \
         if (_g < 0 || (raw_e_cnt[_g] & 0xF) >= 4)    \
         {                                            \

@@ -34,19 +34,23 @@ def hpu_causal_conv1d_update_spec(
     B, T, D = x.shape
     width = weight.shape[1]
     hist = width - 1
-    if conv_state.shape[1] != hist + T - 1:
-        raise ValueError(f"conv_state width {conv_state.shape[1]} != (K - 1) + k = {hist + T - 1}")
+    needed = hist + T - 1
+    if conv_state.shape[1] < needed:
+        raise ValueError(f"conv_state width {conv_state.shape[1]} < (K - 1) + k = {needed}")
     work_dtype = conv_state.dtype
     # Wrap -1 padding in native int32 before widening: HPU torch.compile miscompiles -1-padded int32->int64 casts.
     slots = torch.remainder(state_indices.reshape(-1).to(torch.int32), conv_state.shape[0]).long()
-    cols = ((num_accepted.reshape(-1, 1).to(torch.int32) - 1) +
+    cols = ((num_accepted.reshape(-1, 1).to(torch.int32) - 1).clamp(min=0, max=conv_state.shape[1] - hist) +
             torch.arange(hist, device=x.device, dtype=torch.int32)).long()
     window = conv_state[slots.unsqueeze(1), cols]  # [B, K - 1, D]
     seq = torch.cat([window, x.to(work_dtype)], dim=1).transpose(1, 2)  # [B, D, K - 1 + T]
     out = _depthwise_conv1d_tpc(seq, weight.to(work_dtype), bias.to(work_dtype) if bias is not None else None)
     out = _apply_activation(out, activation)  # [B, D, T]
     with torch.no_grad():
-        conv_state[slots] = seq[:, :, 1:].transpose(1, 2)
+        if conv_state.shape[1] == needed:
+            conv_state[slots] = seq[:, :, 1:].transpose(1, 2)
+        else:
+            conv_state[slots, :needed] = seq[:, :, 1:].transpose(1, 2)
     return out.transpose(1, 2).to(x.dtype)
 
 

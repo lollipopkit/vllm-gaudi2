@@ -10,6 +10,7 @@ from functools import partial, wraps
 import itertools
 import math
 import os
+import threading
 import time
 from contextlib import suppress
 from tqdm import tqdm
@@ -987,7 +988,7 @@ def _fused_async_spec_gdn_prep_impl(
     slot_dtype: torch.dtype,
     gdn_replay: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-           torch.Tensor, torch.Tensor, torch.Tensor]:
+           torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused static-shape device prep for compact-GDN async speculative decode (pure int32)."""
     batch_size, num_tokens = host_token_ids.shape
     prev_rows = meta_i32[0]
@@ -1028,10 +1029,19 @@ def _fused_async_spec_gdn_prep_impl(
     safe_draft_rows = prev_rows.clamp(min=0, max=drafts.shape[0] - 1)
     draft_cols = drafts.index_select(0, safe_draft_rows)[:, :num_tokens - 1].to(host_token_ids.dtype)
     k_idx = torch.arange(1, num_tokens, dtype=torch.int32, device=host_token_ids.device).view(1, -1)
-    use_draft = ((prev_rows >= 0).view(-1, 1) & (k_idx < num_tokens_per_req.view(-1, 1))).to(host_token_ids.dtype)
-    rest = use_draft * draft_cols + (1 - use_draft) * host_token_ids[:, 1:]
-    token_ids_out = torch.cat([col0, rest], dim=1).reshape(batch_size * num_tokens, 1)
-    draft_token_ids = token_ids_out.index_select(0, target_logits_indices_plus1)
+    in_req = k_idx < num_tokens_per_req.view(-1, 1)
+    use_draft = ((prev_rows >= 0).view(-1, 1) & in_req).to(host_token_ids.dtype)
+    rest_raw = use_draft * draft_cols + (1 - use_draft) * host_token_ids[:, 1:]
+    # Enforce prefix monotonicity for -1 draft sentinels so masked columns never precede valid ones.
+    rest_prefix_i32 = torch.cumprod((rest_raw >= 0).to(torch.int32), dim=1, dtype=torch.int32)
+    rest_prefix_tok = rest_prefix_i32.to(host_token_ids.dtype)
+    rest_raw = rest_prefix_tok * rest_raw + (rest_prefix_tok - 1)
+    raw_tokens_flat = torch.cat([col0, rest_raw], dim=1).reshape(batch_size * num_tokens, 1)
+    draft_token_ids = raw_tokens_flat.index_select(0, target_logits_indices_plus1)
+    token_ids_out = raw_tokens_flat.clamp(min=0)
+    col0_valid = (num_tokens_per_req > 0).view(-1, 1)
+    rest_valid = in_req & (rest_prefix_i32 > 0)
+    moe_token_mask = torch.cat([col0_valid, rest_valid], dim=1).reshape(batch_size * num_tokens)
 
     if gdn_replay:
         load_indices_out = store_indices
@@ -1053,6 +1063,7 @@ def _fused_async_spec_gdn_prep_impl(
         draft_token_ids,
         load_indices_out,
         decode_total_seq_lens_out,
+        moe_token_mask,
     )
 
 
@@ -1076,7 +1087,7 @@ def _fused_async_spec_steady_prep_impl(
     usage_dtype: torch.dtype,
     gdn_replay: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-           torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+           torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Single-H2D steady-state fused device prep for compact-GDN async speculative decode (pure int32)."""
     batch_size = meta_i32.shape[1]
     device = meta_i32.device
@@ -1141,10 +1152,17 @@ def _fused_async_spec_steady_prep_impl(
     safe_draft_rows = prev_rows.clamp(min=0, max=drafts.shape[0] - 1)
     draft_cols = drafts.index_select(0, safe_draft_rows)[:, :num_tokens - 1].to(torch.int32)
     k_idx = torch.arange(1, num_tokens, dtype=torch.int32, device=device).view(1, -1)
-    use_draft = ((prev_rows >= 0).view(-1, 1) & (k_idx < num_tokens_per_req.view(-1, 1))).to(torch.int32)
-    rest = use_draft * draft_cols
-    token_ids_out = torch.cat([col0, rest], dim=1).reshape(batch_size * num_tokens, 1)
-    draft_token_ids = token_ids_out.index_select(0, target_logits_indices_plus1)
+    in_req = k_idx < num_tokens_per_req.view(-1, 1)
+    use_draft = ((prev_rows >= 0).view(-1, 1) & in_req).to(torch.int32)
+    rest_raw = use_draft * draft_cols
+    rest_prefix_i32 = torch.cumprod((rest_raw >= 0).to(torch.int32), dim=1, dtype=torch.int32)
+    rest_raw = rest_prefix_i32 * rest_raw + (rest_prefix_i32 - 1)
+    raw_tokens_flat = torch.cat([col0, rest_raw], dim=1).reshape(batch_size * num_tokens, 1)
+    draft_token_ids = raw_tokens_flat.index_select(0, target_logits_indices_plus1)
+    token_ids_out = raw_tokens_flat.clamp(min=0)
+    col0_valid = (seq_idx < num_decodes).view(-1, 1)
+    rest_valid = col0_valid & in_req & (rest_prefix_i32 > 0)
+    moe_token_mask = torch.cat([col0_valid, rest_valid], dim=1).reshape(batch_size * num_tokens)
 
     if gdn_replay:
         load_indices_out = store_indices
@@ -1167,6 +1185,7 @@ def _fused_async_spec_steady_prep_impl(
         decode_total_seq_lens_out,
         block_usage_out,
         block_groups_out,
+        moe_token_mask,
     )
 
 
@@ -1189,6 +1208,114 @@ def _fast_greedy_rejection_sample_impl(
     num_accepted = torch.cumprod(kept.to(torch.int32), dim=1).sum(dim=1, keepdim=True, dtype=torch.int32)
     valid_i32 = (positions <= num_accepted).to(torch.int32)
     return valid_i32 * all_tokens + (1 - valid_i32) * PLACEHOLDER_TOKEN_ID
+
+
+def _cap_sampled_tokens_for_truncated_drafts(
+    sampled_token_ids: torch.Tensor,
+    raw_draft_token_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Mask sampled columns past the first -1 truncated draft sentinel to PLACEHOLDER_TOKEN_ID.
+
+    For a row with raw drafts [d0, -1, -1], column 0 verifies d0 and column 1 samples
+    the target distribution from row 1 (d0, which ran unmasked). Columns >= 2 come
+    from masked (-1) rows and must never be emitted.
+    """
+    if sampled_token_ids.dim() != 2 or sampled_token_ids.shape[1] <= 1:
+        return sampled_token_ids
+    num_seqs, width = sampled_token_ids.shape
+    max_spec_len = width - 1
+    if raw_draft_token_ids.numel() != num_seqs * max_spec_len:
+        return sampled_token_ids
+    raw_2d = raw_draft_token_ids.reshape(num_seqs, max_spec_len)
+    valid_prefix = torch.cumprod((raw_2d >= 0).to(torch.int32), dim=1, dtype=torch.int32)
+    max_emitted_idx = valid_prefix.sum(dim=1, keepdim=True, dtype=torch.int32)
+    positions = torch.arange(width, dtype=torch.int32, device=sampled_token_ids.device).view(1, width)
+    keep_i32 = (positions <= max_emitted_idx).to(sampled_token_ids.dtype)
+    return keep_i32 * sampled_token_ids + (1 - keep_i32) * PLACEHOLDER_TOKEN_ID
+
+
+class _SpecGovernor:
+    """Online speculation on/off governor driven by per-request acceptance EMA and batch threshold.
+
+    Note on MTP KV continuity: when a mixed batch pauses a subset of requests, the MTP
+    drafter still runs so KV stays contiguous and ``cooldown`` can resume probing later.
+    When every decode request in a step is paused (e.g. ``b=1`` low acceptance or
+    ``max_batch`` reached), ``propose_eagle_decode`` skips the MTP drafter entirely
+    (0 ms MTP) and adds those requests to ``_mtp_kv_dirty_reqs``, keeping them paused
+    until they finish or are preempted/re-prefilled so MTP never reads a KV gap.
+    """
+
+    def __init__(
+        self,
+        enabled: bool,
+        min_acc: float = 0.35,
+        cooldown: int = 16,
+        max_batch: int = 0,
+        alpha: float = 0.25,
+        min_obs: int = 6,
+    ) -> None:
+        self.enabled = bool(enabled)
+        self.min_acc = float(min_acc)
+        self.cooldown = max(1, int(cooldown))
+        self.max_batch = max(0, int(max_batch))
+        self.alpha = float(alpha)
+        self.min_obs = max(1, int(min_obs))
+        self._lock = threading.Lock()
+        self._ema: dict[str, float] = {}
+        self._obs: dict[str, int] = {}
+        self._paused_left: dict[str, int] = {}
+
+    def observe(self, req_id: str, num_valid_tokens: int, num_drafts_offered: int) -> None:
+        if not self.enabled or num_drafts_offered <= 0:
+            return
+        accepted_drafts = float(max(0, int(num_valid_tokens) - 1))
+        with self._lock:
+            if self._paused_left.get(req_id, 0) > 0:
+                return
+            obs = self._obs.get(req_id, 0)
+            ema = accepted_drafts if obs == 0 else (self.alpha * accepted_drafts + (1.0 - self.alpha) * self._ema[req_id])
+            obs += 1
+            self._ema[req_id] = ema
+            self._obs[req_id] = obs
+            if obs >= self.min_obs and ema < self.min_acc:
+                self._paused_left[req_id] = self.cooldown
+
+    def decide_batch(self, req_ids: list[str], dirty_reqs: set[str]) -> list[bool]:
+        """Return per-request pause flags for this propose step (advances cooldown for non-dirty reqs)."""
+        n = len(req_ids)
+        if not self.enabled or n == 0:
+            return [False] * n
+        batch_pause = self.max_batch > 0 and n >= self.max_batch
+        flags: list[bool] = []
+        with self._lock:
+            for rid in req_ids:
+                if rid in dirty_reqs or batch_pause:
+                    flags.append(True)
+                    continue
+                rem = self._paused_left.get(rid, 0)
+                if rem > 0:
+                    flags.append(True)
+                    if rem == 1:
+                        self._paused_left.pop(rid, None)
+                        self._obs[rid] = 0
+                        self._ema.pop(rid, None)
+                    else:
+                        self._paused_left[rid] = rem - 1
+                else:
+                    flags.append(False)
+        return flags
+
+    def drop(self, req_id: str) -> None:
+        with self._lock:
+            self._ema.pop(req_id, None)
+            self._obs.pop(req_id, None)
+            self._paused_left.pop(req_id, None)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._ema.clear()
+            self._obs.clear()
+            self._paused_left.clear()
 
 
 def ensure_multi_token_decodes_last(b: InputBatch, scheduled_tokens: Mapping[str, int]) -> None:
@@ -1805,7 +1932,7 @@ def trim_attn_metadata(metadata: HPUAttentionMetadataV1) -> object:
         'mamba_chunks_to_block_mapping', 'seqlens_offsets_for_blocks', 'image_seg_ids', 'indexer_block_index',
         'direct_gdn_state', 'gdn_num_accepted', 'gdn_replay_n', 'mamba_spec_load_indices', 'mamba_spec_store_indices',
         'mamba_spec_conv_offsets', 'decode_total_seq_lens_tensor', 'qsa_dense_decode_ok',
-        'qsa_block_table_dev', 'qsa_max_blocks'
+        'qsa_block_table_dev', 'qsa_max_blocks', 'moe_token_mask'
     ])
     return attention_metadata
 
@@ -2154,6 +2281,22 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self._gdn_rows_per_req = 1 if self._gdn_replay_enabled else self._gdn_spec_tokens
         self._gdn_num_accepted: dict[str, int] = {}  # req_id -> accepted tokens of its last spec step (0 if committed)
         self._async_spec_gdn_replay_n: Optional[torch.Tensor] = None
+        self._use_moe_token_mask = bool(self.is_qwen4_exp and gaudi_envs.VLLM_HPU_MOE_MASK_INVALID_TOKENS)
+        self._may_truncate_drafts = bool(
+            self.speculative_config and (
+                gaudi_envs.VLLM_HPU_QWEN4_MTP_CONF_THRESHOLD > 0.0
+                or gaudi_envs.VLLM_HPU_SPEC_GOVERNOR
+            )
+        )
+        self._spec_governor = _SpecGovernor(
+            enabled=bool(self.speculative_config and self.speculative_config.use_eagle()
+                         and gaudi_envs.VLLM_HPU_SPEC_GOVERNOR),
+            min_acc=gaudi_envs.VLLM_HPU_SPEC_GOV_MIN_ACC,
+            cooldown=gaudi_envs.VLLM_HPU_SPEC_GOV_COOLDOWN,
+            max_batch=gaudi_envs.VLLM_HPU_SPEC_GOV_MAX_BATCH,
+        )
+        self._mtp_kv_dirty_reqs: set[str] = set()
+        self._spec_governor_next_paused: set[str] = set()
         # Qwen4 with TPC GDN decode (gdn_prep_decode + gdn_decode) always addresses
         # state rows via indexed [B] int32 slots and never uses the direct_gdn_state
         # contiguous-view fallback. Leaving direct_gdn_state enabled on Qwen4 splits
@@ -3158,6 +3301,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self,
             req_id_to_index: dict[str, int],
             prev_num_drafts: Optional[np.ndarray] = None,
+            paused_req_ids: frozenset[str] = frozenset(),
     ) -> Callable[[list[list[int]], Optional[list[int]]], None]:
         """Callback for a step's async output: records its valid-token counts in _mamba_num_accepted / _gdn_num_accepted.
 
@@ -3169,6 +3313,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         """
         mamba_accepted = self._mamba_num_accepted if getattr(self, "_mamba_spec_decode", True) else None
         gdn_accepted = (self._gdn_num_accepted if getattr(self, "_use_compact_gdn_spec", lambda: False)() else None)
+        governor = getattr(self, "_spec_governor", None)
+        if governor is not None and not governor.enabled:
+            governor = None
         gdn_spec_tokens = int(getattr(self, "_gdn_spec_tokens", getattr(self, "_gdn_rows_per_req", 1)))
         gdn_replay_enabled = bool(getattr(self, "_gdn_replay_enabled", False))
         drafts_copy = None if prev_num_drafts is None else prev_num_drafts.tolist()
@@ -3180,6 +3327,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         def record(valid_rows: list[list[int]], resume: Optional[list[int]] = None) -> None:
             for req_id, row in rows:
                 if row < len(valid_rows) and req_id in requests:
+                    n_valid = max(len(valid_rows[row]), 1)
                     if mamba_accepted is not None:
                         # With prefix caching, the count the state resumes with.
                         mamba_accepted[req_id] = max(resume[row] if resume is not None else len(valid_rows[row]), 1)
@@ -3188,7 +3336,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         if drafts_copy is not None and row < len(drafts_copy) and drafts_copy[row] == 0:
                             gdn_accepted[req_id] = 0 if gdn_replay_enabled else gdn_spec_tokens
                         else:
-                            gdn_accepted[req_id] = max(len(valid_rows[row]), 1)
+                            gdn_accepted[req_id] = n_valid
+                    if (governor is not None and req_id not in paused_req_ids
+                            and drafts_copy is not None and row < len(drafts_copy) and drafts_copy[row] > 0):
+                        governor.observe(req_id, n_valid, int(drafts_copy[row]))
 
         return record
 
@@ -3206,6 +3357,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self._draft_token_ids = None
         self._draft_token_req_ids = None
         self._async_spec_draft_token_ids = None
+        self._mtp_kv_dirty_reqs.clear()
+        self._spec_governor_next_paused.clear()
+        self._spec_governor.reset()
 
     def _scatter_async_spec_input_ids(self, token_ids: torch.Tensor, req_ids: list[str], num_tokens: int,
                                       num_tokens_per_req: list[int]) -> None:
@@ -3469,6 +3623,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self._mamba_num_accepted.pop(req_id, None)
             self._mamba_state_col.pop(req_id, None)
             self._gdn_num_accepted.pop(req_id, None)
+            self._mtp_kv_dirty_reqs.discard(req_id)
+            self._spec_governor_next_paused.discard(req_id)
+            self._spec_governor.drop(req_id)
             # A request both preempted and finished in this step (e.g. aborted after a cache reset) is finished.
             if req_id in scheduler_output.finished_req_ids:
                 self._preempted_generators.pop(req_id, None)
@@ -3561,6 +3718,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         for new_req_data in scheduler_output.scheduled_new_reqs:
             req_id = new_req_data.req_id
             self._gdn_num_accepted.pop(req_id, None)
+            self._mtp_kv_dirty_reqs.discard(req_id)
+            self._spec_governor_next_paused.discard(req_id)
+            self._spec_governor.drop(req_id)
             sampling_params = new_req_data.sampling_params
             pooling_params = new_req_data.pooling_params
             # A request preempted and re-admitted in the same step (reset_prefix_cache) was removed above; this
@@ -5330,6 +5490,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 decode_total_seq_lens_tensor,
                 block_usage_device,
                 block_groups_device,
+                fused_moe_token_mask,
             ) = self._run_fused_async_spec_steady_prep(
                 meta_t,
                 self._async_spec_prev_num_valid,
@@ -5405,6 +5566,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 qsa_dense_decode_ok=qsa_dense_decode_ok,
                 qsa_block_table_dev=pa_cache_steady['block_table_dev'] if self.is_qwen4_exp else None,
                 qsa_max_blocks=qsa_max_blocks,
+                moe_token_mask=(fused_moe_token_mask
+                                if (self._use_moe_token_mask and (padded_batch_size > 1 or self._may_truncate_drafts))
+                                else None),
             )
             return DecodeInputData(num_decodes=num_decodes,
                                    token_ids=token_ids_device,
@@ -5684,6 +5848,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 fused_draft_token_ids,
                 load_indices_tensor,
                 decode_total_seq_lens_tensor,
+                fused_moe_token_mask,
             ) = self._run_fused_async_spec_gdn_prep(
                 meta_t,
                 self._async_spec_prev_num_valid,
@@ -6208,6 +6373,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 bonus_logits_indices=bonus_logits_indices_device,
                 logits_indices=logits_indices_cpu,
             )
+            moe_token_mask_device = (fused_moe_token_mask
+                                     if (self._use_moe_token_mask
+                                         and (padded_batch_size > 1 or self._may_truncate_drafts))
+                                     else None)
         else:
             # CPU<>HPU sync *should not* happen here.
             if async_spec_shift:
@@ -6282,7 +6451,36 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                  logits_indices_device, target_logits_indices_device, target_logits_indices_plus1_device,
                  bonus_logits_indices_device) = self._get_spec_decode_static_buffers(
                      scheduler_output, padded_batch_size, num_tokens)
-                draft_token_ids = token_ids_device.index_select(0, target_logits_indices_plus1_device)
+                raw_tokens_2d = token_ids_device.view(padded_batch_size, num_tokens)
+                if num_tokens > 1:
+                    rest_raw = raw_tokens_2d[:, 1:]
+                    rest_prefix_i32 = torch.cumprod((rest_raw >= 0).to(torch.int32), dim=1, dtype=torch.int32)
+                    rest_prefix_tok = rest_prefix_i32.to(rest_raw.dtype)
+                    rest_mono = rest_prefix_tok * rest_raw + (rest_prefix_tok - 1)
+                    raw_flat = torch.cat([raw_tokens_2d[:, :1], rest_mono], dim=1).reshape(-1, 1)
+                    draft_token_ids = raw_flat.index_select(0, target_logits_indices_plus1_device)
+                    if self._use_moe_token_mask and (padded_batch_size > 1 or self._may_truncate_drafts):
+                        nt_dev = async_h2d_copy(
+                            torch.tensor(num_tokens_per_req, dtype=torch.int32),
+                            device=self.device,
+                        )
+                        k_idx = torch.arange(1, num_tokens, dtype=torch.int32, device=self.device).view(1, -1)
+                        col0_valid = (nt_dev > 0).view(-1, 1)
+                        rest_valid = col0_valid & (k_idx < nt_dev.view(-1, 1)) & (rest_prefix_i32 > 0)
+                        moe_token_mask_device = torch.cat([col0_valid, rest_valid], dim=1).reshape(
+                            padded_batch_size * num_tokens)
+                    else:
+                        moe_token_mask_device = None
+                    token_ids_device = raw_flat.clamp(min=0)
+                else:
+                    draft_token_ids = token_ids_device.index_select(0, target_logits_indices_plus1_device)
+                    moe_token_mask_device = (
+                        async_h2d_copy(
+                            torch.tensor([i < num_decodes for i in range(padded_batch_size)], dtype=torch.bool),
+                            device=self.device,
+                        ) if (self._use_moe_token_mask and padded_batch_size > 1) else None
+                    )
+                    token_ids_device = token_ids_device.clamp(min=0)
                 spec_decode_metadata = SpecDecodeMetadata(
                     draft_token_ids=draft_token_ids,
                     num_draft_tokens=num_draft_tokens_list,
@@ -6298,6 +6496,15 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     logits_indices_device = None
                 else:
                     logits_indices_device = async_h2d_copy(logits_indices, device=self.device)
+                if self._use_moe_token_mask and padded_batch_size > 1:
+                    if num_tokens == 1:
+                        mask_cpu = torch.tensor([i < num_decodes for i in range(padded_batch_size)], dtype=torch.bool)
+                    else:
+                        mask_cpu = (torch.arange(num_tokens)[None, :]
+                                    < torch.tensor(num_tokens_per_req, dtype=torch.int32)[:, None]).reshape(-1)
+                    moe_token_mask_device = async_h2d_copy(mask_cpu, device=self.device)
+                else:
+                    moe_token_mask_device = None
 
             decode_total_seq_lens_tensor = (
                 async_h2d_copy(
@@ -6342,6 +6549,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             qsa_dense_decode_ok=qsa_dense_decode_ok,
             qsa_block_table_dev=qsa_block_table_dev,
             qsa_max_blocks=qsa_max_blocks,
+            moe_token_mask=moe_token_mask_device,
         )
 
         return DecodeInputData(num_decodes=num_decodes,
@@ -6887,7 +7095,15 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         """
         num_draft_tokens = spec_decode_metadata.num_draft_tokens
         drafts = spec_decode_metadata.draft_token_ids.view(len(num_draft_tokens), -1).tolist()
-        return [row[:n] for row, n in zip(drafts, num_draft_tokens)]
+        out: list[list[int]] = []
+        for row, n in zip(drafts, num_draft_tokens):
+            valid: list[int] = []
+            for tok in row[:n]:
+                if tok < 0:
+                    break
+                valid.append(tok)
+            out.append(valid)
+        return out
 
     @staticmethod
     def _spec_decode_logits_rows(req_ids: list[str],
@@ -7687,13 +7903,18 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         else:
                             if hasattr(self.sampler, 'topk_topp_sampler'):
                                 self.sampler.topk_topp_sampler.hpu_topk_cap = hpu_sampler.topk_cap(self.input_batch)
+                            # Pass raw spec_decode_metadata with -1 sentinels directly: hpu_rejection_sampler
+                            # natively clamps gather indices, rejects <0 drafts, and samples from the exact
+                            # unmasked target distribution (including token 0). Cap defensively past first -1.
+                            raw_draft_ids = spec_decode_metadata.draft_token_ids
                             sampler_output = self.rejection_sampler(
                                 spec_decode_metadata,
                                 None,  # draft_probs
                                 logits_device,
                                 sampling_metadata,
                             )
-                            sampled_token_ids = sampler_output.sampled_token_ids
+                            sampled_token_ids = _cap_sampled_tokens_for_truncated_drafts(
+                                sampler_output.sampled_token_ids, raw_draft_ids)
                             if sampler_output.logprobs_tensors is not None:
                                 spec_logprobs = (list(pd_info.decode_req_ids), sampler_output.logprobs_tensors,
                                                  sampled_token_ids)
@@ -7721,6 +7942,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                 # Next verify step reads GDN state row (accepted - 1) or replays `n` tokens.
                                 for req_id, n in zip(pd_info.decode_req_ids, spec_decode_num_tokens):
                                     self._gdn_num_accepted[req_id] = n
+                            if self._spec_governor.enabled and not warmup_mode:
+                                prev_paused = self._spec_governor_next_paused
+                                for req_id, n, nd in zip(pd_info.decode_req_ids, spec_decode_num_tokens,
+                                                         spec_decode_metadata.num_draft_tokens):
+                                    if req_id not in prev_paused and nd > 0:
+                                        self._spec_governor.observe(req_id, n, int(nd))
                             decode_sampled_token_ids = [
                                 torch.tensor(v, device="cpu").int() for v in decode_sampled_token_ids
                             ]
@@ -7948,6 +8175,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 self._mamba_state_col.pop(req_id, None)
 
         ################## Spec Decode ##################
+        # Consume paused flags ONLY for requests that actually ran spec verify in this step;
+        # prefill-only steps or temporarily skipped requests preserve their paused flag until verified.
+        verified_req_ids = (set(pd_info.decode_req_ids)
+                            if (decode_data is not None and decode_data.spec_decode_metadata is not None) else set())
+        cur_step_governor_paused = frozenset(self._spec_governor_next_paused & verified_req_ids)
+        self._spec_governor_next_paused.difference_update(verified_req_ids)
         # Now, we will call drafter to propose draft token ids
         if async_spec_step:
             # Context K/V of this step's target rows now; the drafts at the start of the next step.
@@ -8015,7 +8248,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 on_output=self._async_spec_accepted_recorder(
                     self.input_batch.prev_req_id_to_index or {},
                     self._async_spec_prev_num_drafts,
-                ) if self.use_async_spec_decode and (self._mamba_spec_decode or self._use_compact_gdn_spec()) else None,
+                    cur_step_governor_paused,
+                ) if self.use_async_spec_decode and (
+                    self._mamba_spec_decode or self._use_compact_gdn_spec() or self._spec_governor.enabled
+                ) else None,
                 resume_valid=self._async_spec_prev_resume_valid
                 if self.use_async_spec_decode and self._mamba_spec_decode and self.use_prefix_caching else None,
             )
@@ -11009,7 +11245,19 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # after the next step's execute_model, whose batch can differ.
         req_ids = self._draft_token_req_ids if self._draft_token_req_ids is not None else self.input_batch.req_ids
         if isinstance(self._draft_token_ids, torch.Tensor):
-            draft_token_ids = self._draft_token_ids.tolist()
+            # Preserve fixed-length k rows with -1 sentinels so static decode graphs, GDN
+            # conv_state width, and host fallback across prefill-only steps stay exact;
+            # clamp -1 -> 0 only for requests with structured outputs so grammars never see < 0.
+            raw_rows = self._draft_token_ids.tolist()
+            requests = getattr(self, "requests", None) or {}
+            draft_token_ids = []
+            for rid, row in zip(req_ids, raw_rows):
+                req_state = requests.get(rid)
+                sp = getattr(req_state, "sampling_params", None) if req_state is not None else None
+                if sp is not None and getattr(sp, "structured_outputs", None) is not None:
+                    draft_token_ids.append([tok if tok >= 0 else 0 for tok in row])
+                else:
+                    draft_token_ids.append(row)
         else:
             draft_token_ids = self._draft_token_ids
         self._draft_token_ids = None
@@ -11203,16 +11451,33 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         num_decodes: int,
         decode_data: DecodeInputData,
     ):
+        num_spec_tokens = self.speculative_config.num_speculative_tokens
         if decode_data.spec_decode_metadata is None:
             # No sequence scheduled any spec decode tokens
-            # This happens at the end of decoding so no need more draft tokens
-            # Return dummy draft tokens (as there may be prefill sequences in the same request)
-            return torch.zeros(num_decodes,
-                               self.speculative_config.num_speculative_tokens,
-                               dtype=torch.int64,
-                               device=self.device)
+            # This happens at the end of decoding (or when sync governor paused all reqs)
+            fill_val = -1 if (self._spec_governor.enabled and not self.warmup_mode) else 0
+            if fill_val < 0 and num_decodes > 0:
+                decode_req_ids = self.input_batch.req_ids[:num_decodes]
+                self._mtp_kv_dirty_reqs.update(decode_req_ids)
+                self._spec_governor_next_paused.update(decode_req_ids)
+            return torch.full((num_decodes, num_spec_tokens),
+                              fill_val,
+                              dtype=torch.int32 if fill_val < 0 else torch.int64,
+                              device=self.device)
 
         assert decode_data.position_ids is not None
+
+        paused_flags: Optional[list[bool]] = None
+        if self._spec_governor.enabled and not self.warmup_mode and num_decodes > 0:
+            decode_req_ids = self.input_batch.req_ids[:num_decodes]
+            paused_flags = self._spec_governor.decide_batch(decode_req_ids, self._mtp_kv_dirty_reqs)
+            for rid, is_p in zip(decode_req_ids, paused_flags):
+                if is_p:
+                    self._spec_governor_next_paused.add(rid)
+            if all(paused_flags):
+                # Skip MTP drafter completely (0.0 ms) and mark MTP KV dirty for these requests.
+                self._mtp_kv_dirty_reqs.update(decode_req_ids)
+                return torch.full((num_decodes, num_spec_tokens), -1, dtype=torch.int32, device=self.device)
 
         # The input batch block table include both decodes and prefills
         # Decodes are the first num_decodes requests.
@@ -11273,6 +11538,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                                last_token_indices, common_attn_metadata, decode_block_table, self)
 
         draft_token_ids = draft_token_ids[:num_decodes]
+        if paused_flags is not None and any(paused_flags):
+            keep_i32 = async_h2d_copy(
+                torch.tensor([0 if p else 1 for p in paused_flags], dtype=torch.int32),
+                device=draft_token_ids.device,
+            ).view(-1, 1)
+            draft_token_ids = draft_token_ids.to(torch.int32) * keep_i32 + (keep_i32 - 1)
         return draft_token_ids
 
     def _prefill_draft_last_tokens(self, req_ids: list[str], query_lens: list[int],

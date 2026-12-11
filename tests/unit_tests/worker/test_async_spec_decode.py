@@ -395,11 +395,12 @@ def test_gdn_replay_fused_prep_keeps_single_slot_and_derives_replay_n():
         meta[:5], prev_nv, prev_toks, drafts, host_toks, pos_in, slot_vars, store_idx, tli,
         gdn_spec_tokens=4, uses_mrope=False, slot_dtype=torch.int32, gdn_replay=True,
     )
-    delta, _, resume_valid, replay_n, _, _, _, _, load_idx, _ = out
+    delta, _, resume_valid, replay_n, _, _, _, _, load_idx, _, moe_mask = out
     assert delta.cpu().tolist() == [2, 0, 0, 0]
     assert resume_valid.cpu().tolist() == [2, 4, 3, 4]
     assert replay_n.cpu().tolist() == [2, 0, 3, 0]
     assert load_idx.cpu().tolist() == store_idx.cpu().tolist()
+    assert moe_mask.dtype == torch.bool and moe_mask.shape == (16,)
 
     bt = torch.zeros((4, 4), dtype=torch.int32, device=DEVICE)
     pad_slots = torch.zeros((16,), dtype=torch.int32, device=DEVICE)
@@ -410,8 +411,202 @@ def test_gdn_replay_fused_prep_keeps_single_slot_and_derives_replay_n():
         num_decodes=3, num_tokens=4, block_size=128, gdn_spec_tokens=4, uses_mrope=False,
         slot_dtype=torch.int32, usage_dtype=torch.bfloat16, gdn_replay=True,
     )
-    delta_s, resume_s, replay_s, _, _, _, _, load_s, _, _, _ = out_s
+    delta_s, resume_s, replay_s, _, _, _, _, load_s, _, _, _, moe_mask_s = out_s
     assert delta_s.cpu().tolist() == [2, 0, 0, 0]
     assert resume_s.cpu().tolist() == [2, 4, 3, 4]
     assert replay_s.cpu().tolist() == [2, 0, 3, 0]
     assert load_s.cpu().tolist() == store_idx.cpu().tolist()
+    assert moe_mask_s.cpu().tolist() == [True] * 12 + [False] * 4
+
+
+def test_truncated_drafts_mask_clamping_and_rejection_sampling():
+    from vllm_gaudi.v1.worker.hpu_model_runner import (
+        _cap_sampled_tokens_for_truncated_drafts,
+        _fast_greedy_rejection_sample_impl,
+        _fused_async_spec_gdn_prep_impl,
+        _fused_async_spec_steady_prep_impl,
+    )
+    # 3 real requests + 1 padded request, T=4 (K=3):
+    # req 0: drafts [101, -1, -1] (1 valid draft)
+    # req 1: drafts [-1, -1, -1] (governor paused / 0 drafts)
+    # req 2: drafts [301, -1, 303] (non-monotonic -1 at j=1 -> j=2 also masked)
+    # req 3: padding (num_tokens_per_req=0)
+    meta = torch.tensor([
+        [0, 1, 2, -1],    # prev_rows
+        [3, 3, 3, 0],     # prev_num_drafts
+        [0, 0, 0, 0],     # host_replay_n
+        [4, 4, 4, 0],     # num_tokens_per_req
+        [20, 15, 30, 0],  # total_seq_lens
+        [16, 11, 26, 0],  # context_lens
+    ], dtype=torch.int32, device=DEVICE)
+    prev_nv = torch.tensor([2, 1, 3], dtype=torch.int32, device=DEVICE)
+    prev_toks = torch.tensor(
+        [[10, 11, -1, -1], [20, -1, -1, -1], [30, 31, 32, -1]], dtype=torch.int32, device=DEVICE
+    )
+    drafts = torch.tensor(
+        [[101, -1, -1], [-1, -1, -1], [301, -1, 303]], dtype=torch.int32, device=DEVICE
+    )
+    host_toks = torch.zeros((4, 4), dtype=torch.int32, device=DEVICE)
+    pos_in = torch.zeros((16, 1), dtype=torch.int32, device=DEVICE)
+    slot_vars = torch.zeros((4, 16), dtype=torch.int32, device=DEVICE)
+    store_idx = torch.tensor([[1, 2, 3, -1]], dtype=torch.int32, device=DEVICE)
+    # target_logits_indices_plus1 selects draft columns 1,2,3 of each 4-token row
+    tli = torch.tensor([1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15], dtype=torch.long, device=DEVICE)
+
+    _, _, _, _, _, _, tok_g, draft_g, _, _, mask_g = _fused_async_spec_gdn_prep_impl(
+        meta[:5], prev_nv, prev_toks, drafts, host_toks, pos_in, slot_vars, store_idx, tli,
+        gdn_spec_tokens=4, uses_mrope=False, slot_dtype=torch.int32, gdn_replay=True,
+    )
+    expected_tokens = [11, 101, 0, 0, 20, 0, 0, 0, 32, 301, 0, 0, 0, 0, 0, 0]
+    expected_drafts = [101, -1, -1, -1, -1, -1, 301, -1, -1, 0, 0, 0]
+    expected_mask = [
+        True, True, False, False,
+        True, False, False, False,
+        True, True, False, False,
+        False, False, False, False,
+    ]
+    assert tok_g.dtype == torch.int32 and draft_g.dtype == torch.int32
+    assert tok_g.view(-1).cpu().tolist() == expected_tokens
+    assert draft_g.view(-1).cpu().tolist() == expected_drafts
+    assert mask_g.cpu().tolist() == expected_mask
+
+    bt = torch.zeros((4, 4), dtype=torch.int32, device=DEVICE)
+    pad_slots = torch.zeros((16,), dtype=torch.int32, device=DEVICE)
+    beb = torch.zeros((4,), dtype=torch.int32, device=DEVICE)
+    bgb = torch.full((4,), -1, dtype=torch.int32, device=DEVICE)
+    _, _, _, _, _, tok_s, draft_s, _, _, _, _, mask_s = _fused_async_spec_steady_prep_impl(
+        meta, prev_nv, prev_toks, drafts, store_idx, tli, bt, pad_slots, beb, bgb,
+        num_decodes=3, num_tokens=4, block_size=128, gdn_spec_tokens=4, uses_mrope=False,
+        slot_dtype=torch.int32, usage_dtype=torch.bfloat16, gdn_replay=True,
+    )
+    assert tok_s.dtype == torch.int32 and draft_s.dtype == torch.int32
+    assert tok_s.view(-1).cpu().tolist() == expected_tokens
+    assert draft_s.view(-1).cpu().tolist() == expected_drafts
+    assert mask_s.cpu().tolist() == expected_mask
+
+    # Greedy rejection sampling with -1 sentinels must accept valid prefix and emit bonus from valid row only.
+    # Vocab size 400; target argmax per row:
+    # row 0: [101, 200, 99, 88] against drafts [101, -1, -1] -> emits [101, 200, -1, -1]
+    # row 1: [55, 66, 77, 88] against drafts [-1, -1, -1] -> emits [55, -1, -1, -1]
+    # row 2: [301, 302, 303, 304] against drafts [301, -1, -1] -> emits [301, 302, -1, -1]
+    # row 3: [0, 0, 0, 0] with num_drafts=0 -> emits [0, -1, -1, -1]
+    logits = torch.full((16, 400), -10.0, dtype=torch.float32, device=DEVICE)
+    argmax_targets = [101, 200, 99, 88, 55, 66, 77, 88, 301, 302, 303, 304, 0, 0, 0, 0]
+    for idx, tok in enumerate(argmax_targets):
+        logits[idx, tok] = 10.0
+    num_drafts = torch.tensor([[3], [3], [3], [0]], dtype=torch.int32, device=DEVICE)
+    sampled = _fast_greedy_rejection_sample_impl(logits, draft_s.view(-1), num_drafts, num_seqs=4, max_spec_len=3)
+    assert sampled.cpu().tolist() == [
+        [101, 200, -1, -1],
+        [55, -1, -1, -1],
+        [301, 302, -1, -1],
+        [0, -1, -1, -1],
+    ]
+
+    # Stochastic/general cap helper masks columns strictly past the first -1 draft sentinel.
+    fake_stoch = torch.tensor([
+        [101, 200, 99, 88],
+        [55, 66, 77, 88],
+        [301, 302, 303, 304],
+        [0, 1, 2, 3],
+    ], dtype=torch.int32, device=DEVICE)
+    capped = _cap_sampled_tokens_for_truncated_drafts(fake_stoch, draft_s.view(-1))
+    assert capped.cpu().tolist() == [
+        [101, 200, -1, -1],
+        [55, -1, -1, -1],
+        [301, 302, -1, -1],
+        [0, 1, 2, 3],
+    ]
+
+
+def test_spec_governor_and_take_draft_token_ids():
+    from vllm_gaudi.v1.worker.hpu_model_runner import _SpecGovernor
+
+    gov = _SpecGovernor(enabled=True, min_acc=0.35, cooldown=3, max_batch=4, alpha=0.5, min_obs=3)
+    # 3 low-acceptance observations (0 drafts accepted -> 1 valid token) trigger pause.
+    for _ in range(3):
+        gov.observe("r_low", num_valid_tokens=1, num_drafts_offered=3)
+    for _ in range(3):
+        gov.observe("r_high", num_valid_tokens=3, num_drafts_offered=3)
+
+    dirty: set[str] = set()
+    # Mixed batch: r_low paused for 3 cooldown steps, r_high active.
+    assert gov.decide_batch(["r_low", "r_high"], dirty) == [True, False]
+    assert gov.decide_batch(["r_low", "r_high"], dirty) == [True, False]
+    assert gov.decide_batch(["r_low", "r_high"], dirty) == [True, False]
+    # Cooldown expired for non-dirty r_low -> resumes probing.
+    assert gov.decide_batch(["r_low", "r_high"], dirty) == [False, False]
+    # Dirty request stays permanently paused until dropped.
+    dirty.add("r_low")
+    assert gov.decide_batch(["r_low", "r_high"], dirty) == [True, False]
+    # Batch size >= max_batch pauses all requests.
+    assert gov.decide_batch(["a", "b", "c", "d"], set()) == [True, True, True, True]
+
+    # Async & sync take_draft_token_ids both preserve -1 sentinels for normal requests and clamp structured outputs.
+    raw = torch.tensor([[12, -1, -1], [-1, -1, -1]], dtype=torch.int32, device=DEVICE)
+    reqs = {
+        "r0": types.SimpleNamespace(sampling_params=types.SimpleNamespace(structured_outputs=None)),
+        "r1": types.SimpleNamespace(sampling_params=types.SimpleNamespace(structured_outputs=object())),
+    }
+    runner_async = types.SimpleNamespace(
+        use_async_spec_decode=True,
+        input_batch=types.SimpleNamespace(req_ids=["r0", "r1"]),
+        requests=reqs,
+    )
+    HPUModelRunner._record_draft_token_ids(runner_async, raw)
+    taken_async = HPUModelRunner.take_draft_token_ids(runner_async)
+    assert taken_async is not None and taken_async.draft_token_ids == [[12, -1, -1], [0, 0, 0]]
+    assert runner_async._async_spec_draft_token_ids.cpu().tolist() == [[12, -1, -1], [-1, -1, -1]]
+
+    runner_sync = types.SimpleNamespace(
+        use_async_spec_decode=False,
+        input_batch=types.SimpleNamespace(req_ids=["r0", "r1"]),
+        requests=reqs,
+    )
+    HPUModelRunner._record_draft_token_ids(runner_sync, raw)
+    taken_sync = HPUModelRunner.take_draft_token_ids(runner_sync)
+    assert taken_sync is not None and taken_sync.draft_token_ids == [[12, -1, -1], [0, 0, 0]]
+
+    # Recorder skips paused requests so paused steps do not pollute governor EMA.
+    gov2 = _SpecGovernor(enabled=True, min_acc=0.35, cooldown=2, max_batch=0, alpha=0.5, min_obs=2)
+    runner_rec = types.SimpleNamespace(
+        _mamba_spec_decode=False,
+        _use_compact_gdn_spec=lambda: False,
+        _spec_governor=gov2,
+        requests={"r_p": object(), "r_a": object()},
+    )
+    rec = HPUModelRunner._async_spec_accepted_recorder(
+        runner_rec,
+        {"r_p": 0, "r_a": 1},
+        np.array([3, 3], dtype=np.int32),
+        paused_req_ids=frozenset({"r_p"}),
+    )
+    rec([[10], [20]])
+    rec([[11], [21]])
+    assert gov2.decide_batch(["r_p", "r_a"], set()) == [False, True]
+
+    # Native hpu_rejection_sampler handles -1 drafts directly (rejects -1 and preserves token 0 target probability).
+    from vllm_gaudi.v1.sample.hpu_rejection_sampler import rejection_sample_greedy, rejection_sample_random
+
+    target_probs = torch.full((6, 8), 0.0, dtype=torch.float32, device=DEVICE)
+    target_probs[0, 3] = 1.0  # accepts draft 3
+    target_probs[1, 0] = 1.0  # draft is -1 -> must reject and sample token 0 from target_probs!
+    target_probs[2, 5] = 1.0
+    target_probs[3, 0] = 1.0  # draft is -1 -> must emit token 0, never token 7 from col 1
+    target_probs[4, 7] = 1.0
+    target_probs[5, 6] = 1.0
+    draft_ids_neg = torch.tensor([3, -1, -1, -1, -1, -1], dtype=torch.int32, device=DEVICE)
+    bonus_ids = torch.tensor([[4], [4]], dtype=torch.int32, device=DEVICE)
+    target_tok_ids = target_probs.argmax(dim=-1).to(torch.int32)
+    out_g = rejection_sample_greedy(draft_ids_neg, target_tok_ids, bonus_ids, [3, 3])
+    assert out_g.cpu().tolist() == [[3, 0, -1, -1], [0, -1, -1, -1]]
+    out_r = rejection_sample_random(
+        draft_ids_neg,
+        target_probs,
+        bonus_ids,
+        [3, 3],
+        torch.tensor([False, False], dtype=torch.bool, device=DEVICE),
+        torch.full((2, 3), 0.5, dtype=torch.float32, device=DEVICE),
+        torch.ones((2, 8), dtype=torch.float32, device=DEVICE),
+    )
+    assert out_r.cpu().tolist() == [[3, 0, -1, -1], [0, -1, -1, -1]]

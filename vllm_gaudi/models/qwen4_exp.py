@@ -52,6 +52,8 @@ from typing import Any
 import torch
 from torch import nn
 
+import vllm_gaudi.envs as gaudi_envs
+
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
@@ -3590,6 +3592,7 @@ class HpuQwen4ExpDecoderLayer(nn.Module):
         self._attn_hc_emit_f8: bool = False
         self._mlp_hc_emit_f8: bool = False
         self._mlp_prequant_slot: list[torch.Tensor | None] | None = None
+        self._mlp_token_mask_slot: list[torch.Tensor | None] | None = None
 
     def _run_attn(
         self,
@@ -3620,16 +3623,30 @@ class HpuQwen4ExpDecoderLayer(nn.Module):
         block_input: torch.Tensor,
         prequant_f8: torch.Tensor | None = None,
         prequant_scale: torch.Tensor | None = None,
+        moe_token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         slot = self._mlp_prequant_slot
-        if slot is not None and prequant_f8 is not None and prequant_scale is not None:
-            slot[0] = prequant_f8
-            slot[1] = prequant_scale
+        mask_slot = self._mlp_token_mask_slot
+        set_pq = (slot is not None and prequant_f8 is not None and prequant_scale is not None)
+        set_mask = (mask_slot is not None and moe_token_mask is not None)
+        if set_pq or set_mask:
+            if set_pq:
+                assert slot is not None
+                slot[0] = prequant_f8
+                slot[1] = prequant_scale
+            if set_mask:
+                assert mask_slot is not None
+                mask_slot[0] = moe_token_mask
             try:
                 return self.mlp(block_input)
             finally:
-                slot[0] = None
-                slot[1] = None
+                if set_pq:
+                    assert slot is not None
+                    slot[0] = None
+                    slot[1] = None
+                if set_mask:
+                    assert mask_slot is not None
+                    mask_slot[0] = None
         return self.mlp(block_input)
 
     def forward(
@@ -3641,6 +3658,7 @@ class HpuQwen4ExpDecoderLayer(nn.Module):
         ple_md: HpuQwen4ExpForwardMetadata | None,
         input_ids: torch.Tensor | None,
         is_decode: bool = False,
+        moe_token_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         attn_hc = self.attn_hyper_connection
         if self.ple is not None:
@@ -3682,7 +3700,7 @@ class HpuQwen4ExpDecoderLayer(nn.Module):
             )
         else:
             hidden_states, block_input, injection = mlp_hc.combine_and_mix(hidden_states, attn_out, injection)
-        mlp_out = self._run_mlp(block_input, mlp_f8, mlp_sc)
+        mlp_out = self._run_mlp(block_input, mlp_f8, mlp_sc, moe_token_mask=moe_token_mask)
         return hidden_states, mlp_out, injection
 
     def forward_with_qsa_indexer(
@@ -3739,6 +3757,7 @@ class HpuQwen4ExpDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         is_decode: bool = False,
+        moe_token_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run the attention + MoE portion of a PLE layer after PLE has been applied."""
         attn_f8: torch.Tensor | None = None
@@ -3759,7 +3778,7 @@ class HpuQwen4ExpDecoderLayer(nn.Module):
             hidden_states, block_input, injection = self.mlp_hyper_connection.combine_and_mix(
                 hidden_states, attn_out, injection
             )
-        mlp_out = self._run_mlp(block_input, mlp_f8, mlp_sc)
+        mlp_out = self._run_mlp(block_input, mlp_f8, mlp_sc, moe_token_mask=moe_token_mask)
         return hidden_states, mlp_out, injection
 
 
@@ -3776,9 +3795,17 @@ class HpuQwen4ExpGDNDecoderLayer(HpuQwen4ExpDecoderLayer):
         ple_md: HpuQwen4ExpForwardMetadata | None,
         input_ids: torch.Tensor | None,
         is_decode: bool = False,
+        moe_token_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return super().forward(
-            hidden_states, prev_block_output, prev_injection, positions, ple_md, input_ids, is_decode=is_decode
+            hidden_states,
+            prev_block_output,
+            prev_injection,
+            positions,
+            ple_md,
+            input_ids,
+            is_decode=is_decode,
+            moe_token_mask=moe_token_mask,
         )
 
 
@@ -3795,9 +3822,17 @@ class HpuQwen4ExpQSADecoderLayer(HpuQwen4ExpDecoderLayer):
         ple_md: HpuQwen4ExpForwardMetadata | None,
         input_ids: torch.Tensor | None,
         is_decode: bool = False,
+        moe_token_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return super().forward(
-            hidden_states, prev_block_output, prev_injection, positions, ple_md, input_ids, is_decode=is_decode
+            hidden_states,
+            prev_block_output,
+            prev_injection,
+            positions,
+            ple_md,
+            input_ids,
+            is_decode=is_decode,
+            moe_token_mask=moe_token_mask,
         )
 
 
@@ -3844,6 +3879,7 @@ class HpuQwen4ExpDecodeEntryGroup(nn.Module):
         load_indices: torch.Tensor,
         store_indices: torch.Tensor,
         gdn_num_accepted: torch.Tensor | None = None,
+        moe_token_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
         hidden_states = self._embed_tokens(flat_input_ids).repeat(1, self._hc_count)
         block_output: torch.Tensor | None = None
@@ -3857,6 +3893,7 @@ class HpuQwen4ExpDecodeEntryGroup(nn.Module):
                 ple_md=None,
                 input_ids=None,
                 is_decode=True,
+                moe_token_mask=moe_token_mask,
             )
 
         ple_layer = self._ple_layer
@@ -3913,6 +3950,7 @@ class HpuQwen4ExpDecodeEntryGroup(nn.Module):
             hidden_states=hidden_states,
             positions=positions,
             is_decode=True,
+            moe_token_mask=moe_token_mask,
         )
         for layer in self._post_layers:
             hidden_states, block_output, injection = layer(
@@ -3923,6 +3961,7 @@ class HpuQwen4ExpDecodeEntryGroup(nn.Module):
                 ple_md=None,
                 input_ids=None,
                 is_decode=True,
+                moe_token_mask=moe_token_mask,
             )
         if self._final_mixer is not None:
             multi_hidden, sample_hidden, _ = self._final_mixer.combine_and_mix(
@@ -3956,6 +3995,7 @@ class HpuQwen4ExpDecodeLayerGroup(nn.Module):
         block_output: torch.Tensor | None,
         injection: torch.Tensor | None,
         positions: torch.Tensor,
+        moe_token_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         for layer in self._layers:
             hidden_states, block_output, injection = layer(
@@ -3966,6 +4006,7 @@ class HpuQwen4ExpDecodeLayerGroup(nn.Module):
                 ple_md=None,
                 input_ids=None,
                 is_decode=True,
+                moe_token_mask=moe_token_mask,
             )
         if self._final_mixer is not None:
             multi_hidden, sample_hidden, _ = self._final_mixer.combine_and_mix(
@@ -4351,6 +4392,7 @@ class HpuQwen4ExpModel(nn.Module):
         self._skip_decode_guards: bool = (
             os.environ.get("VLLM_HPU_QWEN4_SKIP_DECODE_GUARDS", "1") != "0"
         )
+        self._mask_invalid_moe_tokens: bool = bool(gaudi_envs.VLLM_HPU_MOE_MASK_INVALID_TOKENS)
         self._compile_sparse_qsa: bool = (
             os.environ.get("VLLM_HPU_QWEN4_COMPILE_SPARSE_QSA", "1") != "0"
         )
@@ -4643,6 +4685,13 @@ class HpuQwen4ExpModel(nn.Module):
                     mlp_emit = True
             layer._mlp_hc_emit_f8 = mlp_emit
             layer._mlp_prequant_slot = slot
+            mlp_obj = getattr(layer, "mlp", None)
+            experts_obj = getattr(mlp_obj, "experts", None)
+            routed_obj = getattr(experts_obj, "routed_experts", experts_obj)
+            if routed_obj is not None and getattr(routed_obj, "_use_tpc_swiglu_moe", False):
+                mask_slot: list[torch.Tensor | None] = [None]
+                routed_obj._hpu_token_mask_slot = mask_slot
+                layer._mlp_token_mask_slot = mask_slot
             if mlp_emit:
                 hc_f8_mlp += 1
 
@@ -4857,6 +4906,21 @@ class HpuQwen4ExpModel(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def _resolve_decode_moe_mask(
+        self,
+        ple_md: HpuQwen4ExpForwardMetadata,
+        num_tokens: int,
+    ) -> torch.Tensor | None:
+        if not self._mask_invalid_moe_tokens or num_tokens < 2:
+            return None
+        raw_md = ple_md.raw_attn_metadata
+        mask = getattr(raw_md, "moe_token_mask", None)
+        if mask is not None and mask.numel() >= num_tokens:
+            return mask.reshape(-1)[:num_tokens]
+        if ple_md.state_indices is not None and ple_md.num_decodes > 1:
+            return ple_md.token_mask
+        return None
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -4887,6 +4951,7 @@ class HpuQwen4ExpModel(nn.Module):
                 assert store_idx is not None
                 gdn_acc = getattr(raw_md, "gdn_num_accepted", None)
                 gdn_rep = getattr(raw_md, "gdn_replay_n", None)
+                moe_mask = self._resolve_decode_moe_mask(ple_md, num_tokens)
                 qsa_bt = getattr(raw_md, "qsa_block_table_dev", None)
                 dtsl = getattr(raw_md, "decode_total_seq_lens_tensor", None)
                 sl_t = getattr(raw_md, "seq_lens_tensor", None)
@@ -4915,6 +4980,7 @@ class HpuQwen4ExpModel(nn.Module):
                     store_idx.dtype,
                     tuple(gdn_acc.shape) if gdn_acc is not None else None,
                     tuple(gdn_rep.shape) if gdn_rep is not None else None,
+                    tuple(moe_mask.shape) if moe_mask is not None else None,
                     tuple(positions.shape),
                     tuple(positions.stride()),
                     positions.dtype,
@@ -4928,11 +4994,11 @@ class HpuQwen4ExpModel(nn.Module):
                 )
                 with guard_ctx:
                     hidden_states, block_output, injection, _ = decode_groups[0](
-                        flat_input_ids, positions, load_idx, store_idx, gdn_acc
+                        flat_input_ids, positions, load_idx, store_idx, gdn_acc, moe_mask
                     )
                     for grp in decode_groups[1:]:
                         hidden_states, block_output, injection = grp(
-                            hidden_states, block_output, injection, positions
+                            hidden_states, block_output, injection, positions, moe_mask
                         )
                 if not skip_now:
                     self._warmed_decode_keys.add(dec_key)
@@ -4954,6 +5020,7 @@ class HpuQwen4ExpModel(nn.Module):
                 assert store_idx is not None
                 gdn_acc = getattr(raw_md, "gdn_num_accepted", None)
                 gdn_rep = getattr(raw_md, "gdn_replay_n", None)
+                moe_mask = self._resolve_decode_moe_mask(ple_md, num_tokens)
                 sparse_dec_key = (
                     "sparse",
                     num_tokens,
@@ -4964,6 +5031,7 @@ class HpuQwen4ExpModel(nn.Module):
                     store_idx.dtype,
                     tuple(gdn_acc.shape) if gdn_acc is not None else None,
                     tuple(gdn_rep.shape) if gdn_rep is not None else None,
+                    tuple(moe_mask.shape) if moe_mask is not None else None,
                     tuple(positions.shape),
                     tuple(positions.stride()),
                     positions.dtype,
@@ -4973,22 +5041,22 @@ class HpuQwen4ExpModel(nn.Module):
                 if skip_now:
                     with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
                         hidden_states, block_output, injection, _ = sparse_entry(
-                            flat_input_ids, positions, load_idx, store_idx, gdn_acc
+                            flat_input_ids, positions, load_idx, store_idx, gdn_acc, moe_mask
                         )
                 else:
                     hidden_states, block_output, injection, _ = sparse_entry(
-                        flat_input_ids, positions, load_idx, store_idx, gdn_acc
+                        flat_input_ids, positions, load_idx, store_idx, gdn_acc, moe_mask
                     )
                 for kind, target in sparse_steps:
                     if kind == "gdn_group":
                         if skip_now:
                             with torch.compiler.set_stance(skip_guard_eval_unsafe=True):
                                 hidden_states, block_output, injection = target(
-                                    hidden_states, block_output, injection, positions
+                                    hidden_states, block_output, injection, positions, moe_mask
                                 )
                         else:
                             hidden_states, block_output, injection = target(
-                                hidden_states, block_output, injection, positions
+                                hidden_states, block_output, injection, positions, moe_mask
                             )
                     else:
                         hidden_states, block_output, injection = self.layers[target](
@@ -4999,6 +5067,7 @@ class HpuQwen4ExpModel(nn.Module):
                             ple_md=ple_md,
                             input_ids=None,
                             is_decode=True,
+                            moe_token_mask=moe_mask,
                         )
                 if not skip_now:
                     self._warmed_decode_keys.add(sparse_dec_key)
@@ -5038,6 +5107,7 @@ class HpuQwen4ExpModel(nn.Module):
             store_idx = getattr(raw_md, "store_indices_tensor", None)
             gdn_acc = getattr(raw_md, "gdn_num_accepted", None)
             gdn_rep = getattr(raw_md, "gdn_replay_n", None)
+            moe_mask = self._resolve_decode_moe_mask(ple_md, num_tokens)
             qsa_bt = getattr(raw_md, "qsa_block_table_dev", None)
             dtsl = getattr(raw_md, "decode_total_seq_lens_tensor", None)
             sl_t = getattr(raw_md, "seq_lens_tensor", None)
@@ -5062,6 +5132,7 @@ class HpuQwen4ExpModel(nn.Module):
                 tuple(store_idx.shape) if store_idx is not None else None,
                 tuple(gdn_acc.shape) if gdn_acc is not None else None,
                 tuple(gdn_rep.shape) if gdn_rep is not None else None,
+                tuple(moe_mask.shape) if moe_mask is not None else None,
                 tuple(positions.shape),
                 tuple(positions.stride()),
                 positions.dtype,
@@ -5081,11 +5152,12 @@ class HpuQwen4ExpModel(nn.Module):
                     ple_md=ple_md,
                     input_ids=input_ids,
                     is_decode=True,
+                    moe_token_mask=moe_mask,
                 )
             with guard_ctx:
                 for grp in decode_groups:
                     hidden_states, block_output, injection = grp(
-                        hidden_states, block_output, injection, positions
+                        hidden_states, block_output, injection, positions, moe_mask
                     )
             if not skip_now:
                 self._warmed_decode_keys.add(dec_key)
@@ -5094,6 +5166,11 @@ class HpuQwen4ExpModel(nn.Module):
             return hidden_states
 
         is_decode_eager = ple_md is not None and not ple_md.is_prompt
+        moe_mask_eager = (
+            self._resolve_decode_moe_mask(ple_md, num_tokens)
+            if (is_decode_eager and ple_md is not None)
+            else None
+        )
         for layer in self.layers:
             hidden_states, block_output, injection = layer(
                 hidden_states=hidden_states,
@@ -5103,6 +5180,7 @@ class HpuQwen4ExpModel(nn.Module):
                 ple_md=ple_md,
                 input_ids=input_ids,
                 is_decode=is_decode_eager,
+                moe_token_mask=moe_mask_eager,
             )
         multi_hidden, sample_hidden, _ = \
             self.hyper_connection_mixer.combine_and_mix(
@@ -6134,6 +6212,25 @@ class _HPUTruncatedDraftLMHead(nn.Module):
         local_ids = logits.argmax(dim=-1).to(torch.int32)
         return self.token_id_map.index_select(0, local_ids)
 
+    def forward_argmax_and_conf(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x2d = hidden_states.reshape(-1, hidden_states.shape[-1])
+        if x2d.shape[0] == 0:
+            return x2d.new_empty((0, ), dtype=torch.int32), x2d.new_empty((0, ), dtype=torch.float32)
+        if self.is_fp8:
+            logits = self._hpu_ops.apply_fp8_linear_hpu(
+                x2d,
+                self.weight,
+                self.weight_scale_inv,
+                bias=self.bias,
+            )
+        else:
+            logits = torch.nn.functional.linear(x2d, self.weight, self.bias)
+        logits_f32 = logits.float()
+        top1_val, local_ids = logits_f32.max(dim=-1)
+        lse = torch.logsumexp(logits_f32, dim=-1)
+        max_prob = torch.exp((top1_val - lse).clamp(max=0.0))
+        return self.token_id_map.index_select(0, local_ids.to(torch.int32)), max_prob
+
 
 class HpuQwen4ExpMTP(nn.Module):
     """HPU Qwen4Exp MTP draft model for native 1-layer speculative decoding."""
@@ -6211,6 +6308,14 @@ class HpuQwen4ExpMTP(nn.Module):
             os.environ.get("VLLM_HPU_QWEN4_MTP_DRAFT_VOCAB_FILE", "").strip() or None
         )
         self._draft_lm_head: _HPUTruncatedDraftLMHead | None = None
+        try:
+            self._conf_threshold: float = max(
+                0.0, float(os.environ.get("VLLM_HPU_QWEN4_MTP_CONF_THRESHOLD", "0.0") or "0.0")
+            )
+        except ValueError:
+            self._conf_threshold = 0.0
+        self.supports_draft_confidence: bool = (self._conf_threshold > 0.0)
+        self.draft_conf_threshold: float = self._conf_threshold
 
     def _collect_special_token_ids(self) -> list[int]:
         ids: set[int] = set()
@@ -6357,6 +6462,15 @@ class HpuQwen4ExpMTP(nn.Module):
             return self._draft_lm_head.forward_argmax(selected)
         return self.logits_processor(self.lm_head, selected).argmax(dim=-1).to(torch.int32)
 
+    def _draft_argmax_and_conf(self, selected: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._draft_lm_head is not None:
+            return self._draft_lm_head.forward_argmax_and_conf(selected)
+        logits_f32 = self.logits_processor(self.lm_head, selected).float()
+        top1_val, local_ids = logits_f32.max(dim=-1)
+        lse = torch.logsumexp(logits_f32, dim=-1)
+        max_prob = torch.exp((top1_val - lse).clamp(max=0.0))
+        return local_ids.to(torch.int32), max_prob
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
@@ -6366,11 +6480,13 @@ class HpuQwen4ExpMTP(nn.Module):
         positions: torch.Tensor,
         hidden_flat: torch.Tensor,
         last_token_indices: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         sample_hidden, _ = self.model._forward_decode_compiled(
             flat_input_ids, positions, hidden_flat
         )
         selected = sample_hidden.index_select(0, last_token_indices)
+        if self._conf_threshold > 0.0:
+            return self._draft_argmax_and_conf(selected)
         return self._draft_argmax(selected)
 
     def _forward_decode_and_next_impl(
@@ -6379,12 +6495,11 @@ class HpuQwen4ExpMTP(nn.Module):
         positions: torch.Tensor,
         hidden_flat: torch.Tensor,
         last_token_indices: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, ...]:
         sample_hidden, multi_hidden = self.model._forward_decode_compiled(
             flat_input_ids, positions, hidden_flat
         )
         selected_sample = sample_hidden.index_select(0, last_token_indices)
-        draft_token_ids = self._draft_argmax(selected_sample)
         next_hidden = multi_hidden.index_select(0, last_token_indices)
         pos_1d = (
             positions[0]
@@ -6392,6 +6507,10 @@ class HpuQwen4ExpMTP(nn.Module):
             else positions.reshape(-1)
         )
         next_positions = pos_1d.index_select(0, last_token_indices)
+        if self._conf_threshold > 0.0:
+            draft_token_ids, step_conf = self._draft_argmax_and_conf(selected_sample)
+            return draft_token_ids, next_hidden, next_positions, step_conf
+        draft_token_ids = self._draft_argmax(selected_sample)
         return draft_token_ids, next_hidden, next_positions
 
     def _forward_decode_and_next_emit_qsa_impl(
@@ -6400,12 +6519,11 @@ class HpuQwen4ExpMTP(nn.Module):
         positions: torch.Tensor,
         hidden_flat: torch.Tensor,
         last_token_indices: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, ...]:
         sample_hidden, multi_hidden, best_idx, visible_i32 = self.model._forward_decode_compiled(
             flat_input_ids, positions, hidden_flat, return_qsa_indexer_state=True
         )
         selected_sample = sample_hidden.index_select(0, last_token_indices)
-        draft_token_ids = self._draft_argmax(selected_sample)
         next_hidden = multi_hidden.index_select(0, last_token_indices)
         pos_1d = (
             positions[0]
@@ -6415,6 +6533,10 @@ class HpuQwen4ExpMTP(nn.Module):
         next_positions = pos_1d.index_select(0, last_token_indices)
         reused_best_idx = best_idx.index_select(0, last_token_indices)
         reused_visible = visible_i32.index_select(0, last_token_indices)
+        if self._conf_threshold > 0.0:
+            draft_token_ids, step_conf = self._draft_argmax_and_conf(selected_sample)
+            return draft_token_ids, next_hidden, next_positions, reused_best_idx, reused_visible, step_conf
+        draft_token_ids = self._draft_argmax(selected_sample)
         return draft_token_ids, next_hidden, next_positions, reused_best_idx, reused_visible
 
     def _forward_decode_and_next_reuse_qsa_impl(
@@ -6425,7 +6547,7 @@ class HpuQwen4ExpMTP(nn.Module):
         last_token_indices: torch.Tensor,
         reused_best_idx: torch.Tensor,
         reused_visible: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, ...]:
         sample_hidden, multi_hidden, best_idx, visible_i32 = self.model._forward_decode_compiled(
             flat_input_ids,
             positions,
@@ -6434,7 +6556,6 @@ class HpuQwen4ExpMTP(nn.Module):
             return_qsa_indexer_state=True,
         )
         selected_sample = sample_hidden.index_select(0, last_token_indices)
-        draft_token_ids = self._draft_argmax(selected_sample)
         next_hidden = multi_hidden.index_select(0, last_token_indices)
         pos_1d = (
             positions[0]
@@ -6444,6 +6565,10 @@ class HpuQwen4ExpMTP(nn.Module):
         next_positions = pos_1d.index_select(0, last_token_indices)
         next_best_idx = best_idx.index_select(0, last_token_indices)
         next_visible = visible_i32.index_select(0, last_token_indices)
+        if self._conf_threshold > 0.0:
+            draft_token_ids, step_conf = self._draft_argmax_and_conf(selected_sample)
+            return draft_token_ids, next_hidden, next_positions, next_best_idx, next_visible, step_conf
+        draft_token_ids = self._draft_argmax(selected_sample)
         return draft_token_ids, next_hidden, next_positions, next_best_idx, next_visible
 
     def _forward_decode_and_argmax_reuse_qsa_impl(
@@ -6454,7 +6579,7 @@ class HpuQwen4ExpMTP(nn.Module):
         last_token_indices: torch.Tensor,
         reused_best_idx: torch.Tensor,
         reused_visible: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         sample_hidden, _ = self.model._forward_decode_compiled(
             flat_input_ids,
             positions,
@@ -6462,6 +6587,8 @@ class HpuQwen4ExpMTP(nn.Module):
             reuse_qsa_indexer_state=(reused_best_idx, reused_visible),
         )
         selected = sample_hidden.index_select(0, last_token_indices)
+        if self._conf_threshold > 0.0:
+            return self._draft_argmax_and_conf(selected)
         return self._draft_argmax(selected)
 
     def forward(
@@ -6477,12 +6604,7 @@ class HpuQwen4ExpMTP(nn.Module):
         emit_qsa_indexer_state: bool = False,
         reuse_qsa_indexer_state: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs: Any,
-    ) -> (
-        tuple[torch.Tensor, torch.Tensor]
-        | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-        | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
-        | torch.Tensor
-    ):
+    ) -> tuple[torch.Tensor, ...] | torch.Tensor:
         if (last_token_indices is not None and last_token_indices.numel() > 0
                 and hidden_states is not None and inputs_embeds is None and input_ids is not None):
             hc_dim = self.model.hc_count * self.model.hidden_size
@@ -6609,8 +6731,10 @@ class HpuQwen4ExpMTP(nn.Module):
         self,
         hidden_states: torch.Tensor,
         last_token_indices: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         sample_hidden = hidden_states.index_select(0, last_token_indices)
+        if self._conf_threshold > 0.0:
+            return self._draft_argmax_and_conf(sample_hidden)
         return self._draft_argmax(sample_hidden)
 
     def select_and_argmax(

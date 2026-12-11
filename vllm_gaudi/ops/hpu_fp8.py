@@ -524,6 +524,11 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
 
         activation = _normalize_moe_activation(layer.activation)
         if use_tpc_swiglu:
+            token_mask = kwargs.get("token_mask")
+            if (token_mask is None and layer.moe_config.dp_size == 1 and not is_sequence_parallel):
+                mask_slot = getattr(layer, "_hpu_token_mask_slot", None)
+                if mask_slot is not None and mask_slot[0] is not None and mask_slot[0].numel() == x.shape[0]:
+                    token_mask = mask_slot[0]
             output = tpc_swiglu_fp8_moe(
                 layer,
                 x,
@@ -531,6 +536,7 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
                 topk_weights,
                 prequant_f8=prequant_f8,
                 prequant_scale=prequant_scale,
+                token_mask=token_mask,
             )
             return output.view(*(output.size(0), *input_shape[1:]))
         # Use the custom gathered-expert combine only when it wins: the number of

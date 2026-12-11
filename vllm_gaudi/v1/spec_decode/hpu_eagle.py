@@ -5,6 +5,7 @@ import gc
 import math
 import habana_frameworks.torch as htorch
 import torch
+import vllm_gaudi.envs as gaudi_envs
 from vllm.logger import init_logger
 from vllm_gaudi.utils import async_h2d_copy, is_fake_hpu, slot_mapping_dtype
 from vllm_gaudi.v1.attention.backends.hpu_attn import HPUAttentionMetadataV1
@@ -288,15 +289,29 @@ class HpuEagleProposer(EagleProposer):
             model_kwargs["return_next_step_state"] = True
             if want_qsa_reuse:
                 model_kwargs["emit_qsa_indexer_state"] = True
+        use_conf_stop = (
+            getattr(inner_model, "supports_draft_confidence", False)
+            and float(getattr(inner_model, "draft_conf_threshold", 0.0) or 0.0) > 0.0
+        )
+        conf_threshold = float(getattr(inner_model, "draft_conf_threshold", 0.0) or 0.0) if use_conf_stop else 0.0
+        conf_early_exit = (use_conf_stop and gaudi_envs.VLLM_HPU_QWEN4_MTP_CONF_EARLY_EXIT
+                           and not getattr(model_runner, "warmup_mode", False))
         ret_hidden_states = self.model(**model_kwargs)
-        if (use_fused_k1 and isinstance(ret_hidden_states, torch.Tensor) and ret_hidden_states.dim() == 1
-                and ret_hidden_states.dtype in (torch.int32, torch.int64)):
-            return ret_hidden_states.view(-1, 1)
+        if use_fused_k1:
+            if (use_conf_stop and isinstance(ret_hidden_states, tuple) and len(ret_hidden_states) == 2
+                    and ret_hidden_states[0].dim() == 1):
+                d0, c0 = ret_hidden_states
+                keep0 = (c0 >= conf_threshold).to(torch.int32)
+                return (d0.to(torch.int32) * keep0 + (keep0 - 1)).view(-1, 1)
+            if (isinstance(ret_hidden_states, torch.Tensor) and ret_hidden_states.dim() == 1
+                    and ret_hidden_states.dtype in (torch.int32, torch.int64)):
+                return ret_hidden_states.view(-1, 1)
 
         reused_qsa_state: tuple[torch.Tensor, torch.Tensor] | None = None
+        expected_next_lens = (4, 6) if use_conf_stop else (3, 5)
         used_fused_step_next = (
             use_fused_step_next and isinstance(ret_hidden_states, tuple)
-            and len(ret_hidden_states) in (3, 5)
+            and len(ret_hidden_states) in expected_next_lens
         )
         select_and_argmax = getattr(self.model, "select_and_argmax", None)
         if select_and_argmax is None:
@@ -304,12 +319,20 @@ class HpuEagleProposer(EagleProposer):
             if inner is not None:
                 select_and_argmax = getattr(inner, "select_and_argmax", None)
 
+        step_conf: torch.Tensor | None = None
         if used_fused_step_next:
-            if len(ret_hidden_states) == 5:
-                draft_token_ids, hidden_states, positions, qsa_best_idx, qsa_vis = ret_hidden_states
-                reused_qsa_state = (qsa_best_idx, qsa_vis)
+            if use_conf_stop:
+                if len(ret_hidden_states) == 6:
+                    draft_token_ids, hidden_states, positions, qsa_best_idx, qsa_vis, step_conf = ret_hidden_states
+                    reused_qsa_state = (qsa_best_idx, qsa_vis)
+                else:
+                    draft_token_ids, hidden_states, positions, step_conf = ret_hidden_states
             else:
-                draft_token_ids, hidden_states, positions = ret_hidden_states
+                if len(ret_hidden_states) == 5:
+                    draft_token_ids, hidden_states, positions, qsa_best_idx, qsa_vis = ret_hidden_states
+                    reused_qsa_state = (qsa_best_idx, qsa_vis)
+                else:
+                    draft_token_ids, hidden_states, positions = ret_hidden_states
             lti_i32 = (last_token_indices.to(torch.int32)
                        if last_token_indices.dtype != torch.int32 else last_token_indices)
         else:
@@ -326,8 +349,15 @@ class HpuEagleProposer(EagleProposer):
             if last_hidden_states.dim() != 2:
                 last_hidden_states = last_hidden_states.view(-1, last_hidden_states.shape[-1])
             if select_and_argmax is not None and last_token_indices.numel() > 0:
-                draft_token_ids = select_and_argmax(last_hidden_states, last_token_indices)
+                sel_out = select_and_argmax(last_hidden_states, last_token_indices)
+                if use_conf_stop and isinstance(sel_out, tuple) and len(sel_out) == 2:
+                    draft_token_ids, step_conf = sel_out
+                else:
+                    draft_token_ids = sel_out
                 if self.num_speculative_tokens == 1:
+                    if step_conf is not None:
+                        keep0 = (step_conf >= conf_threshold).to(torch.int32)
+                        draft_token_ids = draft_token_ids.to(torch.int32) * keep0 + (keep0 - 1)
                     return draft_token_ids.view(-1, 1)
             else:
                 # prepare_inputs can return an empty (float) index tensor, e.g. for warmup batches without drafts.
@@ -365,7 +395,26 @@ class HpuEagleProposer(EagleProposer):
             # Nothing to extend (e.g. warmup batches without drafts); rotary prep cannot take 0 tokens.
             return draft_token_ids.view(0, self.num_speculative_tokens)
         # Generate the remaining draft tokens.
-        draft_token_ids_list = [draft_token_ids]
+        # Keep raw (valid >= 0) token IDs in `next_input_draft` to feed subsequent MTP steps while
+        # writing -1 sentinel into `draft_token_ids_list` for confidence-truncated positions.
+        cum_conf: torch.Tensor | None = None
+        next_input_draft = draft_token_ids
+        if step_conf is not None:
+            cum_conf = step_conf
+            keep_i32 = (cum_conf >= conf_threshold).to(torch.int32)
+            masked_d0 = draft_token_ids.to(torch.int32) * keep_i32 + (keep_i32 - 1)
+            draft_token_ids_list = [masked_d0]
+        else:
+            draft_token_ids_list = [draft_token_ids]
+
+        num_extra_steps = self.num_speculative_tokens - 1
+        active_conf_rows = (min(batch_size, int(block_table_cpu_tensor.shape[0]))
+                            if block_table_cpu_tensor.numel() > 0 else batch_size)
+        if (conf_early_exit and cum_conf is not None and batch_size <= 2 and num_extra_steps > 0
+                and not bool((cum_conf[:active_conf_rows] >= conf_threshold).any().item())):
+            neg_col = torch.full((batch_size, ), -1, dtype=draft_token_ids_list[0].dtype, device=draft_token_ids.device)
+            draft_token_ids_list.extend([neg_col] * num_extra_steps)
+            return torch.stack(draft_token_ids_list, dim=1)
 
         arange_cache = getattr(self, "_step_arange_cache", None)
         if arange_cache is None:
@@ -406,13 +455,12 @@ class HpuEagleProposer(EagleProposer):
                                                                      target_positions_cpu.numel())]
 
         # Decode 1 token each time
-        num_extra_steps = self.num_speculative_tokens - 1
         for token_index in range(num_extra_steps):
             # Update the inputs.
             # cast to int32 is crucial when eagle model is compiled.
             # tensor.argmax() returns int64 by default; fused MTP paths already emit int32.
             # [batch_size]
-            last_draft = draft_token_ids_list[-1]
+            last_draft = next_input_draft
             input_ids = last_draft if last_draft.dtype == torch.int32 else last_draft.int()
 
             if can_device_attn:
@@ -457,19 +505,50 @@ class HpuEagleProposer(EagleProposer):
                 if reused_qsa_state is not None:
                     step_kwargs["reuse_qsa_indexer_state"] = reused_qsa_state
             ret_hidden_states = self.model(**step_kwargs)
-            if (use_fused_step_argmax and isinstance(ret_hidden_states, torch.Tensor)
-                    and ret_hidden_states.dim() == 1
-                    and ret_hidden_states.dtype in (torch.int32, torch.int64)):
-                draft_token_ids_list.append(ret_hidden_states)
-                continue
+            step_conf = None
+            if use_fused_step_argmax:
+                if (use_conf_stop and isinstance(ret_hidden_states, tuple) and len(ret_hidden_states) == 2
+                        and ret_hidden_states[0].dim() == 1):
+                    raw_d, step_conf = ret_hidden_states
+                    next_input_draft = raw_d
+                    if cum_conf is not None:
+                        cum_conf = cum_conf * step_conf
+                        keep_i32 = (cum_conf >= conf_threshold).to(torch.int32)
+                        draft_token_ids_list.append(raw_d.to(torch.int32) * keep_i32 + (keep_i32 - 1))
+                    else:
+                        draft_token_ids_list.append(raw_d)
+                    continue
+                if (isinstance(ret_hidden_states, torch.Tensor) and ret_hidden_states.dim() == 1
+                        and ret_hidden_states.dtype in (torch.int32, torch.int64)):
+                    next_input_draft = ret_hidden_states
+                    draft_token_ids_list.append(ret_hidden_states)
+                    continue
             if (use_fused_extra_next and isinstance(ret_hidden_states, tuple)
-                    and len(ret_hidden_states) in (3, 5)):
-                if len(ret_hidden_states) == 5:
-                    draft_token_ids, hidden_states, _, qsa_best_idx, qsa_vis = ret_hidden_states
-                    reused_qsa_state = (qsa_best_idx, qsa_vis)
+                    and len(ret_hidden_states) in expected_next_lens):
+                if use_conf_stop:
+                    if len(ret_hidden_states) == 6:
+                        raw_d, hidden_states, _, qsa_best_idx, qsa_vis, step_conf = ret_hidden_states
+                        reused_qsa_state = (qsa_best_idx, qsa_vis)
+                    else:
+                        raw_d, hidden_states, _, step_conf = ret_hidden_states
                 else:
-                    draft_token_ids, hidden_states, _ = ret_hidden_states
-                draft_token_ids_list.append(draft_token_ids)
+                    if len(ret_hidden_states) == 5:
+                        raw_d, hidden_states, _, qsa_best_idx, qsa_vis = ret_hidden_states
+                        reused_qsa_state = (qsa_best_idx, qsa_vis)
+                    else:
+                        raw_d, hidden_states, _ = ret_hidden_states
+                next_input_draft = raw_d
+                if step_conf is not None and cum_conf is not None:
+                    cum_conf = cum_conf * step_conf
+                    keep_i32 = (cum_conf >= conf_threshold).to(torch.int32)
+                    draft_token_ids_list.append(raw_d.to(torch.int32) * keep_i32 + (keep_i32 - 1))
+                    if (conf_early_exit and batch_size <= 2 and token_index < num_extra_steps - 1
+                            and not bool((cum_conf[:active_conf_rows] >= conf_threshold).any().item())):
+                        neg_col = torch.full((batch_size, ), -1, dtype=torch.int32, device=raw_d.device)
+                        draft_token_ids_list.extend([neg_col] * (num_extra_steps - 1 - token_index))
+                        break
+                else:
+                    draft_token_ids_list.append(raw_d)
                 continue
 
             if self.method == "mtp" and not isinstance(ret_hidden_states, tuple):
@@ -486,11 +565,26 @@ class HpuEagleProposer(EagleProposer):
 
             hidden_states = hidden_states[:batch_size]
             if select_and_argmax is not None:
-                draft_token_ids = select_and_argmax(last_hidden_states, step_arange_i32)
+                sel_out = select_and_argmax(last_hidden_states, step_arange_i32)
+                if use_conf_stop and isinstance(sel_out, tuple) and len(sel_out) == 2:
+                    draft_token_ids, step_conf = sel_out
+                else:
+                    draft_token_ids = sel_out
             else:
                 logits = self.model.compute_logits(last_hidden_states[:batch_size])
                 draft_token_ids = logits.argmax(dim=-1)
-            draft_token_ids_list.append(draft_token_ids)
+            next_input_draft = draft_token_ids
+            if step_conf is not None and cum_conf is not None:
+                cum_conf = cum_conf * step_conf
+                keep_i32 = (cum_conf >= conf_threshold).to(torch.int32)
+                draft_token_ids_list.append(draft_token_ids.to(torch.int32) * keep_i32 + (keep_i32 - 1))
+                if (conf_early_exit and batch_size <= 2 and token_index < num_extra_steps - 1
+                        and not bool((cum_conf[:active_conf_rows] >= conf_threshold).any().item())):
+                    neg_col = torch.full((batch_size, ), -1, dtype=torch.int32, device=draft_token_ids.device)
+                    draft_token_ids_list.extend([neg_col] * (num_extra_steps - 1 - token_index))
+                    break
+            else:
+                draft_token_ids_list.append(draft_token_ids)
 
         # [batch_size, num_speculative_tokens]
         draft_token_ids = torch.stack(draft_token_ids_list, dim=1)

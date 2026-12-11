@@ -734,6 +734,7 @@ def _tpc_swiglu_fp8_moe_chunk(
     topk_weights: torch.Tensor,
     prequant_f8: torch.Tensor | None = None,
     prequant_scale: torch.Tensor | None = None,
+    token_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Zero-copy indirect FP8 SwiGLU MoE via Gaudi2 TPC kernels for M * topk <= _TPC_MOE_MAX_DRAWS."""
     num_experts, inter, hidden = layer._tpc_moe_meta
@@ -743,6 +744,15 @@ def _tpc_swiglu_fp8_moe_chunk(
     fp8_max = 240.0
 
     local_ids, local_w = _prepare_local_routing(layer, topk_ids, topk_weights, num_experts)
+    mask_1d = token_mask.reshape(-1)[:m] if (token_mask is not None and token_mask.numel() >= m) else None
+    use_w4a8 = getattr(layer, "_use_tpc_w4a8_moe", False)
+    use_grouped_f8 = (not use_w4a8 and m >= 2 and m * topk <= _TPC_MOE_MAX_DRAWS
+                      and getattr(layer, "_use_tpc_moe_grouped", False))
+    if mask_1d is not None and m >= 2 and (use_w4a8 or use_grouped_f8):
+        # Pure int32 arithmetic (no int32 torch.where on HPU): keeps local_ids when mask=1, sets -1 when mask=0
+        # so inkling2_moe_group_experts skips all draws of padded/truncated tokens completely.
+        m_i32 = mask_1d.to(torch.int32).unsqueeze(-1)
+        local_ids = (local_ids * m_i32 + (m_i32 - 1)).contiguous()
 
     if prequant_f8 is not None and prequant_scale is not None:
         x_fp8, x_sc = prequant_f8, prequant_scale
@@ -751,7 +761,7 @@ def _tpc_swiglu_fp8_moe_chunk(
     x_q_i32 = x_fp8.contiguous().view(torch.int32)
     x_sc_1d = x_sc.reshape(-1).float().contiguous()
 
-    if getattr(layer, "_use_tpc_w4a8_moe", False):
+    if use_w4a8:
         lut0, lut1, lut2, lut3 = layer._tpc_w4a8_lut
         if m == 1 and getattr(layer, "_use_tpc_w4a8_direct_b1", False):
             group_meta = local_ids
@@ -791,7 +801,7 @@ def _tpc_swiglu_fp8_moe_chunk(
             lut2,
             lut3,
         )
-    elif m >= 2 and m * topk <= _TPC_MOE_MAX_DRAWS and getattr(layer, "_use_tpc_moe_grouped", False):
+    elif use_grouped_f8:
         group_meta, group_count = torch.ops.custom_op.inkling2_moe_group_experts(
             local_ids, num_experts, n_groups, hidden // 256
         )
@@ -840,8 +850,13 @@ def _tpc_swiglu_fp8_moe_chunk(
         and hidden % 256 == 0
         and getattr(layer, "_use_tpc_moe_topk_sum", False)
     ):
-        return torch.ops.custom_op.qwen4_moe_topk_sum_bf16(partial.view(m, topk, hidden))
-    return partial.view(m, topk, hidden).float().sum(dim=1).to(x_chunk.dtype)
+        out = torch.ops.custom_op.qwen4_moe_topk_sum_bf16(partial.view(m, topk, hidden))
+    else:
+        out = partial.view(m, topk, hidden).float().sum(dim=1).to(x_chunk.dtype)
+    if mask_1d is not None:
+        # Zero skipped token rows via torch.where (not mul) so uninitialized partial HBM cannot leak NaN/Inf.
+        out = torch.where(mask_1d.unsqueeze(-1), out, out.new_zeros(()))
+    return out
 
 
 def tpc_swiglu_fp8_moe(
@@ -851,6 +866,7 @@ def tpc_swiglu_fp8_moe(
     topk_weights: torch.Tensor,
     prequant_f8: torch.Tensor | None = None,
     prequant_scale: torch.Tensor | None = None,
+    token_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Zero-copy indirect FP8 SwiGLU MoE for arbitrary token count (chunks M * topk > _TPC_MOE_MAX_DRAWS)."""
     tokens = x.shape[0]
@@ -870,7 +886,9 @@ def tpc_swiglu_fp8_moe(
             topk_weights,
             prequant_f8=prequant_f8,
             prequant_scale=prequant_scale,
+            token_mask=token_mask,
         )
+    token_mask_1d = token_mask.reshape(-1) if token_mask is not None else None
     chunks = []
     for start in range(0, tokens, max_chunk):
         end = min(start + max_chunk, tokens)
@@ -882,6 +900,7 @@ def tpc_swiglu_fp8_moe(
                 topk_weights[start:end],
                 prequant_f8=prequant_f8[start:end] if prequant_f8 is not None else None,
                 prequant_scale=prequant_scale[start:end] if prequant_scale is not None else None,
+                token_mask=token_mask_1d[start:end] if token_mask_1d is not None else None,
             )
         )
     return torch.cat(chunks, dim=0)

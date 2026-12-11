@@ -167,6 +167,8 @@ class HPUAttentionMetadata(HPUPagedAttentionMetadata, AttentionMetadata):
     gdn_num_accepted: Optional[torch.Tensor] = None  # shape: [batch,]
     # ReplaySSM spec decode: per-request pending replay token count (0 after prefill/commit, 1..1+k after verify).
     gdn_replay_n: Optional[torch.Tensor] = None  # shape: [batch,]
+    # Decode/verify valid token mask [num_tokens] bool: False for padding rows and confidence-truncated draft tokens.
+    moe_token_mask: Optional[torch.Tensor] = None  # shape: [num_tokens,]
 
 
 @dataclass
