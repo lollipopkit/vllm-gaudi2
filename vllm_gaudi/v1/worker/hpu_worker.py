@@ -846,15 +846,36 @@ class HPUWorker(WorkerBase):
             # total per-block cost is real_attn + real_mamba (not
             # max(real_attn, real_mamba)).  Reduce reported memory so
             # the scheduler computes fewer num_blocks that fit.
-            available = max(0, available - qsa_companion_dummy_bytes)
+            prefix_replay_fixed_bytes = 0
+            gdn_replay_enabled = bool(getattr(self.model_runner, "_gdn_replay_enabled", False))
+            gdn_spec_tokens = int(getattr(self.model_runner, "_gdn_spec_tokens", 1))
+            gdn_max_reqs = int(getattr(self.model_runner, "_gdn_max_reqs",
+                                       self.vllm_config.scheduler_config.max_num_seqs))
+            if gdn_replay_enabled and self.vllm_config.cache_config.enable_prefix_caching:
+                replay_total = gdn_max_reqs + 2
+                for s in kv_cache_spec.values():
+                    if isinstance(s, MambaSpec) and s.mamba_type in _GDN_MAMBA_TYPES and len(s.shapes) >= 2:
+                        prefix_replay_fixed_bytes += replay_total * int(s.shapes[1][0]) * gdn_spec_tokens * 320 * 4
+            available = max(0, available - qsa_companion_dummy_bytes - prefix_replay_fixed_bytes)
             padded_page = next(iter(kv_cache_spec.values())).page_size_bytes
             attn_specs = [s for s in kv_cache_spec.values() if isinstance(s, FullAttentionSpec)]
             real_attn = next(s.real_page_size_bytes for s in attn_specs)
             if qsa_companion_per_block > 0 and attn_specs:
                 real_attn += qsa_companion_per_block // len(attn_specs)
+            ple_per_block = 0
+            if getattr(self.model_runner, "is_qwen4_exp", False) and self.vllm_config.cache_config.enable_prefix_caching:
+                ple_k = max(0, gdn_spec_tokens - 1) if gdn_replay_enabled else 0
+                for m in self.model_runner.model.modules():
+                    if callable(getattr(m, "resize_state_cache", None)):
+                        hc_h = int(getattr(m, "hc_hidden_size", 0))
+                        c_len = int(getattr(m, "conv_state_len", 0))
+                        ng_len = int(getattr(m, "ngram_context_len", 0))
+                        ple_per_block += hc_h * (c_len + ple_k) * 2 + (ng_len + ple_k) * 8
             real_mamba = next(
                 sum(math.prod(sh) * get_dtype_size(dt) for sh, dt in zip(s.shapes, s.dtypes))
                 for s in kv_cache_spec.values() if isinstance(s, MambaSpec) and s.mamba_type in _GDN_MAMBA_TYPES)
+            if ple_per_block > 0 and attn_specs:
+                real_mamba += ple_per_block // len(attn_specs)
             total_real = real_attn + real_mamba
             if total_real > padded_page:
                 factor = padded_page / total_real
@@ -863,8 +884,9 @@ class HPUWorker(WorkerBase):
                     "HPU hybrid cache: reducing available KV cache "
                     "memory by %.1f%% (factor=%.3f) for separate "
                     "per-spec allocations (padded_page=%s, "
-                    "real_attn=%s, real_mamba=%s).", (1 - factor) * 100, factor, format_bytes(padded_page),
-                    format_bytes(real_attn), format_bytes(real_mamba))
+                    "real_attn=%s, real_mamba=%s, prefix_replay=%s).", (1 - factor) * 100, factor,
+                    format_bytes(padded_page), format_bytes(real_attn), format_bytes(real_mamba),
+                    format_bytes(prefix_replay_fixed_bytes))
                 available = adjusted
         elif qsa_companion_per_block > 0:
             available = max(0, available - qsa_companion_dummy_bytes)

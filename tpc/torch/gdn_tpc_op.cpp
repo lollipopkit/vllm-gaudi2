@@ -122,20 +122,24 @@ at::Tensor GdnVerifyReplay(at::Tensor pool, at::Tensor kq, at::Tensor value, at:
     for (const auto* t : {&kq, &value, &decay, &beta, &kqdot, &replay_buf})
         TORCH_CHECK(t->scalar_type() == c10::ScalarType::Float && t->is_contiguous(),
                     "gdn_verify_replay expects contiguous float32 tensors");
-    for (const auto* t : {&slots, &replay_n})
-        TORCH_CHECK(t->scalar_type() == c10::ScalarType::Int && t->dim() == 1 && t->is_contiguous(),
-                    "slots and replay_n must be contiguous 1D int32");
+    TORCH_CHECK(slots.scalar_type() == c10::ScalarType::Int && slots.is_contiguous() &&
+                    (slots.dim() == 1 || (slots.dim() == 2 && slots.size(0) == 2)),
+                "slots must be contiguous 1D [B] or 2D [2, B] int32");
+    TORCH_CHECK(replay_n.scalar_type() == c10::ScalarType::Int && replay_n.dim() == 1 && replay_n.is_contiguous(),
+                "replay_n must be contiguous 1D int32");
     TORCH_CHECK(pool.dim() == 4 && pool.size(0) > 0 && pool.size(2) == 128 && pool.size(3) == 128 &&
                     pool.is_contiguous(),
                 "pool must be a contiguous [slots, HV, 128, 128] tensor");
     TORCH_CHECK(kq.dim() == 5 && kq.size(3) == 2 && kq.size(4) == 128, "kq must be [B, T, H, 2, 128]");
     TORCH_CHECK(value.dim() == 4 && value.size(3) == 128 && decay.dim() == 3 && beta.dim() == 3 && kqdot.dim() == 3,
                 "value [B, T, HV, 128], decay/beta [B, T, HV], kqdot [B, T, H]");
-    TORCH_CHECK(slots.size(0) == value.size(0) && replay_n.size(0) == value.size(0), "slots/replay_n must be [B]");
+    const int64_t slots_b = (slots.dim() == 1) ? slots.size(0) : slots.size(1);
+    TORCH_CHECK(slots_b == value.size(0) && replay_n.size(0) == value.size(0), "slots/replay_n must match B");
     TORCH_CHECK(value.size(1) > 0 && value.size(1) <= 8, "gdn_verify_replay supports 1 <= T <= 8");
-    TORCH_CHECK(replay_buf.dim() == 4 && replay_buf.size(0) == pool.size(0) && replay_buf.size(1) == pool.size(1) &&
+    TORCH_CHECK(replay_buf.dim() == 4 && replay_buf.size(0) > 0 &&
+                    (slots.dim() == 2 || replay_buf.size(0) == pool.size(0)) && replay_buf.size(1) == pool.size(1) &&
                     replay_buf.size(2) >= value.size(1) && replay_buf.size(3) == 320,
-                "replay_buf must be [slots, HV, T_cap >= T, 320]");
+                "replay_buf must be [rslots, HV, T_cap >= T, 320]");
     auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kVerifyReplaySchema);
     return op.execute({pool, kq, value, decay, beta, kqdot, slots, replay_n, replay_buf})[0];
 }
@@ -152,16 +156,20 @@ at::Tensor GdnReplayCommit(at::Tensor pool, at::Tensor slots, at::Tensor replay_
                 "gdn_replay_commit pool must be float32, float16, or bfloat16");
     TORCH_CHECK(replay_buf.scalar_type() == c10::ScalarType::Float && replay_buf.is_contiguous(),
                 "replay_buf must be contiguous float32");
-    for (const auto* t : {&slots, &replay_n})
-        TORCH_CHECK(t->scalar_type() == c10::ScalarType::Int && t->dim() == 1 && t->is_contiguous(),
-                    "slots and replay_n must be contiguous 1D int32");
+    TORCH_CHECK(slots.scalar_type() == c10::ScalarType::Int && slots.is_contiguous() &&
+                    (slots.dim() == 1 || (slots.dim() == 2 && slots.size(0) == 2)),
+                "slots must be contiguous 1D [B] or 2D [2, B] int32");
+    TORCH_CHECK(replay_n.scalar_type() == c10::ScalarType::Int && replay_n.dim() == 1 && replay_n.is_contiguous(),
+                "replay_n must be contiguous 1D int32");
     TORCH_CHECK(pool.dim() == 4 && pool.size(0) > 0 && pool.size(2) == 128 && pool.size(3) == 128 &&
                     pool.is_contiguous(),
                 "pool must be a contiguous [slots, HV, 128, 128] tensor");
-    TORCH_CHECK(slots.size(0) == replay_n.size(0) && slots.size(0) > 0, "slots/replay_n must match [B]");
-    TORCH_CHECK(replay_buf.dim() == 4 && replay_buf.size(0) == pool.size(0) && replay_buf.size(1) == pool.size(1) &&
+    const int64_t slots_b = (slots.dim() == 1) ? slots.size(0) : slots.size(1);
+    TORCH_CHECK(slots_b == replay_n.size(0) && slots_b > 0, "slots/replay_n must match B");
+    TORCH_CHECK(replay_buf.dim() == 4 && replay_buf.size(0) > 0 &&
+                    (slots.dim() == 2 || replay_buf.size(0) == pool.size(0)) && replay_buf.size(1) == pool.size(1) &&
                     replay_buf.size(2) > 0 && replay_buf.size(3) == 320,
-                "replay_buf must be [slots, HV, T_cap, 320]");
+                "replay_buf must be [rslots, HV, T_cap, 320]");
     auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kReplayCommitSchema);
     return op.execute({pool, slots, replay_n, replay_buf})[0];
 }

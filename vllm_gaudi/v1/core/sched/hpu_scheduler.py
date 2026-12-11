@@ -33,13 +33,15 @@ class HPUScheduler(Scheduler):
 
     @cached_property
     def _align_to_mamba_block(self) -> bool:
-        """Qwen3.5 hybrid on non-compact GDN with prefix caching: in "align" mode an SSM
-        state is only checkpointed when a step ends on a state-block boundary.
+        """Qwen3.5 / Qwen4 hybrid on non-compact GDN with prefix caching: in "align" mode an SSM
+        state is only checkpointed when a step ends on a state-block boundary (or via an internal
+        prefill checkpoint exported from the final chunk).
         """
-        from vllm_gaudi.platform import HpuPlatform, is_qwen3_5_hybrid_model
+        from vllm_gaudi.platform import HpuPlatform, is_qwen3_5_hybrid_model, is_qwen4_hybrid_model
         if not self.vllm_config.cache_config.enable_prefix_caching:
             return False
-        if not is_qwen3_5_hybrid_model(self.vllm_config.model_config):
+        if not (is_qwen3_5_hybrid_model(self.vllm_config.model_config)
+                or is_qwen4_hybrid_model(self.vllm_config.model_config)):
             return False
         return not HpuPlatform._compact_gdn_active(self.vllm_config)
 
@@ -108,9 +110,33 @@ class HPUScheduler(Scheduler):
         prompt_end = max(request.num_prompt_tokens, request.num_tokens - 1)
         block_size = self._mamba_state_block_size
         if self._align_to_mamba_block and block_size > 0 and block_size % chunk_size == 0:
-            # Round the chunk end down to the state grid, so one chunk may cover several
-            # blocks, and stop at the prompt's last full block so its state stays cacheable.
+            from vllm.v1.kv_cache_interface import (
+                get_mamba_prefill_checkpoint_position,
+                is_mamba_prefill_checkpoint_valid,
+            )
+            # Round intermediate chunk ends down to the state grid so every chunk
+            # starts on a state-block boundary. When the backend supports internal
+            # prefill checkpoints, the final chunk may cross block boundaries and
+            # export its checkpoint in a single pass instead of splitting at last_cacheable.
             end = num_computed_tokens + num_new_tokens
+            ckpt_pos = get_mamba_prefill_checkpoint_position(
+                prompt_end,
+                block_size,
+                drop_eagle_block=getattr(self, "use_eagle_block_drop", False),
+                num_hash_lookahead_tokens=getattr(self, "num_hash_lookahead_tokens", 0),
+            )
+            use_internal_checkpoint = (
+                getattr(self, "mamba_has_prefill_checkpoint_blocks", False)
+                and end >= prompt_end
+                and is_mamba_prefill_checkpoint_valid(
+                    query_start=num_computed_tokens,
+                    query_end=end,
+                    checkpoint_position=ckpt_pos,
+                    hash_block_size=getattr(self, "hash_block_size", block_size),
+                    mamba_block_size=block_size,
+                    checkpoint_alignment=getattr(self, "mamba_prefill_checkpoint_alignment", None),
+                )
+            )
             if end < prompt_end:
                 aligned = end // block_size * block_size
                 if aligned > num_computed_tokens:
@@ -120,11 +146,12 @@ class HPUScheduler(Scheduler):
             # A chunk starting mid-block (after a sub-block chunk) must stop at the next
             # boundary: running past it leaves that block holding the sub-block state,
             # which is then hashed as covering the full block.
-            if num_computed_tokens < prompt_end and num_computed_tokens % block_size:
+            if num_computed_tokens < prompt_end and num_computed_tokens % block_size and not use_internal_checkpoint:
                 end = min(end, (num_computed_tokens // block_size + 1) * block_size)
-            last_cacheable = request.num_tokens - request.num_tokens % block_size
-            if num_computed_tokens < last_cacheable < end:
-                end = last_cacheable
+            if not use_internal_checkpoint:
+                last_cacheable = ckpt_pos
+                if num_computed_tokens < last_cacheable < end:
+                    end = last_cacheable
             return max(end - num_computed_tokens, 0)
         if num_computed_tokens < prompt_end:
             remaining = prompt_end - num_computed_tokens

@@ -33,7 +33,8 @@ def chunk_gated_delta_rule_log_gate(
     state_in_fp32: bool = False,
     preserve_compact_qk: bool = False,
     masked_triangular_decay: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
+    return_chunk_states: bool = False,
+) -> tuple[torch.Tensor, ...]:
     """Log-gate entry point used by the vLLM adapter.
 
     vLLM already computes the forget gate in log space, so this avoids an
@@ -66,6 +67,7 @@ def chunk_gated_delta_rule_log_gate(
         state_in_fp32=state_in_fp32,
         preserve_compact_qk=preserve_compact_qk,
         masked_triangular_decay=masked_triangular_decay,
+        return_chunk_states=return_chunk_states,
     )
 
 

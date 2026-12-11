@@ -92,9 +92,13 @@ tpc_lib_api::GlueCodeReturn GdnVerifyReplayGaudi2::GetGcDefinitions(tpc_lib_api:
     const uint64_t* kq_sz = in_defs->inputTensors[KQ].geometry.maxSizes;
     const uint64_t* v = in_defs->inputTensors[VALUE].geometry.maxSizes;
     const uint64_t* rb = in_defs->inputTensors[REPLAY_BUF].geometry.maxSizes;
-    const uint64_t heads = p[2], slots = p[3], key_heads = kq_sz[2], tokens = v[2], batch = v[3], t_cap = rb[1];
-    if (heads == 0 || key_heads == 0 || heads % key_heads != 0 || slots == 0 || tokens == 0 ||
-        tokens > kMaxReplay || batch == 0 || t_cap < tokens)
+    const uint64_t heads = p[2], slots = p[3], rslots = rb[3], key_heads = kq_sz[2], tokens = v[2], batch = v[3],
+                   t_cap = rb[1];
+    const unsigned slots_dims = in_defs->inputTensors[SLOTS].geometry.dims;
+    if (heads == 0 || key_heads == 0 || heads % key_heads != 0 || slots == 0 || rslots == 0 || tokens == 0 ||
+        tokens > kMaxReplay || batch == 0 || t_cap < tokens || (slots_dims != 1 && slots_dims != 2))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+    if (slots_dims == 1 && rslots != slots)
         return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
 
     const auto pool_dt = in_defs->inputTensors[POOL].geometry.dataType;
@@ -113,13 +117,16 @@ tpc_lib_api::GlueCodeReturn GdnVerifyReplayGaudi2::GetGcDefinitions(tpc_lib_api:
     const uint64_t perHead[] = {heads, tokens, batch};
     const uint64_t perKey[] = {key_heads, tokens, batch};
     const uint64_t perBatch[] = {batch};
-    const uint64_t repBuf[] = {kReplayWidth, t_cap, heads, slots};
+    const uint64_t perBatch2[] = {batch, 2};
+    const uint64_t repBuf[] = {kReplayWidth, t_cap, heads, rslots};
     const auto f32 = tpc_lib_api::DATA_F32;
     const auto i32 = tpc_lib_api::DATA_I32;
+    const bool slots_ok = (slots_dims == 1) ? Is(in_defs->inputTensors[SLOTS], i32, 1, perBatch)
+                                            : Is(in_defs->inputTensors[SLOTS], i32, 2, perBatch2);
     if (!Is(in_defs->inputTensors[POOL], pool_dt, 4, pool) || !Is(in_defs->inputTensors[KQ], f32, 5, kq) ||
         !Is(in_defs->inputTensors[VALUE], f32, 4, rows4) || !Is(in_defs->inputTensors[DECAY], f32, 3, perHead) ||
         !Is(in_defs->inputTensors[BETA], f32, 3, perHead) || !Is(in_defs->inputTensors[KQDOT], f32, 3, perKey) ||
-        !Is(in_defs->inputTensors[SLOTS], i32, 1, perBatch) || !Is(in_defs->inputTensors[REPLAY_N], i32, 1, perBatch) ||
+        !slots_ok || !Is(in_defs->inputTensors[REPLAY_N], i32, 1, perBatch) ||
         !Is(in_defs->inputTensors[REPLAY_BUF], f32, 4, repBuf) || !Is(in_defs->outputTensors[OUT], f32, 4, rows4))
         return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
 
@@ -165,9 +172,11 @@ tpc_lib_api::GlueCodeReturn GdnReplayCommitGaudi2::GetGcDefinitions(tpc_lib_api:
     }
     const uint64_t* p = in_defs->inputTensors[POOL].geometry.maxSizes;
     const uint64_t* rb = in_defs->inputTensors[REPLAY_BUF].geometry.maxSizes;
-    const uint64_t heads = p[2], slots = p[3], t_cap = rb[1];
+    const uint64_t heads = p[2], slots = p[3], rslots = rb[3], t_cap = rb[1];
     const uint64_t batch = in_defs->inputTensors[SLOTS].geometry.maxSizes[0];
-    if (heads == 0 || slots == 0 || t_cap == 0 || batch == 0)
+    const unsigned slots_dims = in_defs->inputTensors[SLOTS].geometry.dims;
+    if (heads == 0 || slots == 0 || rslots == 0 || t_cap == 0 || batch == 0 ||
+        (slots_dims != 1 && slots_dims != 2) || (slots_dims == 1 && rslots != slots))
         return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
 
     const auto pool_dt = in_defs->inputTensors[POOL].geometry.dataType;
@@ -182,11 +191,14 @@ tpc_lib_api::GlueCodeReturn GdnReplayCommitGaudi2::GetGcDefinitions(tpc_lib_api:
 
     const uint64_t pool[] = {kDim, kDim, heads, slots};
     const uint64_t perBatch[] = {batch};
-    const uint64_t repBuf[] = {kReplayWidth, t_cap, heads, slots};
+    const uint64_t perBatch2[] = {batch, 2};
+    const uint64_t repBuf[] = {kReplayWidth, t_cap, heads, rslots};
     const uint64_t dummySz[] = {1};
     const auto f32 = tpc_lib_api::DATA_F32;
     const auto i32 = tpc_lib_api::DATA_I32;
-    if (!Is(in_defs->inputTensors[POOL], pool_dt, 4, pool) || !Is(in_defs->inputTensors[SLOTS], i32, 1, perBatch) ||
+    const bool slots_ok = (slots_dims == 1) ? Is(in_defs->inputTensors[SLOTS], i32, 1, perBatch)
+                                            : Is(in_defs->inputTensors[SLOTS], i32, 2, perBatch2);
+    if (!Is(in_defs->inputTensors[POOL], pool_dt, 4, pool) || !slots_ok ||
         !Is(in_defs->inputTensors[REPLAY_N], i32, 1, perBatch) ||
         !Is(in_defs->inputTensors[REPLAY_BUF], f32, 4, repBuf) ||
         !Is(in_defs->outputTensors[DUMMY_OUT], f32, 1, dummySz))

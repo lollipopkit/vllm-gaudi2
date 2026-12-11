@@ -16,6 +16,8 @@ void main(tensor pool, tensor slots_t, tensor replay_n_t, tensor replay_buf, ten
     const int5 is_start = get_index_space_offset();
     const int5 is_end = get_index_space_size() + is_start;
     const int max_slots = get_dim_size(pool, 3);
+    const int max_rslots = get_dim_size(replay_buf, 3);
+    const int has_rslots = (get_dim_size(slots_t, 1) >= 2);
     const int t_cap = get_dim_size(replay_buf, 1);
     const int max_rep = (t_cap < MAX_REPLAY) ? t_cap : MAX_REPLAY;
 
@@ -24,6 +26,14 @@ void main(tensor pool, tensor slots_t, tensor replay_n_t, tensor replay_buf, ten
         int5 bc = {b, 0, 0, 0, 0};
         const int slot = s_i32_ld_g((__global__ int*)gen_addr(bc, slots_t));
         if (slot < 0 || slot >= max_slots)
+            continue;
+        int rslot = slot;
+        if (has_rslots)
+        {
+            int5 rsc = {b, 1, 0, 0, 0};
+            rslot = s_i32_ld_g((__global__ int*)gen_addr(rsc, slots_t));
+        }
+        if (rslot < 0 || rslot >= max_rslots)
             continue;
         int n_rep = s_i32_ld_g((__global__ int*)gen_addr(bc, replay_n_t));
         if (n_rep <= 0)
@@ -34,7 +44,7 @@ void main(tensor pool, tensor slots_t, tensor replay_n_t, tensor replay_buf, ten
         for (int h = is_start[1]; h < is_end[1]; h++)
         {
             float64 suf = 1.0f;
-            int5 rbc = {0, 0, h, slot, 0};
+            int5 rbc = {0, 0, h, rslot, 0};
             for (int r = n_rep - 1; r >= 0; r--)
             {
                 rbc[1] = r;
@@ -51,7 +61,7 @@ void main(tensor pool, tensor slots_t, tensor replay_n_t, tensor replay_buf, ten
             const float64 G = suf;
             int5 sc0 = {0, 0, h, slot, 0};
             int5 sc1 = {LANES, 0, h, slot, 0};
-            int5 rkc = {0, 0, h, slot, 0};
+            int5 rkc = {0, 0, h, rslot, 0};
             for (int i = 0; i < DIM; i += 2)
             {
                 float64_pair_t pa = GDN_LD_STATE_PAIR(sc0, sc1, i, pool);

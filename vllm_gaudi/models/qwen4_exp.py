@@ -188,6 +188,10 @@ _QWEN4EXP_HF_TO_VLLM_MAPPER = WeightsMapper(orig_to_new_prefix={
 
 
 class HpuQwen4ExpForwardMetadata:
+    # Configured by HPUModelRunner.initialize_kv_cache so PLE reads the exact
+    # Mamba/GDN KV-cache group row and distinguishes the prefix-cache pad block.
+    mamba_group_idx: int = 0
+    mamba_pad_block_id: int | None = None
 
     def __init__(self, attn_metadata: Any, num_tokens: int) -> None:
         md = attn_metadata
@@ -208,14 +212,20 @@ class HpuQwen4ExpForwardMetadata:
         self.slot_mapping = md.slot_mapping
         self.block_list = md.block_list
         self.block_groups = md.block_groups
+        gidx = int(self.mamba_group_idx)
         load_indices = getattr(md, "load_indices_tensor", None)
         if load_indices is not None and load_indices.dim() == 2:
-            load_indices = load_indices[0]
+            load_indices = load_indices[gidx if gidx < load_indices.shape[0] else 0]
         self.state_indices = load_indices
         store_indices = getattr(md, "store_indices_tensor", None)
         if store_indices is not None and store_indices.dim() == 2:
-            store_indices = store_indices[0]
+            store_indices = store_indices[gidx if gidx < store_indices.shape[0] else 0]
         self.store_indices = store_indices if store_indices is not None else load_indices
+        bcr = getattr(md, "blocks_caching_range", None)
+        if bcr is not None and bcr.dim() == 2:
+            bcr = bcr[gidx if gidx < bcr.shape[0] else 0]
+        self.blocks_caching_range = bcr
+        self.seqlens_offsets_for_blocks = getattr(md, "seqlens_offsets_for_blocks", None)
         if not self.is_prompt:
             if load_indices is not None and load_indices.numel() > 0:
                 self.num_decodes = int(load_indices.numel())
@@ -253,6 +263,8 @@ class HpuQwen4ExpForwardMetadata:
             self._qlen_cached: int | None = None
             self._ctx0_cached: int | None = None
             self._has_init0_cached: bool | None = None
+            self._bcr_list_cached: list[int] | None = None
+            self._off_list_cached: list[int] | None = None
         else:
             # Decode path: avoid any host .item() sync during construction so
             # compiled decode graphs capture cleanly. Sparse fallback (>2k ctx)
@@ -260,6 +272,8 @@ class HpuQwen4ExpForwardMetadata:
             self._qlen_cached = 1
             self._ctx0_cached = 0
             self._has_init0_cached = False
+            self._bcr_list_cached = None
+            self._off_list_cached = None
 
     @property
     def qlen(self) -> int:
@@ -285,11 +299,32 @@ class HpuQwen4ExpForwardMetadata:
         return self._has_init0_cached
 
     @property
+    def anchor_blocks_and_offsets(self) -> tuple[list[int], list[int]]:
+        """Host-cached (blocks_caching_range, seqlens_offsets_for_blocks) read once per prefill step."""
+        if self._bcr_list_cached is None:
+            if (self.blocks_caching_range is not None and self.seqlens_offsets_for_blocks is not None
+                    and self.blocks_caching_range.numel() > 0):
+                self._bcr_list_cached = self.blocks_caching_range.reshape(-1).tolist()
+                self._off_list_cached = self.seqlens_offsets_for_blocks.reshape(-1).tolist()
+            else:
+                self._bcr_list_cached = []
+                self._off_list_cached = []
+        assert self._off_list_cached is not None
+        return self._bcr_list_cached, self._off_list_cached
+
+    def _valid_state_mask(self, si: torch.Tensor) -> torch.Tensor:
+        valid = si >= 0
+        pad_id = self.mamba_pad_block_id
+        if pad_id is not None:
+            valid = valid & (si != pad_id)
+        return valid
+
+    @property
     def num_real_reqs(self) -> int:
         if self._num_real_reqs_cached is None:
             if self.state_indices is not None:
                 si = self.state_indices.reshape(-1)
-                self._num_real_reqs_cached = int((si >= 0).sum().item())
+                self._num_real_reqs_cached = int(self._valid_state_mask(si).sum().item())
             else:
                 self._num_real_reqs_cached = self.num_tokens
         return self._num_real_reqs_cached
@@ -299,7 +334,7 @@ class HpuQwen4ExpForwardMetadata:
         if self._token_mask_cached is None:
             if self.state_indices is not None and self.num_decodes > 0:
                 si = self.state_indices.reshape(-1)
-                valid_req = si[:self.num_decodes] >= 0
+                valid_req = self._valid_state_mask(si[:self.num_decodes])
                 if self.spec_tokens > 1:
                     m = valid_req.unsqueeze(1).expand(self.num_decodes, self.spec_tokens).reshape(-1)
                 else:
@@ -334,7 +369,7 @@ class HpuQwen4ExpForwardMetadata:
             if self.is_prompt:
                 if self.state_indices is not None and self.state_indices.numel():
                     si = self.state_indices.reshape(-1)
-                    valid = si[si >= 0]
+                    valid = si[self._valid_state_mask(si)]
                     self._request_slots_cached = valid.to(torch.int64) \
                         if valid.numel() else torch.zeros(1, dtype=torch.int64, device=self.device)
                 else:
@@ -342,8 +377,8 @@ class HpuQwen4ExpForwardMetadata:
             else:
                 n = self.num_real_reqs
                 if self.state_indices is not None:
-                    si = self.state_indices.reshape(-1).to(torch.int64)
-                    self._request_slots_cached = si[si >= 0][:n]
+                    si = self.state_indices.reshape(-1)
+                    self._request_slots_cached = si[self._valid_state_mask(si)].to(torch.int64)[:n]
                 else:
                     self._request_slots_cached = torch.arange(n, dtype=torch.int64, device=self.device)
         return self._request_slots_cached
@@ -356,7 +391,7 @@ class HpuQwen4ExpForwardMetadata:
         pad_slot = num_slots - 1
         if self.state_indices is not None:
             si = self.state_indices.reshape(-1)[:self.num_tokens].to(torch.int32)
-            valid = si >= 0
+            valid = self._valid_state_mask(si)
             valid_i32 = valid.to(torch.int32)
             # Pure int32 arithmetic: HPU miscompiles int32 torch.where inside torch.compile.
             safe = (si * valid_i32 + pad_slot * (1 - valid_i32)).clamp(0, pad_slot)
@@ -369,6 +404,7 @@ class HpuQwen4ExpForwardMetadata:
         self,
         num_slots: int,
         replay_stride: int = 1,
+        use_conv_rewind: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Static-shape (load_safe [B], store_safe [B, T], valid [B]) for decode / spec-verify.
 
@@ -411,7 +447,7 @@ class HpuQwen4ExpForwardMetadata:
             return load_safe, store_safe, valid
         if self.state_indices is not None:
             load_raw = self.state_indices.reshape(-1)[:batch].to(torch.int32)
-            valid = load_raw >= 0
+            valid = self._valid_state_mask(load_raw)
             valid_i32 = valid.to(torch.int32)
             load_safe = (load_raw * valid_i32 + pad_slot * (1 - valid_i32)).clamp(0, pad_slot)
         else:
@@ -419,11 +455,16 @@ class HpuQwen4ExpForwardMetadata:
             valid = torch.ones(batch, dtype=torch.bool, device=self.device)
         if self.store_indices is not None:
             base_raw = self.store_indices.reshape(-1)[:batch].to(torch.int32)
-            base_valid = base_raw >= 0
+            base_valid = self._valid_state_mask(base_raw)
             bv_i32 = base_valid.to(torch.int32).unsqueeze(1)
-            offsets = torch.arange(tokens, device=self.device, dtype=torch.int32).unsqueeze(0)
-            raw_store = base_raw.unsqueeze(1) + offsets
-            store_safe = (raw_store * bv_i32 + pad_slot * (1 - bv_i32)).clamp(0, pad_slot)
+            if use_conv_rewind:
+                store_safe = (base_raw.unsqueeze(1) * bv_i32 + pad_slot * (1 - bv_i32)).clamp(0, pad_slot).expand(
+                    batch, tokens
+                )
+            else:
+                offsets = torch.arange(tokens, device=self.device, dtype=torch.int32).unsqueeze(0)
+                raw_store = base_raw.unsqueeze(1) + offsets
+                store_safe = (raw_store * bv_i32 + pad_slot * (1 - bv_i32)).clamp(0, pad_slot)
             valid = valid & base_valid
         else:
             store_safe = load_safe.unsqueeze(1).expand(batch, tokens)
@@ -3258,6 +3299,8 @@ class HpuQwen4ExpPLELayer(nn.Module):
 
         self.num_slots = num_slots
         self._replay_stride: int = 1
+        self._conv_rewind_k: int = 0
+        self._prefix_caching: bool = False
         self.register_buffer(
             "conv_state",
             torch.zeros(num_slots, self.hc_hidden_size, self.conv_state_len, dtype=torch.bfloat16),
@@ -3276,6 +3319,100 @@ class HpuQwen4ExpPLELayer(nn.Module):
             self.conv_state_len,
             self.hc_hidden_size,
         )
+
+    def resize_state_cache(
+        self,
+        num_slots: int,
+        *,
+        max_spec_k: int = 0,
+        use_conv_rewind: bool = False,
+        prefix_caching: bool = False,
+    ) -> None:
+        """Resize PLE conv_state and ngram_history to match the Mamba/GDN block pool."""
+        device = self.conv_state.device
+        rewind_k = int(max_spec_k) if (use_conv_rewind and max_spec_k > 0) else 0
+        conv_width = self.conv_state_len + rewind_k
+        ngram_width = self.ngram_context_len + rewind_k
+        self.num_slots = int(num_slots)
+        self._conv_rewind_k = rewind_k
+        self._prefix_caching = bool(prefix_caching)
+        if use_conv_rewind or prefix_caching:
+            self._replay_stride = 1
+        if (
+            self.conv_state.shape != (self.num_slots, self.hc_hidden_size, conv_width)
+            or self.ngram_history.shape != (self.num_slots, ngram_width)
+        ):
+            self.conv_state = torch.zeros(
+                self.num_slots,
+                self.hc_hidden_size,
+                conv_width,
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            self.ngram_history = torch.full(
+                (self.num_slots, ngram_width),
+                self.eos_token_id,
+                dtype=torch.int64,
+                device=device,
+            )
+        logger.info(
+            "HpuQwen4ExpPLELayer %s resized: slots=%d conv_width=%d (rewind_k=%d) prefix_caching=%s",
+            self.prefix,
+            self.num_slots,
+            conv_width,
+            rewind_k,
+            self._prefix_caching,
+        )
+
+    def copy_state_blocks(self, src_blocks: torch.Tensor, dst_blocks: torch.Tensor) -> None:
+        """Copy full PLE conv_state and ngram_history rows for CoW or block handoff."""
+        if src_blocks.numel() == 0:
+            return
+        pad_slot = self.num_slots - 1
+        src = src_blocks.to(device=self.conv_state.device, dtype=torch.int64).clamp(0, pad_slot)
+        dst = dst_blocks.to(device=self.conv_state.device, dtype=torch.int64).clamp(0, pad_slot)
+        self.conv_state.index_copy_(0, dst, self.conv_state.index_select(0, src))
+        if self.ngram_history.shape[1] > 0:
+            self.ngram_history.index_copy_(0, dst, self.ngram_history.index_select(0, src))
+
+    def copy_boundary_state(
+        self,
+        src_blocks: torch.Tensor,
+        dst_blocks: torch.Tensor,
+        bias_t: torch.Tensor,
+    ) -> None:
+        """Rewind PLE conv_state and ngram_history to spec offset ``bias_t`` and commit into ``dst_blocks``."""
+        if src_blocks.numel() == 0:
+            return
+        dev = self.conv_state.device
+        pad_slot = self.num_slots - 1
+        src = src_blocks.to(device=dev, dtype=torch.int64).clamp(0, pad_slot)
+        dst = dst_blocks.to(device=dev, dtype=torch.int64).clamp(0, pad_slot)
+        k = self._conv_rewind_k
+        win = self.conv_state_len
+        w = self.ngram_context_len
+        if k <= 0:
+            self.copy_state_blocks(src, dst)
+            return
+        off = bias_t.reshape(-1).to(device=dev, dtype=torch.int32).clamp(0, k)
+        conv_src = self.conv_state.index_select(0, src)  # [N, C, win + k]
+        conv_rewound = conv_src[:, :, :win]
+        for offset in range(1, k + 1):
+            conv_rewound = torch.where(
+                (off == offset).view(-1, 1, 1),
+                conv_src[:, :, offset:offset + win],
+                conv_rewound,
+            )
+        dst_conv = self.conv_state.index_select(0, dst)
+        self.conv_state.index_copy_(0, dst, torch.cat([dst_conv[:, :, :k], conv_rewound], dim=-1))
+        if w > 0:
+            ng_src = self.ngram_history.index_select(0, src)  # [N, W + k]
+            ng_rewound = ng_src[:, :w]
+            for offset in range(1, k + 1):
+                sel = (off == offset).to(torch.int64).view(-1, 1)
+                ng_rewound = ng_src[:, offset:offset + w] * sel + ng_rewound * (1 - sel)
+            dst_ng = self.ngram_history.index_select(0, dst)
+            self.ngram_history.index_copy_(0, dst, torch.cat([dst_ng[:, :k], ng_rewound], dim=1))
 
     # -- PLE gate (torch port of ops/ple.py _ple_gate_kernel) -----------------
 
@@ -3317,6 +3454,61 @@ class HpuQwen4ExpPLELayer(nn.Module):
             return torch.remainder(safe_s0, max(self.num_slots, 1)).to(torch.int64)
         return torch.zeros(1, dtype=torch.int64, device=device)
 
+    def _prefill_has_init(self, md: HpuQwen4ExpForwardMetadata, slot_t: torch.Tensor) -> bool:
+        if not md.has_init0:
+            return False
+        if self._prefix_caching:
+            # Block 0 is the reserved null block in prefix caching; never read state from it.
+            return int(slot_t.reshape(-1)[0].item()) != 0
+        return True
+
+    def _write_prefill_state_at_offset(
+        self,
+        conv_input: torch.Tensor,
+        flat_ids: torch.Tensor,
+        old_conv_tail: torch.Tensor,
+        old_ngram_tail: torch.Tensor | None,
+        has_init: bool,
+        end_offset: int,
+        write_slot_t: torch.Tensor,
+    ) -> None:
+        """Write committed PLE conv_state and ngram_history at relative prefill end_offset into write_slot_t."""
+        state = self.conv_state
+        device = state.device
+        win = self.conv_state_len
+        i_idx = torch.arange(win, device=device, dtype=torch.int64)
+        m_idx = i_idx + end_offset
+        from_state = (m_idx <= win - 1) & has_init
+        state_selected = old_conv_tail.index_select(1, m_idx.clamp(max=win - 1))  # [C, win]
+        state_vals = state_selected.to(conv_input.dtype).T  # [win, C]
+        chunk_rows = (m_idx - win).clamp(0, conv_input.shape[0] - 1)
+        chunk_vals = conv_input[chunk_rows].to(conv_input.dtype)  # [win, C]
+        values = torch.where(from_state.unsqueeze(-1), state_vals, chunk_vals)
+        valid = ((m_idx >= win) & ((m_idx - win) < end_offset)) | from_state
+        values = torch.where(valid.unsqueeze(-1), values, torch.zeros_like(values))
+        new_tail = values.to(state.dtype).T.unsqueeze(0).contiguous()  # [1, C, win]
+        k = self._conv_rewind_k
+        if k > 0:
+            pad_left = torch.zeros((1, self.hc_hidden_size, k), dtype=state.dtype, device=device)
+            state.index_copy_(0, write_slot_t, torch.cat([pad_left, new_tail], dim=-1))
+        else:
+            state.index_copy_(0, write_slot_t, new_tail)
+
+        if self.ngram_context_len > 0 and end_offset > 0:
+            w = self.ngram_context_len
+            toks = flat_ids.reshape(-1)[max(end_offset - w, 0):end_offset].to(torch.int64)
+            if toks.numel() < w:
+                if has_init and old_ngram_tail is not None:
+                    toks = torch.cat([old_ngram_tail, toks])[-w:]
+                else:
+                    pad = torch.full((w - toks.numel(), ), self.eos_token_id, dtype=torch.int64, device=device)
+                    toks = torch.cat([pad, toks])
+            if k > 0:
+                pad_ng = torch.full((1, k), self.eos_token_id, dtype=torch.int64, device=device)
+                self.ngram_history.index_copy_(0, write_slot_t, torch.cat([pad_ng, toks.unsqueeze(0)], dim=1))
+            else:
+                self.ngram_history.index_copy_(0, write_slot_t, toks.unsqueeze(0))
+
     def _prefill_writeback(
         self,
         conv_input: torch.Tensor,
@@ -3324,36 +3516,37 @@ class HpuQwen4ExpPLELayer(nn.Module):
         slot_t: torch.Tensor,
         flat_ids: torch.Tensor,
     ) -> None:
-        """Prefill state writeback: last STATE_LEN of (old tail + chunk).
-
-        Direct port of _ple_conv_writeback_kernel (MODE=prefill,
-        slot_off=0, shift=qlen): for i in [0, win): src m = shift + i;
-        state if (m <= STATE_LEN-1 and has_init) else chunk row
-        (m - STATE_LEN); rows whose source lies beyond the chunk read
-        zeros (fresh chunk short of the window).
-        """
+        """Prefill state writeback: last STATE_LEN of (old tail + chunk), plus periodic prefix-cache anchors."""
         state = self.conv_state
         device = state.device
         qlen = md.qlen
-        has_init = md.has_init0
+        has_init = self._prefill_has_init(md, slot_t)
         win = self.conv_state_len
-        i_idx = torch.arange(win, device=device, dtype=torch.int64)
-        m_idx = i_idx + qlen
-        # Upstream reads the OLD state at flat index m = shift + i (the
-        # state stream notionally extends to the right; only m <= win-1
-        # rows are real, everything beyond reads masked → the i_idx clamp
-        # below never selects a wrong row because from_state is False
-        # whenever m > win-1).
-        from_state = (m_idx <= win - 1) & has_init
-        state_slot = state.index_select(0, slot_t).squeeze(0)  # [C, win]
-        state_selected = state_slot.index_select(1, m_idx.clamp(max=win - 1))  # [C, win], source index m
-        state_vals = state_selected.to(conv_input.dtype).T  # [win, C]
-        chunk_rows = (m_idx - self.conv_state_len).clamp(0, conv_input.shape[0] - 1)
-        chunk_vals = conv_input[chunk_rows].to(conv_input.dtype)  # [win, C]
-        values = torch.where(from_state.unsqueeze(-1), state_vals, chunk_vals)
-        # Sources beyond the chunk (m - STATE_LEN >= qlen) read zero.
-        valid = ((m_idx - self.conv_state_len) < qlen) | from_state
-        values = torch.where(valid.unsqueeze(-1), values, torch.zeros_like(values))
+        w = self.ngram_context_len
+        old_conv_tail = state.index_select(0, slot_t).squeeze(0)[:, -win:]  # [C, win]
+        old_ngram_tail = (
+            self.ngram_history.index_select(0, slot_t).squeeze(0)[-w:]
+            if w > 0
+            else None
+        )
+
+        # Persist intermediate periodic prefix-cache anchor blocks when spanning multiple mamba blocks.
+        if (self._prefix_caching and md.blocks_caching_range is not None
+                and md.seqlens_offsets_for_blocks is not None and md.blocks_caching_range.numel() > 0):
+            anc_pair = getattr(md, "anchor_blocks_and_offsets", None)
+            if anc_pair is not None:
+                bcr_list, off_list = anc_pair
+            else:
+                bcr_list = md.blocks_caching_range.reshape(-1).tolist()
+                off_list = md.seqlens_offsets_for_blocks.reshape(-1).tolist()
+            pad_slot = self.num_slots - 1
+            for b_id, off in zip(bcr_list, off_list):
+                if 0 < b_id < pad_slot and 0 < off < qlen:
+                    anc_slot_t = torch.tensor([b_id], dtype=torch.int64, device=device)
+                    self._write_prefill_state_at_offset(
+                        conv_input, flat_ids, old_conv_tail, old_ngram_tail, has_init, int(off), anc_slot_t
+                    )
+
         write_slot_t = slot_t
         if md.store_indices is not None and md.store_indices.numel():
             s0 = md.store_indices.reshape(-1)[:1].to(device=device, dtype=torch.int32)
@@ -3364,19 +3557,9 @@ class HpuQwen4ExpPLELayer(nn.Module):
             safe_store = torch.remainder(valid_i32 * mapped, mod)
             slot_i32 = slot_t.to(torch.int32)
             write_slot_t = (valid_i32 * safe_store + (1 - valid_i32) * slot_i32).to(torch.int64)
-        state.index_copy_(0, write_slot_t, values.to(state.dtype).T.unsqueeze(0).contiguous())
-
-        if self.ngram_context_len > 0 and qlen > 0:
-            w = self.ngram_context_len
-            toks = flat_ids.reshape(-1)[max(qlen - w, 0):qlen].to(torch.int64)
-            if toks.numel() < w:
-                if has_init:
-                    prev_hist = self.ngram_history.index_select(0, slot_t).squeeze(0)
-                    toks = torch.cat([prev_hist, toks])[-w:]
-                else:
-                    pad = torch.full((w - toks.numel(), ), self.eos_token_id, dtype=torch.int64, device=device)
-                    toks = torch.cat([pad, toks])
-            self.ngram_history.index_copy_(0, write_slot_t, toks.unsqueeze(0))
+        self._write_prefill_state_at_offset(
+            conv_input, flat_ids, old_conv_tail, old_ngram_tail, has_init, qlen, write_slot_t
+        )
 
     def _short_conv(
         self,
@@ -3397,12 +3580,12 @@ class HpuQwen4ExpPLELayer(nn.Module):
         qlen = md.qlen
         if slot_t is None:
             slot_t = self._prefill_slot(md)
-        has_init = md.has_init0
+        has_init = self._prefill_has_init(md, slot_t)
         j = torch.arange(qlen, device=device, dtype=torch.int64)
         h = j.unsqueeze(1) + self.short_conv_dilation * k_offsets
         from_state = (h <= self.conv_state_len - 1) & has_init
         state_idx = h.clamp(max=self.conv_state_len - 1)
-        state_slot = state.index_select(0, slot_t).squeeze(0)  # [C, win]
+        state_slot = state.index_select(0, slot_t).squeeze(0)[:, -self.conv_state_len:]  # [C, win]
         state_taps_c = state_slot.index_select(1, state_idx.reshape(-1))  # [C, K*qlen]
         state_taps = state_taps_c.view(self.hc_hidden_size, qlen, self.conv_kernel_size).permute(1, 2, 0)
         input_rows = (h - self.conv_state_len).clamp(0, num_tokens - 1)
@@ -3432,8 +3615,10 @@ class HpuQwen4ExpPLELayer(nn.Module):
         device = hidden_states.device
         flat_ids = input_ids.reshape(-1).to(torch.int64)
         slot_t = self._prefill_slot(md)
-        fresh = not md.has_init0 and md.ctx0 == 0
-        history = self.ngram_history.index_select(0, slot_t)
+        has_init = self._prefill_has_init(md, slot_t)
+        fresh = not has_init
+        w = self.ngram_context_len
+        history = self.ngram_history.index_select(0, slot_t)[:, -w:] if w > 0 else self.ngram_history.index_select(0, slot_t)
         if fresh:
             history = torch.full_like(history, self.eos_token_id)
         qsl = torch.tensor([0, md.qlen], dtype=torch.int64, device=device)
@@ -3449,23 +3634,62 @@ class HpuQwen4ExpPLELayer(nn.Module):
         flat_ids: torch.Tensor,
         load_safe: torch.Tensor,
         store_safe: torch.Tensor,
+        num_accepted: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Full static-shape PLE decode/spec-verify step (safe for hpu_backend compile)."""
         B, T = store_safe.shape[0], store_safe.shape[1]
         W = self.ngram_context_len
-        state_rows = self.conv_state.index_select(0, load_safe)  # [B, C, win]
+        win = self.conv_state_len
+        rewind_k = self._conv_rewind_k
         ids_bt = flat_ids.view(B, T)
-        if W > 0:
-            ngram_ctx = self.ngram_history.index_select(0, load_safe)  # [B, W]
-            seq = torch.cat([ngram_ctx, ids_bt], dim=1)  # [B, W + T]
-            ctx_all = (
-                ngram_ctx
-                if T == 1
-                else torch.stack([seq[:, t:t + W] for t in range(T)], dim=1).reshape(B * T, W)
-            )
+
+        if rewind_k > 0:
+            conv_full = self.conv_state.index_select(0, load_safe)  # [B, C, win + k]
+            if num_accepted is not None:
+                off = (num_accepted.reshape(-1)[:B].to(torch.int32) - 1).clamp(0, rewind_k)
+            else:
+                off = torch.full((B, ), rewind_k, device=load_safe.device, dtype=torch.int32)
+            state_rows = conv_full[:, :, :win]
+            for offset in range(1, rewind_k + 1):
+                state_rows = torch.where(
+                    (off == offset).view(B, 1, 1),
+                    conv_full[:, :, offset:offset + win],
+                    state_rows,
+                )
+            init_state_rows = state_rows
+            if W > 0:
+                ng_full = self.ngram_history.index_select(0, load_safe)  # [B, W + k]
+                ngram_ctx = ng_full[:, :W]
+                for offset in range(1, rewind_k + 1):
+                    sel = (off == offset).to(torch.int64).view(B, 1)
+                    ngram_ctx = ng_full[:, offset:offset + W] * sel + ngram_ctx * (1 - sel)
+                seq = torch.cat([ngram_ctx, ids_bt], dim=1)  # [B, W + T]
+                ctx_all = (
+                    ngram_ctx
+                    if T == 1
+                    else torch.stack([seq[:, t:t + W] for t in range(T)], dim=1).reshape(B * T, W)
+                )
+            else:
+                ng_full = None
+                seq = ids_bt
+                ctx_all = self.ngram_history.new_empty((B * T, 0))
         else:
-            seq = ids_bt
-            ctx_all = self.ngram_history.new_empty((B * T, 0))
+            conv_full = None
+            ng_full = None
+            init_state_rows = None
+            state_rows = self.conv_state.index_select(0, load_safe)  # [B, C, win]
+            if W > 0:
+                ngram_ctx = self.ngram_history.index_select(0, load_safe)  # [B, W]
+                seq = torch.cat([ngram_ctx, ids_bt], dim=1)  # [B, W + T]
+                ctx_all = (
+                    ngram_ctx
+                    if T == 1
+                    else torch.stack([seq[:, t:t + W] for t in range(T)], dim=1).reshape(B * T, W)
+                )
+            else:
+                seq = ids_bt
+                ctx_all = self.ngram_history.new_empty((B * T, 0))
+
         ngram_ids = self.ple_embedding.compute_ngram_ids_decode(flat_ids, ctx_all)
         embeddings = self.ple_embedding._lookup_ids(ngram_ids).to(hidden_states.dtype)
 
@@ -3489,10 +3713,29 @@ class HpuQwen4ExpPLELayer(nn.Module):
             )
             outs.append(ple_out_t)
             state_rows = torch.cat([state_rows[:, :, 1:], ci_t.to(state_rows.dtype).unsqueeze(-1)], dim=-1)
-            dst_t = store_safe[:, t].to(torch.int64)
-            self.conv_state.index_copy_(0, dst_t, state_rows)
-            if W > 0:
-                self.ngram_history.index_copy_(0, dst_t, seq[:, t + 1:t + 1 + W])
+            if rewind_k == 0:
+                dst_t = store_safe[:, t].to(torch.int64)
+                self.conv_state.index_copy_(0, dst_t, state_rows)
+                if W > 0:
+                    self.ngram_history.index_copy_(0, dst_t, seq[:, t + 1:t + 1 + W])
+
+        if rewind_k > 0:
+            assert init_state_rows is not None and conv_full is not None
+            dst_slot = store_safe[:, 0].to(torch.int64)
+            ci_seq = conv_bt.transpose(1, 2).to(state_rows.dtype)  # [B, C, T]
+            full_conv = torch.cat([init_state_rows, ci_seq], dim=-1)  # [B, C, win + T]
+            if T == rewind_k + 1:
+                new_conv = full_conv[:, :, 1:]  # [B, C, win + k]
+                self.conv_state.index_copy_(0, dst_slot, new_conv)
+                if W > 0:
+                    self.ngram_history.index_copy_(0, dst_slot, seq[:, 1:1 + W + rewind_k])
+            else:
+                # Non-spec decode (T < k + 1): commit final win cols into the trailing [k:] slice.
+                self.conv_state.index_copy_(0, dst_slot, torch.cat([conv_full[:, :, :rewind_k], state_rows], dim=-1))
+                if W > 0:
+                    assert ng_full is not None
+                    self.ngram_history.index_copy_(0, dst_slot, torch.cat([ng_full[:, :rewind_k], seq[:, T:T + W]], dim=1))
+
         ple_output = outs[0] if T == 1 else torch.stack(outs, dim=1).reshape(B * T, self.hc_hidden_size)
         # Return gated_all as a graph output to materialize it before both
         # norm_conv (reduction) and gated + conv_out (elementwise); works
@@ -3510,11 +3753,17 @@ class HpuQwen4ExpPLELayer(nn.Module):
             return self._forward_prefill(hidden_states, input_ids, md)
 
         flat_ids = input_ids.reshape(-1).to(torch.int64)
-        load_safe, store_safe, _ = md.decode_spec_slots(self.num_slots, replay_stride=self._replay_stride)
+        use_rewind = self._conv_rewind_k > 0
+        load_safe, store_safe, _ = md.decode_spec_slots(
+            self.num_slots,
+            replay_stride=self._replay_stride,
+            use_conv_rewind=use_rewind,
+        )
+        gdn_acc = getattr(md.raw_attn_metadata, "gdn_num_accepted", None) if use_rewind else None
         step_fn = getattr(self, "_compiled_ple_decode_step", None)
         if step_fn is None:
             step_fn = self._ple_decode_step
-        ple_output, _ = step_fn(hidden_states, flat_ids, load_safe, store_safe)
+        ple_output, _ = step_fn(hidden_states, flat_ids, load_safe, store_safe, gdn_acc)
         return ple_output
 
 
@@ -3911,6 +4160,7 @@ class HpuQwen4ExpDecodeEntryGroup(nn.Module):
 
         # Pure int32 arithmetic: HPU miscompiles int32 torch.where inside torch.compile.
         replay_stride = ple._replay_stride
+        use_conv_rewind = ple._conv_rewind_k > 0
         if replay_stride > 1:
             base_raw = store_indices.reshape(-1)[:batch].to(torch.int32)
             bv_1d = (base_raw >= 0).to(torch.int32)
@@ -3936,15 +4186,18 @@ class HpuQwen4ExpDecodeEntryGroup(nn.Module):
 
             base_raw = store_indices.reshape(-1)[:batch].to(torch.int32)
             bv_i32 = (base_raw >= 0).to(torch.int32).unsqueeze(1)
-            if tokens == 1:
+            if tokens == 1 or use_conv_rewind:
                 store_safe = (base_raw.unsqueeze(1) * bv_i32 + pad_slot * (1 - bv_i32)).clamp(0, pad_slot)
+                if tokens > 1:
+                    store_safe = store_safe.expand(batch, tokens)
             else:
                 offsets = torch.arange(tokens, device=base_raw.device, dtype=torch.int32).unsqueeze(0)
                 raw_store = base_raw.unsqueeze(1) + offsets
                 store_safe = (raw_store * bv_i32 + pad_slot * (1 - bv_i32)).clamp(0, pad_slot)
 
         flat_ids_i64 = flat_input_ids.to(torch.int64)
-        hidden_states, ple_gated = ple._ple_decode_step(hidden_states, flat_ids_i64, load_safe, store_safe)
+        ple_acc = gdn_num_accepted if use_conv_rewind else None
+        hidden_states, ple_gated = ple._ple_decode_step(hidden_states, flat_ids_i64, load_safe, store_safe, ple_acc)
 
         hidden_states, block_output, injection = ple_layer.forward_post_ple(
             hidden_states=hidden_states,
@@ -4979,6 +5232,7 @@ class HpuQwen4ExpModel(nn.Module):
                 assert store_idx is not None
                 gdn_acc = getattr(raw_md, "gdn_num_accepted", None)
                 gdn_rep = getattr(raw_md, "gdn_replay_n", None)
+                gdn_rslots = getattr(raw_md, "gdn_replay_slots", None)
                 moe_mask = self._resolve_decode_moe_mask(ple_md, num_tokens)
                 qsa_bt = getattr(raw_md, "qsa_block_table_dev", None)
                 dtsl = getattr(raw_md, "decode_total_seq_lens_tensor", None)
@@ -5008,6 +5262,7 @@ class HpuQwen4ExpModel(nn.Module):
                     store_idx.dtype,
                     tuple(gdn_acc.shape) if gdn_acc is not None else None,
                     tuple(gdn_rep.shape) if gdn_rep is not None else None,
+                    tuple(gdn_rslots.shape) if gdn_rslots is not None else None,
                     tuple(moe_mask.shape) if moe_mask is not None else None,
                     tuple(positions.shape),
                     tuple(positions.stride()),
@@ -5048,6 +5303,7 @@ class HpuQwen4ExpModel(nn.Module):
                 assert store_idx is not None
                 gdn_acc = getattr(raw_md, "gdn_num_accepted", None)
                 gdn_rep = getattr(raw_md, "gdn_replay_n", None)
+                gdn_rslots = getattr(raw_md, "gdn_replay_slots", None)
                 moe_mask = self._resolve_decode_moe_mask(ple_md, num_tokens)
                 sparse_dec_key = (
                     "sparse",
@@ -5059,6 +5315,7 @@ class HpuQwen4ExpModel(nn.Module):
                     store_idx.dtype,
                     tuple(gdn_acc.shape) if gdn_acc is not None else None,
                     tuple(gdn_rep.shape) if gdn_rep is not None else None,
+                    tuple(gdn_rslots.shape) if gdn_rslots is not None else None,
                     tuple(moe_mask.shape) if moe_mask is not None else None,
                     tuple(positions.shape),
                     tuple(positions.stride()),
@@ -5135,6 +5392,7 @@ class HpuQwen4ExpModel(nn.Module):
             store_idx = getattr(raw_md, "store_indices_tensor", None)
             gdn_acc = getattr(raw_md, "gdn_num_accepted", None)
             gdn_rep = getattr(raw_md, "gdn_replay_n", None)
+            gdn_rslots = getattr(raw_md, "gdn_replay_slots", None)
             moe_mask = self._resolve_decode_moe_mask(ple_md, num_tokens)
             qsa_bt = getattr(raw_md, "qsa_block_table_dev", None)
             dtsl = getattr(raw_md, "decode_total_seq_lens_tensor", None)
@@ -5160,6 +5418,7 @@ class HpuQwen4ExpModel(nn.Module):
                 tuple(store_idx.shape) if store_idx is not None else None,
                 tuple(gdn_acc.shape) if gdn_acc is not None else None,
                 tuple(gdn_rep.shape) if gdn_rep is not None else None,
+                tuple(gdn_rslots.shape) if gdn_rslots is not None else None,
                 tuple(moe_mask.shape) if moe_mask is not None else None,
                 tuple(positions.shape),
                 tuple(positions.stride()),

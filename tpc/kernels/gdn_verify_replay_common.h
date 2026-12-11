@@ -129,6 +129,8 @@ void main(tensor pool, tensor kq, tensor value, tensor decay_t, tensor beta_t, t
     const int heads_per_key = num_v_heads / num_k_heads;
     const int tokens = get_dim_size(value, 2);
     const int max_slots = get_dim_size(pool, 3);
+    const int max_rslots = get_dim_size(replay_buf, 3);
+    const int has_rslots = (get_dim_size(slots_t, 1) >= 2);
     const int t_cap = get_dim_size(replay_buf, 1);
     const int max_rep = (t_cap < MAX_REPLAY) ? t_cap : MAX_REPLAY;
 #if GDN_IS_16B
@@ -141,7 +143,15 @@ void main(tensor pool, tensor kq, tensor value, tensor decay_t, tensor beta_t, t
         const int raw_slot = s_i32_ld_g((__global__ int*)gen_addr(bc, slots_t));
         const int valid_slot = (raw_slot >= 0 && raw_slot < max_slots);
         const int slot = valid_slot ? raw_slot : (max_slots - 1);
-        int n_rep = valid_slot ? s_i32_ld_g((__global__ int*)gen_addr(bc, replay_n_t)) : 0;
+        int raw_rslot = raw_slot;
+        if (has_rslots)
+        {
+            int5 rsc = {b, 1, 0, 0, 0};
+            raw_rslot = s_i32_ld_g((__global__ int*)gen_addr(rsc, slots_t));
+        }
+        const int valid_rslot = (raw_rslot >= 0 && raw_rslot < max_rslots);
+        const int rslot = valid_rslot ? raw_rslot : (max_rslots - 1);
+        int n_rep = (valid_slot && valid_rslot) ? s_i32_ld_g((__global__ int*)gen_addr(bc, replay_n_t)) : 0;
         if (n_rep < 0)
             n_rep = 0;
         if (n_rep > max_rep)
@@ -187,7 +197,7 @@ void main(tensor pool, tensor kq, tensor value, tensor decay_t, tensor beta_t, t
             {
                 // Compute backwards suffix decay products once per head: D_r = (prod_{j=r+1}^{n-1} g_j) * d_r.
                 float64 suf = 1.0f;
-                int5 rbc = {0, 0, h, slot, 0};
+                int5 rbc = {0, 0, h, rslot, 0};
                 for (int r = n_rep - 1; r >= 0; r--)
                 {
                     rbc[1] = r;
@@ -202,7 +212,7 @@ void main(tensor pool, tensor kq, tensor value, tensor decay_t, tensor beta_t, t
                     suf = suf * g_r;
                 }
                 const float64 G = suf;
-                int5 rkc = {0, 0, h, slot, 0};
+                int5 rkc = {0, 0, h, rslot, 0};
 
                 if (n_rep == 1)
                 {
@@ -285,8 +295,8 @@ void main(tensor pool, tensor kq, tensor value, tensor decay_t, tensor beta_t, t
                 vc[0] = LANES;
                 v_f32_st_tnsr(vc, out, v_f32_mac_b(d1, kq_dot, decay * (qa.v2 + qb.v2)));
 #endif
-                if (valid_slot)
-                    gdn_save_replay_entry(kq, replay_buf, kh, h, t, b, slot, d0, d1, decay);
+                if (valid_slot && valid_rslot)
+                    gdn_save_replay_entry(kq, replay_buf, kh, h, t, b, rslot, d0, d1, decay);
 
                 const float64_pair_t dp = {d0, d1};
                 ka.v1 = 0.0f; ka.v2 = 0.0f;
@@ -356,8 +366,8 @@ void main(tensor pool, tensor kq, tensor value, tensor decay_t, tensor beta_t, t
             vc[0] = LANES;
             v_f32_st_tnsr(vc, out, v_f32_mac_b(d1, kq_dot, decay * (qa.v2 + qb.v2)));
 #endif
-            if (valid_slot)
-                gdn_save_replay_entry(kq, replay_buf, kh, h, last_t, b, slot, d0, d1, decay);
+            if (valid_slot && valid_rslot)
+                gdn_save_replay_entry(kq, replay_buf, kh, h, last_t, b, rslot, d0, d1, decay);
         }
     }
 }

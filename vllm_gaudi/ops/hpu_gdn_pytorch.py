@@ -660,7 +660,8 @@ def hpu_chunk_gdr_phase_b(
     centered_gate_free_phase_a: bool = False,
     phase_a_head_major: bool = False,
     state_in_fp32: bool | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
+    return_chunk_states: bool = False,
+) -> tuple[torch.Tensor, ...]:
     """Phase B: sequential loop — stages 5-6 (state-dependent).
 
     Dispatches between optimized (hoisted precompute) and legacy
@@ -687,6 +688,7 @@ def hpu_chunk_gdr_phase_b(
             Vdim,
             output_final_state,
             output_dtype,
+            return_chunk_states=return_chunk_states,
         )
     return _hpu_chunk_gdr_phase_b_optimized(
         u_all,
@@ -714,6 +716,7 @@ def hpu_chunk_gdr_phase_b(
         centered_gate_free_phase_a,
         phase_a_head_major,
         state_in_fp32,
+        return_chunk_states=return_chunk_states,
     )
 
 
@@ -748,7 +751,8 @@ def _hpu_chunk_gdr_phase_b_optimized(
     centered_gate_free_phase_a: bool = False,
     phase_a_head_major: bool = False,
     state_in_fp32: bool | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
+    return_chunk_states: bool = False,
+) -> tuple[torch.Tensor, ...]:
     """Optimized Phase B: chunk-local precompute hoisted out of the loop.
 
     Loop body keeps only the recurrent matmul/add:
@@ -994,6 +998,7 @@ def _hpu_chunk_gdr_phase_b_optimized(
     state_t = init_state.to(state_dtype).transpose(-1, -2)  # [S,H,K,V]
     state_bias = N_t.to(state_dtype)
     output_updates = [] if deferred_output_add else None
+    chunk_states = [] if return_chunk_states else None
     if fused_state_matmul:
         state_projections = torch.cat([C_h, M_full], dim=-2).to(state_dtype)
         for ci in range(num_chunks):
@@ -1006,6 +1011,8 @@ def _hpu_chunk_gdr_phase_b_optimized(
             else:
                 output_updates.append(projected[..., :tc, :])
             state_t = projected[..., tc:, :] + state_bias[:, ci]
+            if chunk_states is not None:
+                chunk_states.append(state_t if output_dtype is None else state_t.to(output_dtype))
     else:
         for ci in range(num_chunks):
             projected_output = torch.matmul(C_h[:, ci].to(state_dtype), state_t)
@@ -1014,6 +1021,8 @@ def _hpu_chunk_gdr_phase_b_optimized(
             else:
                 output_updates.append(projected_output)
             state_t = (torch.matmul(M_full[:, ci].to(state_dtype), state_t) + state_bias[:, ci])
+            if chunk_states is not None:
+                chunk_states.append(state_t if output_dtype is None else state_t.to(output_dtype))
 
     if output_updates is not None:
         core_h = core_h + torch.stack(output_updates, dim=1)
@@ -1027,6 +1036,8 @@ def _hpu_chunk_gdr_phase_b_optimized(
         st = state_t if output_dtype is None else state_t.to(output_dtype)
         final_state = st.transpose(-1, -2).contiguous()
 
+    if chunk_states is not None:
+        return out, final_state, torch.stack(chunk_states, dim=1)
     return out, final_state
 
 
@@ -1581,7 +1592,8 @@ def hpu_chunk_gated_delta_rule(
     solve_in_fp32: bool | None = None,
     state_in_fp32: bool | None = None,
     masked_triangular_decay: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
+    return_chunk_states: bool = False,
+) -> tuple[torch.Tensor, ...]:
     """PyTorch replacement for chunk_gated_delta_rule.
 
     This path intentionally mirrors upstream prefill call semantics without
@@ -1680,7 +1692,7 @@ def hpu_chunk_gated_delta_rule(
             u_all, w_all, q_chunks, k_chunks, g_chunks = phase_a_result
             local_decay = None
 
-        out, final_state = hpu_chunk_gdr_phase_b(
+        phase_b_out = hpu_chunk_gdr_phase_b(
             u_all,
             w_all,
             q_chunks,
@@ -1703,12 +1715,19 @@ def hpu_chunk_gated_delta_rule(
             qk_head_repeat=qk_head_repeat,
             compact_qk_inputs=compact_qk_inputs,
             state_in_fp32=state_in_fp32,
+            return_chunk_states=return_chunk_states,
         )
-
+        if return_chunk_states:
+            out, final_state, chunk_states = phase_b_out
+            out = out.to(q.dtype).view(B, T, H_c, Vdim)
+            return out, final_state, chunk_states
+        out, final_state = phase_b_out
         out = out.to(q.dtype).view(B, T, H_c, Vdim)
         return out, final_state
 
     # ---- Legacy paths (cu_seqlens / non-bucketed) ----
+    if return_chunk_states:
+        raise NotImplementedError("return_chunk_states=True is only supported on bucketed GDN prefill.")
     return _hpu_chunk_gated_delta_rule_legacy(
         q,
         k,
@@ -1994,7 +2013,8 @@ def _hpu_chunk_gdr_phase_b_legacy(
     Vdim: int,
     output_final_state: bool,
     output_dtype: torch.dtype | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
+    return_chunk_states: bool = False,
+) -> tuple[torch.Tensor, ...]:
     """Legacy Phase B: uses _phase_b_step per chunk (reference accuracy).
 
     Slower but numerically identical to the original implementation.
@@ -2006,6 +2026,8 @@ def _hpu_chunk_gdr_phase_b_legacy(
 
     states = init_state.clone()
     out_all = torch.zeros(S, num_chunks, tc, H, Vdim, dtype=torch.float32, device=device)
+    chunk_states = [] if return_chunk_states else None
+    out_state_dtype = output_dtype if output_dtype is not None else init_state.dtype
 
     for ci in range(num_chunks):
         out_all[:, ci], states = _phase_b_step(
@@ -2021,13 +2043,17 @@ def _hpu_chunk_gdr_phase_b_legacy(
             Kdim,
             Vdim,
         )
+        if chunk_states is not None:
+            chunk_states.append(states.to(out_state_dtype).transpose(-1, -2))
 
     out = out_all.reshape(S, padded_len, H, Vdim)[:, :seq_len, :, :].reshape(-1, H, Vdim)
 
     final_state: torch.Tensor | None = None
     if output_final_state:
-        final_state = states.to(output_dtype if output_dtype is not None else init_state.dtype)
+        final_state = states.to(out_state_dtype)
 
+    if chunk_states is not None:
+        return out, final_state, torch.stack(chunk_states, dim=1)
     return out, final_state
 
 

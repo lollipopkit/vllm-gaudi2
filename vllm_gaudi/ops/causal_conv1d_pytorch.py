@@ -187,6 +187,8 @@ def hpu_causal_conv1d_fn(
     metadata=None,
     validate_data: bool = False,
     is_prompt: bool = True,
+    blocks_caching_range: torch.Tensor | None = None,
+    seqlens_offsets_for_blocks: torch.Tensor | None = None,
 ):
     if any(ptr is not None for ptr in (
             block_idx_first_scheduled_token,
@@ -311,6 +313,21 @@ def hpu_causal_conv1d_fn(
             seq_out_tok = seq_out_tok + bias_work
 
         with torch.no_grad():
+            if (padded_batch == 1 and blocks_caching_range is not None
+                    and seqlens_offsets_for_blocks is not None and blocks_caching_range.numel() > 0):
+                pad_slot = num_conv_slots_pf - 1
+                bcr_i32 = blocks_caching_range.reshape(-1).to(device=x_work.device, dtype=torch.int32)
+                offs_raw = seqlens_offsets_for_blocks.reshape(-1).to(device=x_work.device, dtype=torch.int32)
+                n_anc = min(bcr_i32.numel(), offs_raw.numel())
+                bcr_i32 = bcr_i32[:n_anc]
+                offs_raw = offs_raw[:n_anc]
+                valid_i32 = ((bcr_i32 > 0) & (bcr_i32 < pad_slot) & (offs_raw > 0)).to(torch.int32)
+                safe_bcr = (bcr_i32 * valid_i32 + pad_slot * (1 - valid_i32)).long()
+                offs_i32 = offs_raw.clamp(0, seq_len_each)
+                anc_rows = (offs_i32.unsqueeze(-1)
+                            + torch.arange(state_len, device=x_work.device, dtype=torch.int32).unsqueeze(0)).long()
+                anc_states = seq_input[0].index_select(0, anc_rows.reshape(-1)).view(n_anc, state_len, dim)
+                conv_states[safe_bcr, -state_len:, :] = anc_states
             update_mask = (actual_qlens > 0).view(-1, 1, 1)
             existing_states = conv_states.index_select(0, safe_cache_idx_prefill)[:, -state_len:, :]
             conv_states[safe_cache_idx_prefill, -state_len:, :] = torch.where(update_mask, new_states,
@@ -365,6 +382,22 @@ def hpu_causal_conv1d_fn(
         # tokens (actual_qlen > 0) to preserve existing state for
         # padding slots.  Garbage slot absorbs padding writes harmlessly.
         with torch.no_grad():
+            if (padded_batch == 1 and blocks_caching_range is not None
+                    and seqlens_offsets_for_blocks is not None and blocks_caching_range.numel() > 0):
+                pad_slot = num_conv_slots_pf - 1
+                bcr_i32 = blocks_caching_range.reshape(-1).to(device=x_work.device, dtype=torch.int32)
+                offs_raw = seqlens_offsets_for_blocks.reshape(-1).to(device=x_work.device, dtype=torch.int32)
+                n_anc = min(bcr_i32.numel(), offs_raw.numel())
+                bcr_i32 = bcr_i32[:n_anc]
+                offs_raw = offs_raw[:n_anc]
+                valid_i32 = ((bcr_i32 > 0) & (bcr_i32 < pad_slot) & (offs_raw > 0)).to(torch.int32)
+                safe_bcr = (bcr_i32 * valid_i32 + pad_slot * (1 - valid_i32)).long()
+                offs_i32 = offs_raw.clamp(0, seq_len_each)
+                anc_cols = (offs_i32.unsqueeze(-1)
+                            + torch.arange(state_len, device=x_work.device, dtype=torch.int32).unsqueeze(0)).long()
+                anc_states = seq_input[0].index_select(1, anc_cols.reshape(-1)).view(dim, n_anc,
+                                                                                     state_len).permute(1, 2, 0)
+                conv_states[safe_bcr, -state_len:, :] = anc_states
             update_mask = (actual_qlens > 0).view(-1, 1, 1)
             new_states_t = new_states.transpose(-1, -2)  # [B, state_len, dim]
             existing_states = conv_states.index_select(0, safe_cache_idx_prefill)[:, -state_len:, :]

@@ -115,11 +115,18 @@ def has_gdn_verify_replay() -> bool:
 
 def gdn_tpc_verify_replay(q: torch.Tensor, k: torch.Tensor, value: torch.Tensor, log_decay: torch.Tensor,
                           beta: torch.Tensor, pool: torch.Tensor, slots: torch.Tensor, replay_n: torch.Tensor,
-                          replay_buf: torch.Tensor, scale: float) -> torch.Tensor:
+                          replay_buf: torch.Tensor, scale: float,
+                          replay_slots: torch.Tensor | None = None) -> torch.Tensor:
     """Spec-decode verification with deferred rank-n closed-form replay on a 1-row-per-request pool."""
     q = q * scale
     kq = torch.stack((k, q), dim=3)  # [B, T, H, 2, K]
     kq_dot = (k * q).sum(-1)  # [B, T, H]
+    pool_slots = slots.reshape(-1).to(torch.int32)
+    if replay_slots is not None:
+        rslots = replay_slots.reshape(-1)[:pool_slots.numel()].to(torch.int32)
+        slots_arg = torch.stack((pool_slots, rslots), dim=0).contiguous()
+    else:
+        slots_arg = pool_slots.contiguous()
     return torch.ops.custom_op.gdn_verify_replay(
         pool,
         kq.contiguous(),
@@ -127,7 +134,7 @@ def gdn_tpc_verify_replay(q: torch.Tensor, k: torch.Tensor, value: torch.Tensor,
         torch.exp(log_decay.float()).contiguous(),
         beta.float().contiguous(),
         kq_dot.contiguous(),
-        slots.reshape(-1).to(torch.int32).contiguous(),
+        slots_arg,
         replay_n.reshape(-1).to(torch.int32).contiguous(),
         replay_buf,
     )

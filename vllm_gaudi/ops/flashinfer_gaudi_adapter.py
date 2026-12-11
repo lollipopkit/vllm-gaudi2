@@ -85,7 +85,8 @@ def maybe_run_gdn_prefill(
     prefill_num_seqs: int,
     prefill_seq_len: int,
     scale: float | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+    return_chunk_states: bool = False,
+) -> tuple[torch.Tensor, ...] | None:
     """Run the single-sequence FlashQLA GDN prefill tactic for compatible grouped-head shapes."""
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         return None
@@ -134,6 +135,7 @@ def maybe_run_gdn_prefill(
         state_in_fp32=bool(tuning["state_in_fp32"]),
         preserve_compact_qk=bool(tuning["preserve_compact_qk"]) and has_repeated_qk,
         masked_triangular_decay=bool(tuning["masked_triangular_decay"]),
+        return_chunk_states=return_chunk_states,
     )
 
 

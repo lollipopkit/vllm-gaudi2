@@ -62,6 +62,7 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe.layer import MoERunner
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.layers.mamba.checkpoint import compute_mamba_prefill_checkpoints
 from vllm.model_executor.layers.vocab_parallel_embedding import (VocabParallelEmbedding)
 from vllm.model_executor.model_loader import get_model, get_model_loader
 from vllm.platforms import current_platform
@@ -1930,7 +1931,8 @@ def trim_attn_metadata(metadata: HPUAttentionMetadataV1) -> object:
         'has_initial_states_p', 'last_chunk_indices_p', 'load_indices_tensor', 'store_indices_tensor',
         'query_start_loc', 'query_start_loc_p', 'padding_mask_flat', 'blocks_caching_range',
         'mamba_chunks_to_block_mapping', 'seqlens_offsets_for_blocks', 'image_seg_ids', 'indexer_block_index',
-        'direct_gdn_state', 'gdn_num_accepted', 'gdn_replay_n', 'mamba_spec_load_indices', 'mamba_spec_store_indices',
+        'direct_gdn_state', 'gdn_num_accepted', 'gdn_replay_n', 'gdn_replay_slots', 'mamba_spec_load_indices',
+        'mamba_spec_store_indices',
         'mamba_spec_conv_offsets', 'decode_total_seq_lens_tensor', 'qsa_dense_decode_ok',
         'qsa_block_table_dev', 'qsa_max_blocks', 'moe_token_mask'
     ])
@@ -2267,18 +2269,30 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # `g * max_num_reqs + s + 1` (1-based, slot 0 unused), so a full decode
         # batch can address its state as one contiguous view per group.
         # Tensor size: max_num_reqs * num_gdn_groups + 2.
-        self._compact_gdn_enabled = os.environ.get("VLLM_COMPACT_GDN", "1").strip().lower() in ("1", "true")
+        self._compact_gdn_enabled = (
+            os.environ.get("VLLM_COMPACT_GDN", "1").strip().lower() in ("1", "true")
+            and not self.vllm_config.cache_config.enable_prefix_caching
+        )
         # Direct-state decode (FlashInfer-Gaudi GDN): request i owns base slot i.
         # Spec decode: without ReplaySSM each request owns 1 + k compact GDN rows per group;
         # with ReplaySSM each request owns 1 row per group plus a tiny per-layer replay buffer.
         self._gdn_spec_tokens = 1 + (self.speculative_config.num_speculative_tokens if self.speculative_config else 0)
         self._gdn_replay_enabled = False
-        if (self._compact_gdn_enabled and not self.vllm_config.cache_config.enable_prefix_caching
+        if ((self._compact_gdn_enabled or self.vllm_config.cache_config.enable_prefix_caching)
                 and 1 < self._gdn_spec_tokens <= 8
                 and gaudi_envs.VLLM_HPU_GDN_TPC_DECODE and gaudi_envs.VLLM_HPU_GDN_REPLAY_SSM):
             from vllm_gaudi.ops.hpu_gdn_tpc import has_gdn_verify_replay
             self._gdn_replay_enabled = has_gdn_verify_replay()
         self._gdn_rows_per_req = 1 if self._gdn_replay_enabled else self._gdn_spec_tokens
+        self._prefix_gdn_replay_enabled = False
+        self._prefix_gdn_group_ids: list[int] = []
+        self._prefix_gdn_state_col: dict[str, int] = {}
+        self._prefix_gdn_committed_reqs: set[str] = set()
+        self._gdn_replay_slot_free_list: list[int] = []
+        self._gdn_req_to_replay_slot: dict[str, int] = {}
+        self._kernel_block_size_by_gid: dict[int, int] = {}
+        self._qwen4_ple_layers: list[Any] = []
+        self._qwen4_ple_mamba_group_idx: int = 0
         self._gdn_num_accepted: dict[str, int] = {}  # req_id -> accepted tokens of its last spec step (0 if committed)
         self._async_spec_gdn_replay_n: Optional[torch.Tensor] = None
         self._use_moe_token_mask = bool(self.is_qwen4_exp and gaudi_envs.VLLM_HPU_MOE_MASK_INVALID_TOKENS)
@@ -2888,6 +2902,348 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             if bool((row[first_col + k + 1:] == blocks[k]).any()):
                 blocks[k] = self._MAMBA_PAD_BLOCK_ID
 
+    @staticmethod
+    def _copy_tensor_rows_inplace(t: torch.Tensor, src: torch.Tensor, dst: torch.Tensor) -> None:
+        if t.numel() == 0 or src.numel() == 0:
+            return
+        t.index_copy_(0, dst, t.index_select(0, src))
+
+    def _resolve_prefix_gdn_steady_state(
+        self,
+        num_decodes: int,
+        req_ids: list[str],
+        context_lens: np.ndarray,
+        num_scheduled_tokens: list[int],
+    ) -> Optional[tuple[list[int], list[int], tuple[int, ...]]]:
+        """Return ``(curr_cols, rslots, phys_blks)`` when prefix-cache GDN ReplaySSM can stay on the fast path.
+
+        Returns ``None`` on warmup, pending in-place boundary commits, or any block-table
+        rollover (``curr_col != prev_col``) so the general path runs ``_copy_gdn_and_ple_blocks``.
+        """
+        if self._prefix_gdn_committed_reqs or self.warmup_mode:
+            return None
+        mamba_block_size = self.cache_config.mamba_block_size or self.block_size
+        block_idx_last_comp, _, block_idx_last_sched = compute_prefix_caching_block_indices(
+            num_decodes, context_lens, num_scheduled_tokens, mamba_block_size)
+        gdn_gids = self._prefix_gdn_group_ids
+        bts = [self.input_batch.block_table[gid].get_numpy_array() for gid in gdn_gids]
+        max_col = min((bt.shape[1] - 1 for bt in bts), default=0)
+        curr_cols: list[int] = []
+        rslots: list[int] = []
+        phys_blks: list[int] = []
+        for i, rid in enumerate(req_ids):
+            last_comp = int(block_idx_last_comp[i])
+            last_sched = int(block_idx_last_sched[i])
+            prev_col = self._prefix_gdn_state_col.get(rid, last_comp)
+            curr_col = max(last_sched, prev_col)
+            if bts:
+                curr_col = min(curr_col, max_col)
+                prev_col = min(prev_col, max_col)
+            if curr_col != prev_col:
+                return None
+            curr_cols.append(curr_col)
+            for bt in bts:
+                phys_blks.append(int(bt[i, curr_col]))
+            rslot = self._gdn_req_to_replay_slot.get(rid)
+            if rslot is None:
+                rslot = (i % max(1, self._gdn_max_reqs)) + 1
+            rslots.append(rslot)
+        for rid, col in zip(req_ids, curr_cols):
+            self._prefix_gdn_state_col[rid] = col
+        return curr_cols, rslots, tuple(phys_blks)
+
+    def _get_cached_prefix_gdn_decode_tensors(
+        self,
+        decode_req_ids_tuple: Optional[tuple[str, ...]],
+        num_decodes: int,
+        padded_batch_size: int,
+        curr_cols: list[int],
+        rslots: list[int],
+        phys_blks: tuple[int, ...],
+        scheduler_output: Optional["SchedulerOutput"],
+        defrag_active: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fetch or build cached ``(store_indices_tensor, gdn_replay_slots_device)`` for prefix-cache GDN decode."""
+        can_cache = (decode_req_ids_tuple is not None and scheduler_output is not None and not self.warmup_mode
+                     and not defrag_active)
+        store_key = ((decode_req_ids_tuple, padded_batch_size, tuple(curr_cols), phys_blks, "prefix_gdn_store")
+                     if can_cache else None)
+        store_indices_tensor = (self._decode_mamba_state_cache.get(store_key)
+                                if store_key is not None and not self.batch_changed else None)
+        if store_indices_tensor is None:
+            store_state_indices_cpu = self.prepare_mamba_state_idxs(
+                list(range(num_decodes)), curr_cols, padded_batch_size)
+            store_indices_tensor = async_h2d_copy(store_state_indices_cpu, device=self.device)
+            if store_key is not None:
+                self._decode_mamba_state_cache[store_key] = store_indices_tensor
+
+        rslot_key = ((decode_req_ids_tuple, padded_batch_size, tuple(rslots), "prefix_gdn_rslots")
+                     if can_cache else None)
+        gdn_replay_slots_device = (self._decode_mamba_state_cache.get(rslot_key)
+                                   if rslot_key is not None and not self.batch_changed else None)
+        if gdn_replay_slots_device is None:
+            rslots_cpu = torch.full((padded_batch_size, ), -1, dtype=torch.int32)
+            if rslots:
+                rslots_cpu[:len(rslots)] = torch.tensor(rslots, dtype=torch.int32)
+            gdn_replay_slots_device = async_h2d_copy(rslots_cpu, device=self.device)
+            if rslot_key is not None:
+                self._decode_mamba_state_cache[rslot_key] = gdn_replay_slots_device
+        return store_indices_tensor, gdn_replay_slots_device
+
+    def _copy_gdn_and_ple_blocks(
+        self,
+        src_by_group: dict[int, list[int]],
+        dst_by_group: dict[int, list[int]],
+    ) -> None:
+        """Copy GDN conv/ssm state rows and Qwen4 PLE state rows between physical blocks."""
+        if not src_by_group:
+            return
+        forward_context = self.vllm_config.compilation_config.static_forward_context
+        copied_ops: set[tuple[int, tuple[int, ...], tuple[int, ...]]] = set()
+        group_tensors: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        for group_idx, src_list in src_by_group.items():
+            dst_list = dst_by_group.get(group_idx)
+            if not src_list or not dst_list:
+                continue
+            src_key = tuple(src_list)
+            dst_key = tuple(dst_list)
+            src_t = torch.tensor(src_list, dtype=torch.long, device=self.device)
+            dst_t = torch.tensor(dst_list, dtype=torch.long, device=self.device)
+            group_tensors[group_idx] = (src_t, dst_t)
+            group = self.kv_cache_config.kv_cache_groups[group_idx]
+            for layer_name in group.layer_names:
+                layer = forward_context.get(layer_name)
+                kv = getattr(layer, "kv_cache", None) if layer is not None else None
+                if not isinstance(kv, (tuple, list)):
+                    continue
+                for state_t in kv:
+                    if not isinstance(state_t, torch.Tensor) or state_t.numel() == 0:
+                        continue
+                    op_key = (id(state_t), src_key, dst_key)
+                    if op_key in copied_ops:
+                        continue
+                    copied_ops.add(op_key)
+                    self._copy_tensor_rows_inplace(state_t, src_t, dst_t)
+        if self._qwen4_ple_layers:
+            ple_pair = group_tensors.get(self._qwen4_ple_mamba_group_idx)
+            if ple_pair is None and group_tensors:
+                ple_pair = next(iter(group_tensors.values()))
+            if ple_pair is not None:
+                ple_src, ple_dst = ple_pair
+                for ple in self._qwen4_ple_layers:
+                    ple.copy_state_blocks(ple_src, ple_dst)
+
+    def _execute_kv_cache_block_copies(self, scheduler_output: "SchedulerOutput") -> None:
+        """Execute scheduler-requested CoW block copies across FullAttn, QSA indexer, Mamba/GDN, and PLE."""
+        copies = getattr(scheduler_output, "kv_cache_block_copies", None)
+        if not copies or not self.kv_cache_config:
+            return
+        src_sched = torch.tensor([int(c[0]) for c in copies], dtype=torch.long, device=self.device)
+        dst_sched = torch.tensor([int(c[1]) for c in copies], dtype=torch.long, device=self.device)
+        forward_context = self.vllm_config.compilation_config.static_forward_context
+        copied_tensor_ids: set[int] = set()
+        kernel_idx_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {1: (src_sched, dst_sched)}
+
+        def _get_kernel_pair(bpk: int) -> tuple[torch.Tensor, torch.Tensor]:
+            pair = kernel_idx_cache.get(bpk)
+            if pair is None:
+                offs = torch.arange(bpk, dtype=torch.long, device=self.device)
+                pair = (
+                    (src_sched.unsqueeze(1) * bpk + offs.unsqueeze(0)).reshape(-1),
+                    (dst_sched.unsqueeze(1) * bpk + offs.unsqueeze(0)).reshape(-1),
+                )
+                kernel_idx_cache[bpk] = pair
+            return pair
+
+        def _copy_nested(obj: Any, src_t: torch.Tensor, dst_t: torch.Tensor) -> None:
+            if isinstance(obj, torch.Tensor):
+                if obj.ndim >= 1 and obj.numel() > 0 and id(obj) not in copied_tensor_ids:
+                    copied_tensor_ids.add(id(obj))
+                    self._copy_tensor_rows_inplace(obj, src_t, dst_t)
+            elif isinstance(obj, (tuple, list)):
+                for item in obj:
+                    _copy_nested(item, src_t, dst_t)
+
+        for group_idx, group in enumerate(self.kv_cache_config.kv_cache_groups):
+            spec = group.kv_cache_spec
+            if isinstance(spec, FullAttentionSpec):
+                kernel_bs = self._kernel_block_size_by_gid.get(group_idx, spec.block_size)
+                bpk = max(1, spec.block_size // kernel_bs)
+                src_k, dst_k = _get_kernel_pair(bpk)
+                for layer_name in group.layer_names:
+                    layer = forward_context.get(layer_name)
+                    if layer is None:
+                        continue
+                    _copy_nested(getattr(layer, "kv_cache", None), src_k, dst_k)
+                    indexer = getattr(layer, "indexer", None)
+                    if indexer is not None:
+                        _copy_nested(getattr(indexer, "compressed_cache", None), src_k, dst_k)
+                        _copy_nested(getattr(indexer, "raw_key_ring", None), src_k, dst_k)
+            elif isinstance(spec, MambaSpec):
+                for layer_name in group.layer_names:
+                    layer = forward_context.get(layer_name)
+                    if layer is None:
+                        continue
+                    _copy_nested(getattr(layer, "kv_cache", None), src_sched, dst_sched)
+
+        for ple in self._qwen4_ple_layers:
+            ple.copy_state_blocks(src_sched, dst_sched)
+
+    def _apply_prefix_gdn_commits(
+        self,
+        commits: list[tuple[int, str, int, int, int, int, int]],
+    ) -> set[str]:
+        """Apply GDN ReplaySSM commit + GDN conv shift + PLE boundary copy for ``commits``.
+
+        Each entry is ``(row_idx, req_id, work_col, dest_col, n_commit, bias, rslot)``.
+        Returns the set of ``req_id`` whose working block was updated in-place (``dest == work``).
+        """
+        if not commits:
+            return set()
+        forward_context = self.vllm_config.compilation_config.static_forward_context
+        in_place_committed: set[str] = set()
+        ple_commit_args: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
+
+        for group_idx, group in enumerate(self.kv_cache_config.kv_cache_groups):
+            spec = group.kv_cache_spec
+            if not (isinstance(spec, MambaSpec) and spec.mamba_type in _GDN_MAMBA_TYPES):
+                continue
+            table_np = self.input_batch.block_table[group_idx].get_numpy_array()
+            max_col = table_np.shape[1] - 1
+            work_blocks: list[int] = []
+            dest_blocks: list[int] = []
+            rslots: list[int] = []
+            n_bounds: list[int] = []
+            biases: list[int] = []
+            diff_work: list[int] = []
+            diff_dest: list[int] = []
+            for row_i, req_id, work_col, dest_col, n_commit, bias, rslot in commits:
+                if dest_col > max_col or work_col > max_col:
+                    continue
+                d_blk = int(table_np[row_i, dest_col])
+                w_blk = int(table_np[row_i, work_col])
+                if d_blk <= 0 or w_blk <= 0 or d_blk == self._MAMBA_PAD_BLOCK_ID:
+                    continue
+                work_blocks.append(w_blk)
+                dest_blocks.append(d_blk)
+                rslots.append(rslot)
+                n_bounds.append(n_commit)
+                biases.append(bias)
+                if d_blk != w_blk:
+                    diff_work.append(w_blk)
+                    diff_dest.append(d_blk)
+                else:
+                    in_place_committed.add(req_id)
+            if not dest_blocks:
+                continue
+
+            work_l = torch.tensor(work_blocks, dtype=torch.long, device=self.device)
+            dest_l = torch.tensor(dest_blocks, dtype=torch.long, device=self.device)
+            bias_i32 = torch.tensor(biases, dtype=torch.int32, device=self.device)
+            slots_2xN = torch.tensor([dest_blocks, rslots], dtype=torch.int32, device=self.device).contiguous()
+            replay_n_t = torch.tensor(n_bounds, dtype=torch.int32, device=self.device).contiguous()
+            diff_work_l = torch.tensor(diff_work, dtype=torch.long, device=self.device) if diff_work else None
+            diff_dest_l = torch.tensor(diff_dest, dtype=torch.long, device=self.device) if diff_dest else None
+
+            if group_idx == self._qwen4_ple_mamba_group_idx or ple_commit_args is None:
+                ple_commit_args = (work_l, dest_l, bias_i32)
+
+            for layer_name in group.layer_names:
+                layer = forward_context.get(layer_name)
+                if layer is None or getattr(layer, "_gdn_replay_buf", None) is None:
+                    continue
+                kv = getattr(layer, "kv_cache", None)
+                if not isinstance(kv, (tuple, list)) or len(kv) < 2:
+                    continue
+                conv_state, ssm_state = kv[0], kv[1]
+                if diff_work_l is not None and diff_dest_l is not None:
+                    self._copy_tensor_rows_inplace(ssm_state, diff_work_l, diff_dest_l)
+                torch.ops.custom_op.gdn_replay_commit(
+                    ssm_state,
+                    slots_2xN,
+                    replay_n_t,
+                    layer._gdn_replay_buf,
+                )
+                state_len = int(layer.conv_kernel_size) - 1
+                k_off = conv_state.shape[1] - state_len
+                if k_off > 0:
+                    src_win = conv_state.index_select(0, work_l)
+                    hist = src_win[:, :state_len, :]
+                    for off in range(1, k_off + 1):
+                        hist = torch.where((bias_i32 == off).view(-1, 1, 1), src_win[:, off:off + state_len, :], hist)
+                    dst_win = conv_state.index_select(0, dest_l)
+                    conv_state.index_copy_(0, dest_l, torch.cat([dst_win[:, :k_off, :], hist], dim=1))
+                elif diff_work_l is not None and diff_dest_l is not None:
+                    self._copy_tensor_rows_inplace(conv_state, diff_work_l, diff_dest_l)
+
+        if self._qwen4_ple_layers and ple_commit_args is not None:
+            ple_w, ple_d, ple_b = ple_commit_args
+            for ple in self._qwen4_ple_layers:
+                ple.copy_boundary_state(ple_w, ple_d, ple_b)
+
+        for req_id in in_place_committed:
+            self._gdn_num_accepted[req_id] = 0
+        return in_place_committed
+
+    def _commit_prefix_gdn_boundary_states(
+        self,
+        scheduler_output: "SchedulerOutput",
+        num_decodes: int,
+        num_valid_src: Any,
+        is_async: bool,
+    ) -> set[str]:
+        """Commit exact GDN+PLE anchor state into any Mamba block completed during a ReplaySSM spec step.
+
+        When ``dest_block != work_block`` (the common case when straddling a block boundary),
+        ``work_block`` stays untouched at ``start_pos`` so the next step's normal Pass 0 replays
+        ``n_valid`` tokens onto ``work_block`` without special casing. When ``dest_block == work_block``
+        (step ended exactly on the boundary inside ``work_block``), ``work_block`` is advanced
+        in-place and returned in ``in_place_committed`` so the next step uses ``replay_n = 0``.
+        """
+        if not self._prefix_gdn_replay_enabled or num_decodes <= 0:
+            return set()
+        mamba_block_size = self.cache_config.mamba_block_size or self.block_size
+        spread = self.speculative_config.num_speculative_tokens if self.speculative_config else 0
+        req_ids = self.input_batch.req_ids[:num_decodes]
+
+        if is_async:
+            cand_rows: list[int] = []
+            for i in range(num_decodes):
+                host_ctx = int(self.input_batch.num_computed_tokens_cpu[i])
+                min_ctx = max(0, host_ctx - spread)
+                max_end = host_ctx + spread + 1
+                if (max_end // mamba_block_size) * mamba_block_size > min_ctx:
+                    cand_rows.append(i)
+            if not cand_rows:
+                return set()
+            nv_cpu = num_valid_src[:num_decodes].to("cpu").tolist()
+            delta_cpu = (self._async_spec_delta[:num_decodes].to("cpu").tolist()
+                         if self._async_spec_delta is not None else [0] * num_decodes)
+        else:
+            cand_rows = list(range(num_decodes))
+            nv_cpu = list(num_valid_src)
+            delta_cpu = [0] * num_decodes
+
+        # Collect actual crossings: (row_idx, req_id, work_col, dest_col, n_boundary, bias, rslot)
+        crossings: list[tuple[int, str, int, int, int, int, int]] = []
+        for i in cand_rows:
+            req_id = req_ids[i]
+            ctx = max(0, int(self.input_batch.num_computed_tokens_cpu[i]) - int(delta_cpu[i]))
+            n_valid = max(1, int(nv_cpu[i]))
+            aligned = ((ctx + n_valid) // mamba_block_size) * mamba_block_size
+            if aligned <= ctx:
+                continue
+            n_boundary = aligned - ctx
+            bias = n_boundary - 1
+            dest_col = aligned // mamba_block_size - 1
+            work_col = self._prefix_gdn_state_col.get(req_id, dest_col)
+            rslot = self._gdn_req_to_replay_slot.get(req_id)
+            if rslot is None or dest_col < 0:
+                continue
+            crossings.append((i, req_id, work_col, dest_col, n_boundary, bias, rslot))
+
+        return self._apply_prefix_gdn_commits(crossings)
+
     def _async_spec_shift_active(self, scheduler_output) -> bool:
         """Whether this step's token counts may be ahead of the verified tokens.
 
@@ -2898,7 +3254,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 and self._async_spec_prev_num_valid is not None)
 
     def _use_compact_gdn_spec(self) -> bool:
-        return getattr(self, "_gdn_spec_tokens", self._gdn_rows_per_req) > 1 and bool(self._compact_gdn_group_ids)
+        return getattr(self, "_gdn_spec_tokens", self._gdn_rows_per_req) > 1 and (
+            bool(self._compact_gdn_group_ids) or bool(getattr(self, "_prefix_gdn_replay_enabled", False))
+        )
 
     def _async_spec_shift(self, req_ids: list[str], target_bs: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Per request (padded to target_bs): how far its counts are ahead, on the device.
@@ -2944,37 +3302,43 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             delta, num_valid, resume_valid, replay_n = _async_spec_shift_impl(
                 meta_t, prev_nv_src, prev_resume, use_compact_gdn_spec, gdn_spec_tokens, gdn_replay
             )
-            self._async_spec_gdn_replay_n = replay_n if gdn_replay else None
-            return delta, num_valid, resume_valid
-        graphs = self._async_spec_shift_graphs
-        key = (
-            target_bs,
-            tuple(prev_nv_src.shape),
-            None if prev_resume is None else tuple(prev_resume.shape),
-            use_compact_gdn_spec,
-            gdn_spec_tokens,
-            gdn_replay,
-        )
-        fn = graphs.get(key)
-        if fn is None:
-            if prev_resume is None:
-                fn = torch.compile(
-                    lambda m, pnv, _c=use_compact_gdn_spec, _g=gdn_spec_tokens, _r=gdn_replay: _async_spec_shift_impl(
-                        m, pnv, None, _c, _g, _r),
-                    backend="hpu_backend",
-                    dynamic=False,
-                )
-            else:
-                fn = torch.compile(
-                    lambda m, pnv, pr, _c=use_compact_gdn_spec, _g=gdn_spec_tokens, _r=gdn_replay: _async_spec_shift_impl(
-                        m, pnv, pr, _c, _g, _r),
-                    backend="hpu_backend",
-                    dynamic=False,
-                )
-            graphs[key] = fn
-        delta, num_valid, resume_valid, replay_n = (
-            fn(meta_t, prev_nv_src) if prev_resume is None else fn(meta_t, prev_nv_src, prev_resume)
-        )
+        else:
+            graphs = self._async_spec_shift_graphs
+            key = (
+                target_bs,
+                tuple(prev_nv_src.shape),
+                None if prev_resume is None else tuple(prev_resume.shape),
+                use_compact_gdn_spec,
+                gdn_spec_tokens,
+                gdn_replay,
+            )
+            fn = graphs.get(key)
+            if fn is None:
+                if prev_resume is None:
+                    fn = torch.compile(
+                        lambda m, pnv, _c=use_compact_gdn_spec, _g=gdn_spec_tokens, _r=gdn_replay: _async_spec_shift_impl(
+                            m, pnv, None, _c, _g, _r),
+                        backend="hpu_backend",
+                        dynamic=False,
+                    )
+                else:
+                    fn = torch.compile(
+                        lambda m, pnv, pr, _c=use_compact_gdn_spec, _g=gdn_spec_tokens, _r=gdn_replay: _async_spec_shift_impl(
+                            m, pnv, pr, _c, _g, _r),
+                        backend="hpu_backend",
+                        dynamic=False,
+                    )
+                graphs[key] = fn
+            delta, num_valid, resume_valid, replay_n = (
+                fn(meta_t, prev_nv_src) if prev_resume is None else fn(meta_t, prev_nv_src, prev_resume)
+            )
+        if gdn_replay and self._prefix_gdn_committed_reqs:
+            cm_list = [1 if req_id in self._prefix_gdn_committed_reqs else 0 for req_id in req_ids] + [0] * pad
+            self._prefix_gdn_committed_reqs.difference_update(req_ids)
+            if any(cm_list):
+                cm = async_h2d_copy(torch.tensor(cm_list, dtype=torch.int32), device=self.device)
+                replay_n = replay_n * (1 - cm)
+                resume_valid = resume_valid * (1 - cm) + gdn_spec_tokens * cm
         self._async_spec_gdn_replay_n = replay_n if gdn_replay else None
         return delta, num_valid, resume_valid
 
@@ -3302,6 +3666,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             req_id_to_index: dict[str, int],
             prev_num_drafts: Optional[np.ndarray] = None,
             paused_req_ids: frozenset[str] = frozenset(),
+            committed_gdn_reqs: frozenset[str] = frozenset(),
     ) -> Callable[[list[list[int]], Optional[list[int]]], None]:
         """Callback for a step's async output: records its valid-token counts in _mamba_num_accepted / _gdn_num_accepted.
 
@@ -3332,8 +3697,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         # With prefix caching, the count the state resumes with.
                         mamba_accepted[req_id] = max(resume[row] if resume is not None else len(valid_rows[row]), 1)
                     if gdn_accepted is not None:
-                        # Prefill (drafts == 0) leaves committed GDN+PLE state (0 replay for ReplaySSM, row k otherwise).
-                        if drafts_copy is not None and row < len(drafts_copy) and drafts_copy[row] == 0:
+                        # Prefill (drafts == 0) or an in-place boundary commit leaves committed GDN+PLE state.
+                        if req_id in committed_gdn_reqs:
+                            gdn_accepted[req_id] = 0 if gdn_replay_enabled else gdn_spec_tokens
+                        elif drafts_copy is not None and row < len(drafts_copy) and drafts_copy[row] == 0:
                             gdn_accepted[req_id] = 0 if gdn_replay_enabled else gdn_spec_tokens
                         else:
                             gdn_accepted[req_id] = n_valid
@@ -3358,6 +3725,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self._draft_token_req_ids = None
         self._async_spec_draft_token_ids = None
         self._mtp_kv_dirty_reqs.clear()
+        self._prefix_gdn_committed_reqs.clear()
         self._spec_governor_next_paused.clear()
         self._spec_governor.reset()
 
@@ -3547,7 +3915,21 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             # TODO: Support other attention modules, e.g., sliding window,
             # cross-attention
             if isinstance(attn_module, MambaBase):
-                kv_cache_spec[layer_name] = attn_module.get_kv_cache_spec(self.vllm_config)
+                spec = attn_module.get_kv_cache_spec(self.vllm_config)
+                if isinstance(spec, MambaSpec) and spec.mamba_type in _GDN_MAMBA_TYPES:
+                    spec_updates: dict[str, Any] = {}
+                    if self._gdn_replay_enabled and spec.num_speculative_blocks > 0:
+                        spec_updates["num_speculative_blocks"] = 0
+                    if (self.use_prefix_caching and spec.mamba_cache_mode == "align"
+                            and self.mamba_chunk_size > 0
+                            and spec.block_size % self.mamba_chunk_size == 0):
+                        # Enable internal prefill state checkpoints for single-chunk prompts
+                        # spanning multiple mamba blocks (e.g. 4K-8K prompts under max_num_batched_tokens=8192).
+                        spec_updates["num_prefill_checkpoint_blocks"] = 1
+                        spec_updates["prefill_checkpoint_alignment"] = self.mamba_chunk_size
+                    if spec_updates:
+                        spec = replace(spec, **spec_updates)
+                kv_cache_spec[layer_name] = spec
             elif isinstance(attn_module, Attention):
                 if attn_module.attn_type == AttentionType.DECODER:
                     kv_cache_spec[layer_name] = FullAttentionSpec(block_size=block_size,
@@ -3623,6 +4005,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self._mamba_num_accepted.pop(req_id, None)
             self._mamba_state_col.pop(req_id, None)
             self._gdn_num_accepted.pop(req_id, None)
+            self._prefix_gdn_state_col.pop(req_id, None)
+            self._prefix_gdn_committed_reqs.discard(req_id)
             self._mtp_kv_dirty_reqs.discard(req_id)
             self._spec_governor_next_paused.discard(req_id)
             self._spec_governor.drop(req_id)
@@ -3704,20 +4088,30 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # so set iteration order differs across TP ranks.  We must sort
         # to keep _gdn_slot_free_list identical on every rank.
         if self._compact_gdn_group_ids:
-            for req_id in sorted(scheduler_output.finished_req_ids):
+            for req_id in sorted(dropped_req_ids):
                 self._gdn_num_accepted.pop(req_id, None)
                 base_slot = self._gdn_req_to_base_slot.pop(req_id, None)
                 if base_slot is not None:
                     self._gdn_slot_free_list.append(base_slot)
-                else:
+                elif req_id in scheduler_output.finished_req_ids:
                     logger.warning("GDN_COMPACT free finished req=%s has NO slot! "
                                    "Possible leak.", req_id)
+        if self._prefix_gdn_replay_enabled:
+            for req_id in sorted(dropped_req_ids):
+                self._gdn_num_accepted.pop(req_id, None)
+                self._prefix_gdn_state_col.pop(req_id, None)
+                self._prefix_gdn_committed_reqs.discard(req_id)
+                rslot = self._gdn_req_to_replay_slot.pop(req_id, None)
+                if rslot is not None:
+                    self._gdn_replay_slot_free_list.append(rslot)
 
         req_ids_to_add: list[str] = []
         # Add new requests to the cached states.
         for new_req_data in scheduler_output.scheduled_new_reqs:
             req_id = new_req_data.req_id
             self._gdn_num_accepted.pop(req_id, None)
+            self._prefix_gdn_state_col.pop(req_id, None)
+            self._prefix_gdn_committed_reqs.discard(req_id)
             self._mtp_kv_dirty_reqs.discard(req_id)
             self._spec_governor_next_paused.discard(req_id)
             self._spec_governor.drop(req_id)
@@ -3887,6 +4281,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     self._gdn_req_to_base_slot[req_id] = base_slot
                     logger.debug("GDN_COMPACT alloc req=%s base_slot=%d free_list_len=%d", req_id, base_slot,
                                  len(self._gdn_slot_free_list))
+        if self._prefix_gdn_replay_enabled:
+            for req_id in req_ids_to_add:
+                if req_id not in self._gdn_req_to_replay_slot:
+                    rslot = self._gdn_replay_slot_free_list.pop()
+                    self._gdn_req_to_replay_slot[req_id] = rslot
 
         # Condense the batched states if there are empty indices.
         if removed_req_indices:
@@ -5075,11 +5474,15 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 )
 
             req_indices = [self.input_batch.req_id_to_index[req_id] for req_id in contents.req_ids]
-            if self._compact_gdn_group_ids:
+            if self._compact_gdn_group_ids or self._prefix_gdn_replay_enabled:
                 # Prefill overwrites the committed GDN state (row k or single ReplaySSM slot);
                 # clear any stale spec-verify accepted/replay count (e.g. after KV-load rollback).
                 for req_id in contents.req_ids:
                     self._gdn_num_accepted.pop(req_id, None)
+                    self._prefix_gdn_committed_reqs.discard(req_id)
+            if self.use_prefix_caching and self.num_gdn > 0 and not self.warmup_mode:
+                for i, req_id in enumerate(contents.req_ids):
+                    self._prefix_gdn_state_col[req_id] = int(block_idx_last_scheduled_token_cpu[i])
             if self.use_prefix_caching:
                 load_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices, block_idx_last_computed_token_cpu,
                                                                        target_bs)
@@ -5112,15 +5515,22 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
                 all_blocks_caching_ranges_cpu = []
                 all_mamba_chunks_to_block_mappings_cpu = []
+                gdn_ckpt_alignment: Optional[int] = None
+                has_gdn_interior_anchor = False
                 for group_idx in range(len(self.input_batch.block_table.block_tables)):
                     block_table_cpu_tensor = self.input_batch.block_table[group_idx].get_cpu_tensor()
                     first = block_idx_first_scheduled_token_cpu[0]
                     last = block_idx_last_scheduled_token_cpu[0]
                     blocks_caching_range = block_table_cpu_tensor[req_indices[0], first:last + 1].clone()
                     n_blocks = blocks_caching_range.shape[0]
-                    if self._mamba_spec_decode and isinstance(
-                            self.kv_cache_config.kv_cache_groups[group_idx].kv_cache_spec, MambaSpec):
+                    g_spec = self.kv_cache_config.kv_cache_groups[group_idx].kv_cache_spec
+                    if self._mamba_spec_decode and isinstance(g_spec, MambaSpec):
                         self._drop_stale_mamba_blocks(blocks_caching_range, group_idx, req_indices[0], int(first))
+                    if isinstance(g_spec, MambaSpec) and g_spec.mamba_type in _GDN_MAMBA_TYPES:
+                        if g_spec.num_prefill_checkpoint_blocks > 0 and g_spec.prefill_checkpoint_alignment:
+                            gdn_ckpt_alignment = g_spec.prefill_checkpoint_alignment
+                        if n_blocks > 1 and bool((blocks_caching_range[:n_blocks - 1] > 0).any().item()):
+                            has_gdn_interior_anchor = True
 
                     # Compute scheduled-chunk index for each block's last chunk;
                     # clamp so partial last block maps to the last physical chunk.
@@ -5156,6 +5566,34 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     seqlens_offsets_for_blocks_cpu.append(offset)
                     offset += mamba_block_size
                 seqlens_offsets_for_blocks_cpu.append(scheduled_tokens)
+                # Align internal prefill checkpoint offset with upstream MambaManager
+                # (handles drop_eagle_block where checkpoint_col = cdiv(seq_len, bs) - 2
+                # holds state at checkpoint_position < (checkpoint_col + 1) * bs).
+                if gdn_ckpt_alignment is not None and has_gdn_interior_anchor and not self.warmup_mode:
+                    req_state_pf = self.requests.get(contents.req_ids[0])
+                    seq_len_pf = int(computed_tokens + scheduled_tokens)
+                    if req_state_pf is None or seq_len_pf >= req_state_pf.num_prompt_tokens:
+                        spec_cfg = self.speculative_config
+                        drop_eagle = bool(spec_cfg is not None and spec_cfg.use_eagle_block_drop()
+                                          and not self.vllm_config.num_hash_lookahead_tokens)
+                        hash_bs = self.cache_config.hash_block_size or mamba_block_size
+                        hit_align = self.cache_config.cache_hit_alignment_tokens or mamba_block_size
+                        ckpt_offs, ckpt_cols = compute_mamba_prefill_checkpoints(
+                            seq_lens=[seq_len_pf],
+                            query_lens=[int(scheduled_tokens)],
+                            hash_block_size=hash_bs,
+                            mamba_block_size=mamba_block_size,
+                            checkpoint_alignment=gdn_ckpt_alignment,
+                            drop_eagle_block=drop_eagle,
+                            cache_hit_alignment_tokens=hit_align,
+                            num_hash_lookahead_tokens=self.vllm_config.num_hash_lookahead_tokens,
+                        )
+                        ckpt_col = ckpt_cols[0]
+                        ckpt_off = ckpt_offs[0]
+                        first_blk_i = int(block_idx_first_scheduled_token_cpu[0].item())
+                        rel_idx = ckpt_col - first_blk_i
+                        if ckpt_col >= 0 and ckpt_off > 0 and 0 <= rel_idx < len(seqlens_offsets_for_blocks_cpu):
+                            seqlens_offsets_for_blocks_cpu[rel_idx] = int(ckpt_off)
                 # Pad to fixed size for stable graph shapes
                 pad_val = seqlens_offsets_for_blocks_cpu[-1]
                 while len(seqlens_offsets_for_blocks_cpu) < max_cached_blocks:
@@ -5192,10 +5630,21 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             query_start_loc_p = async_h2d_copy(query_start_loc_p_cpu, dtype=torch.int32)
 
             if self.use_prefix_caching:
-                blocks_caching_range = async_h2d_copy(all_blocks_caching_ranges_cpu, device=self.device)
-                mamba_chunks_to_block_mapping = async_h2d_copy(all_mamba_chunks_to_block_mappings_cpu,
-                                                               device=self.device)
-                seqlens_offsets_for_blocks = async_h2d_copy(seqlens_offsets_for_blocks_cpu, device=self.device)
+                # For GDN-only hybrid models, skip periodic anchor tensors when no interior
+                # block needs writeback (e.g. single-block prompts < mamba_block_size or
+                # intermediate chunked-prefill chunks with null interior blocks). This avoids
+                # stacking chunk_states and keeps the exact standard prefill recipe.
+                gdn_only_no_anchor = (self.num_gdn > 0 and self.num_gdn == self.num_mamba_like_layers
+                                      and not has_gdn_interior_anchor)
+                if gdn_only_no_anchor:
+                    blocks_caching_range = None
+                    mamba_chunks_to_block_mapping = None
+                    seqlens_offsets_for_blocks = None
+                else:
+                    blocks_caching_range = async_h2d_copy(all_blocks_caching_ranges_cpu, device=self.device)
+                    mamba_chunks_to_block_mapping = async_h2d_copy(all_mamba_chunks_to_block_mappings_cpu,
+                                                                   device=self.device)
+                    seqlens_offsets_for_blocks = async_h2d_copy(seqlens_offsets_for_blocks_cpu, device=self.device)
             else:
                 blocks_caching_range = None
                 mamba_chunks_to_block_mapping = None
@@ -5408,7 +5857,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             and use_spec_decode
             and self.num_mamba_like_layers > 0
             and self._use_compact_gdn_spec()
-            and not self.use_prefix_caching
+            and (not self.use_prefix_caching or self._prefix_gdn_replay_enabled)
             and not self._mamba_spec_decode
             and not self.use_async_spec
             and self._async_spec_prev_num_drafts is not None
@@ -5424,12 +5873,18 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         )
         steady_prev_rows: list[int] = []
         steady_req_ids_dec: list[str] = []
+        steady_prefix_state: Optional[tuple[list[int], list[int], tuple[int, ...]]] = None
         if use_steady_async_spec_prep:
             prev_req_id_to_index = self.input_batch.prev_req_id_to_index or {}
             steady_req_ids_dec = self.input_batch.req_ids[:num_decodes]
             steady_prev_rows = [prev_req_id_to_index.get(rid, -1) for rid in steady_req_ids_dec]
             if not all(r >= 0 for r in steady_prev_rows):
                 use_steady_async_spec_prep = False
+            elif self._prefix_gdn_replay_enabled:
+                steady_prefix_state = self._resolve_prefix_gdn_steady_state(
+                    num_decodes, steady_req_ids_dec, context_lens, num_scheduled_tokens)
+                if steady_prefix_state is None:
+                    use_steady_async_spec_prep = False
 
         if use_steady_async_spec_prep:
             assert pa_cache_steady is not None
@@ -5437,20 +5892,29 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             assert self.input_batch.prev_sampled_token_ids is not None and self._async_spec_draft_token_ids is not None
             assert self._PAD_SLOT_ID + decode_block_size < 2**31
 
-            gdn_store_key = ((decode_req_ids_tuple, padded_batch_size, "gdn_spec_store")
-                             if scheduler_output is not None and not self.warmup_mode and not defrag_active else None)
-            store_indices_tensor = (self._decode_mamba_state_cache.get(gdn_store_key)
-                                    if gdn_store_key is not None and not self.batch_changed else None)
-            if store_indices_tensor is None:
-                req_indices_gdn = list(range(num_decodes))
-                zeros_gdn = [0] * num_decodes
-                store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices_gdn,
-                                                                        zeros_gdn,
-                                                                        padded_batch_size,
-                                                                        gdn_rows=zeros_gdn)
-                store_indices_tensor = async_h2d_copy(store_state_indices_cpu, device=self.device)
-                if gdn_store_key is not None:
-                    self._decode_mamba_state_cache[gdn_store_key] = store_indices_tensor
+            steady_gdn_replay_slots_device: Optional[torch.Tensor] = None
+            if self._prefix_gdn_replay_enabled:
+                assert steady_prefix_state is not None
+                steady_curr_cols, steady_rslots, steady_phys_blks = steady_prefix_state
+                store_indices_tensor, steady_gdn_replay_slots_device = self._get_cached_prefix_gdn_decode_tensors(
+                    decode_req_ids_tuple, num_decodes, padded_batch_size, steady_curr_cols, steady_rslots,
+                    steady_phys_blks, scheduler_output, defrag_active)
+            else:
+                gdn_store_key = ((decode_req_ids_tuple, padded_batch_size, "gdn_spec_store")
+                                 if scheduler_output is not None and not self.warmup_mode and not defrag_active
+                                 else None)
+                store_indices_tensor = (self._decode_mamba_state_cache.get(gdn_store_key)
+                                        if gdn_store_key is not None and not self.batch_changed else None)
+                if store_indices_tensor is None:
+                    req_indices_gdn = list(range(num_decodes))
+                    zeros_gdn = [0] * num_decodes
+                    store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices_gdn,
+                                                                            zeros_gdn,
+                                                                            padded_batch_size,
+                                                                            gdn_rows=zeros_gdn)
+                    store_indices_tensor = async_h2d_copy(store_state_indices_cpu, device=self.device)
+                    if gdn_store_key is not None:
+                        self._decode_mamba_state_cache[gdn_store_key] = store_indices_tensor
 
             spec_static = self._get_spec_decode_static_buffers(scheduler_output, padded_batch_size, num_tokens)
             (num_draft_tokens_list, cu_num_draft_tokens, cu_num_sampled_tokens, logits_indices_cpu,
@@ -5558,6 +6022,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 direct_gdn_state=False,
                 gdn_num_accepted=resume_valid_prev,
                 gdn_replay_n=replay_n_prev if self._gdn_replay_enabled else None,
+                gdn_replay_slots=steady_gdn_replay_slots_device,
                 block_logical_idx=pa_cache_steady.get('block_logical_idx_device'),
                 mamba_spec_load_indices=None,
                 mamba_spec_store_indices=None,
@@ -5723,7 +6188,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         use_fused_async_gdn_prep = (
             async_spec_shift and num_tokens > 1 and use_spec_decode
             and self.num_mamba_like_layers > 0 and self._use_compact_gdn_spec()
-            and not self.use_prefix_caching and not self._mamba_spec_decode
+            and (not self.use_prefix_caching or self._prefix_gdn_replay_enabled)
+            and not self._mamba_spec_decode
             and not self.use_async_spec and token_ids is not None
             and self._async_spec_prev_num_valid is not None
             and self._async_spec_prev_num_valid.shape[0] > 0
@@ -5734,6 +6200,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             and self._async_spec_draft_token_ids.shape[0] > 0
             and self._async_spec_draft_token_ids.shape[1] >= num_tokens - 1
         )
+        fused_prefix_state: Optional[tuple[list[int], list[int], tuple[int, ...]]] = None
+        if use_fused_async_gdn_prep and self._prefix_gdn_replay_enabled:
+            fused_prefix_state = self._resolve_prefix_gdn_steady_state(
+                num_decodes, self.input_batch.req_ids[:num_decodes], context_lens, num_scheduled_tokens)
+            if fused_prefix_state is None:
+                use_fused_async_gdn_prep = False
         if async_spec_shift:
             if self.interleaved_sliding_window or self.model_has_chunked_attention:
                 raise NotImplementedError("Async speculative decoding supports neither sliding window "
@@ -5785,26 +6257,35 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             logits_indices[:num_decodes] = query_start_loc_cpu[1:num_decodes + 1] - 1
 
         spec_static = None
+        fused_gdn_replay_slots_device: Optional[torch.Tensor] = None
         if use_fused_async_gdn_prep:
             assert self._async_spec_prev_num_drafts is not None and self._async_spec_prev_num_valid is not None
             assert self.input_batch.prev_sampled_token_ids is not None and self._async_spec_draft_token_ids is not None
             assert host_token_ids_2d is not None
             assert self._PAD_SLOT_ID + decode_block_size < 2**31
 
-            gdn_store_key = ((decode_req_ids_tuple, padded_batch_size, "gdn_spec_store")
-                             if scheduler_output is not None and not self.warmup_mode and not defrag_active else None)
-            store_indices_tensor = (self._decode_mamba_state_cache.get(gdn_store_key)
-                                    if gdn_store_key is not None and not self.batch_changed else None)
-            if store_indices_tensor is None:
-                req_indices_gdn = list(range(num_decodes))
-                zeros_gdn = [0] * num_decodes
-                store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices_gdn,
-                                                                        zeros_gdn,
-                                                                        padded_batch_size,
-                                                                        gdn_rows=zeros_gdn)
-                store_indices_tensor = async_h2d_copy(store_state_indices_cpu, device=self.device)
-                if gdn_store_key is not None:
-                    self._decode_mamba_state_cache[gdn_store_key] = store_indices_tensor
+            if self._prefix_gdn_replay_enabled:
+                assert fused_prefix_state is not None
+                fused_curr_cols, fused_rslots, fused_phys_blks = fused_prefix_state
+                store_indices_tensor, fused_gdn_replay_slots_device = self._get_cached_prefix_gdn_decode_tensors(
+                    decode_req_ids_tuple, num_decodes, padded_batch_size, fused_curr_cols, fused_rslots,
+                    fused_phys_blks, scheduler_output, defrag_active)
+            else:
+                gdn_store_key = ((decode_req_ids_tuple, padded_batch_size, "gdn_spec_store")
+                                 if scheduler_output is not None and not self.warmup_mode and not defrag_active
+                                 else None)
+                store_indices_tensor = (self._decode_mamba_state_cache.get(gdn_store_key)
+                                        if gdn_store_key is not None and not self.batch_changed else None)
+                if store_indices_tensor is None:
+                    req_indices_gdn = list(range(num_decodes))
+                    zeros_gdn = [0] * num_decodes
+                    store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices_gdn,
+                                                                            zeros_gdn,
+                                                                            padded_batch_size,
+                                                                            gdn_rows=zeros_gdn)
+                    store_indices_tensor = async_h2d_copy(store_state_indices_cpu, device=self.device)
+                    if gdn_store_key is not None:
+                        self._decode_mamba_state_cache[gdn_store_key] = store_indices_tensor
 
             spec_static = self._get_spec_decode_static_buffers(scheduler_output, padded_batch_size, num_tokens)
             (_, _, _, _, _, _, target_logits_indices_plus1_device, _) = spec_static
@@ -6107,10 +6588,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     'window_usage_recipe': window_usage_recipe,
                 }
 
+        gdn_replay_slots = None
         if use_fused_async_gdn_prep:
             direct_gdn_state = False
             gdn_num_accepted = resume_valid_prev
             gdn_replay_n = replay_n_prev if self._gdn_replay_enabled else None
+            gdn_replay_slots = fused_gdn_replay_slots_device
             mamba_spec_load_indices = mamba_spec_store_indices = mamba_spec_conv_offsets = None
             seq_key = (num_decodes, padded_batch_size, num_tokens, tuple(num_tokens_per_req[:num_decodes]), False)
             cached_seq = self._decode_mamba_seq_cache.get(seq_key)
@@ -6133,6 +6616,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         elif self.num_mamba_like_layers > 0:
             gdn_num_accepted_cpu = None
             gdn_replay_n_cpu = None
+            gdn_replay_slots_cpu = None
             req_indices = list(range(num_decodes))
             spec_window_cols = None
             mamba_state_key = ((decode_req_ids_tuple, padded_batch_size) if not self.use_prefix_caching
@@ -6164,12 +6648,133 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     (block_idx_last_computed_token_cpu, block_idx_first_scheduled_token_cpu,
                      block_idx_last_scheduled_token_cpu) = compute_prefix_caching_block_indices(
                          num_decodes, context_lens, num_scheduled_tokens, mamba_block_size)
-                    load_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices,
-                                                                           block_idx_last_computed_token_cpu,
-                                                                           padded_batch_size)
-                    store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices,
-                                                                            block_idx_last_scheduled_token_cpu,
-                                                                            padded_batch_size)
+                    if self._prefix_gdn_replay_enabled and num_tokens > 1:
+                        # Prefix-cache GDN ReplaySSM: keep 1 working block per request and
+                        # copy prev_col -> curr_col on block rollover so load == store stays in-place.
+                        gdn_gids = [
+                            gid for gid, g in enumerate(self.kv_cache_config.kv_cache_groups)
+                            if isinstance(g.kv_cache_spec, MambaSpec) and g.kv_cache_spec.mamba_type in _GDN_MAMBA_TYPES
+                        ]
+                        curr_cols: list[int] = []
+                        src_by_group: dict[int, list[int]] = {gid: [] for gid in gdn_gids}
+                        dst_by_group: dict[int, list[int]] = {gid: [] for gid in gdn_gids}
+                        rslots_list: list[int] = []
+                        for i in range(num_decodes):
+                            req_id = self.input_batch.req_ids[i]
+                            last_comp = int(block_idx_last_computed_token_cpu[i])
+                            last_sched = int(block_idx_last_scheduled_token_cpu[i])
+                            prev_col = (last_comp if self.warmup_mode
+                                        else self._prefix_gdn_state_col.get(req_id, last_comp))
+                            curr_col = max(last_sched, prev_col)
+                            if gdn_gids:
+                                max_col = self.input_batch.block_table[gdn_gids[0]].get_numpy_array().shape[1] - 1
+                                curr_col = min(curr_col, max_col)
+                                prev_col = min(prev_col, max_col)
+                            curr_cols.append(curr_col)
+                            if curr_col != prev_col and not self.warmup_mode:
+                                for gid in gdn_gids:
+                                    tbl_np = self.input_batch.block_table[gid].get_numpy_array()
+                                    s_blk = int(tbl_np[i, prev_col])
+                                    d_blk = int(tbl_np[i, curr_col])
+                                    if s_blk > 0 and d_blk > 0 and s_blk != d_blk:
+                                        src_by_group[gid].append(s_blk)
+                                        dst_by_group[gid].append(d_blk)
+                            if not self.warmup_mode:
+                                self._prefix_gdn_state_col[req_id] = curr_col
+                            rslot = self._gdn_req_to_replay_slot.get(req_id)
+                            if rslot is None:
+                                rslot = (i % max(1, self._gdn_max_reqs)) + 1
+                            rslots_list.append(rslot)
+                        if any(src_by_group.values()):
+                            self._copy_gdn_and_ple_blocks(src_by_group, dst_by_group)
+                        store_state_indices_cpu = load_state_indices_cpu = self.prepare_mamba_state_idxs(
+                            req_indices, curr_cols, padded_batch_size)
+                        gdn_replay_slots_cpu = torch.full((padded_batch_size, ), -1, dtype=torch.int32)
+                        if rslots_list:
+                            gdn_replay_slots_cpu[:len(rslots_list)] = torch.tensor(rslots_list, dtype=torch.int32)
+                        if not async_spec_shift:
+                            replay_ns = [
+                                self._gdn_num_accepted.get(self.input_batch.req_ids[i], 0)
+                                for i in req_indices
+                            ]
+                            accepted = [self._gdn_spec_tokens if r == 0 else r for r in replay_ns]
+                            gdn_num_accepted_cpu = torch.ones(padded_batch_size, dtype=torch.int32)
+                            gdn_num_accepted_cpu[:len(accepted)] = torch.tensor(accepted, dtype=torch.int32)
+                            gdn_replay_n_cpu = torch.zeros(padded_batch_size, dtype=torch.int32)
+                            gdn_replay_n_cpu[:len(replay_ns)] = torch.tensor(replay_ns, dtype=torch.int32)
+                    elif self.num_gdn > 0 and num_tokens == 1:
+                        # Non-spec prefix-cache GDN decode: when transitioning from a ReplaySSM spec
+                        # step (e.g. spec governor pause), flush any pending uncommitted replay in-place
+                        # onto prev_col first, then copy prev_col -> curr_col on block rollover so
+                        # load == store stays True and TPC gdn_prep_decode + gdn_decode stay committed.
+                        gdn_gids = self._prefix_gdn_group_ids or [
+                            gid for gid, g in enumerate(self.kv_cache_config.kv_cache_groups)
+                            if isinstance(g.kv_cache_spec, MambaSpec) and g.kv_cache_spec.mamba_type in _GDN_MAMBA_TYPES
+                        ]
+                        max_col = (min(self.input_batch.block_table[gid].get_numpy_array().shape[1] - 1
+                                       for gid in gdn_gids) if gdn_gids else 0)
+                        if self._prefix_gdn_replay_enabled and not self.warmup_mode:
+                            async_rep_cpu = (
+                                self._async_spec_gdn_replay_n[:num_decodes].to("cpu").tolist()
+                                if (async_spec_shift and self._async_spec_gdn_replay_n is not None)
+                                else None
+                            )
+                            pending_commits: list[tuple[int, str, int, int, int, int, int]] = []
+                            for i in range(num_decodes):
+                                req_id = self.input_batch.req_ids[i]
+                                last_comp = int(block_idx_last_computed_token_cpu[i])
+                                prev_col = self._prefix_gdn_state_col.get(req_id, last_comp)
+                                if gdn_gids:
+                                    prev_col = min(prev_col, max_col)
+                                if req_id in self._prefix_gdn_committed_reqs:
+                                    self._prefix_gdn_committed_reqs.discard(req_id)
+                                    self._gdn_num_accepted[req_id] = 0
+                                    pending_n = 0
+                                elif async_rep_cpu is not None:
+                                    pending_n = int(async_rep_cpu[i])
+                                else:
+                                    pending_n = int(self._gdn_num_accepted.get(req_id, 0))
+                                rslot = self._gdn_req_to_replay_slot.get(req_id)
+                                if pending_n > 0 and rslot is not None:
+                                    pending_commits.append((i, req_id, prev_col, prev_col, pending_n,
+                                                            pending_n - 1, rslot))
+                            if pending_commits:
+                                self._apply_prefix_gdn_commits(pending_commits)
+                        src_by_group = {gid: [] for gid in gdn_gids}
+                        dst_by_group = {gid: [] for gid in gdn_gids}
+                        curr_cols_1t: list[int] = []
+                        for i in range(num_decodes):
+                            req_id = self.input_batch.req_ids[i]
+                            c_comp = int(block_idx_last_computed_token_cpu[i])
+                            c_sched = int(block_idx_last_scheduled_token_cpu[i])
+                            c_prev = (c_comp if (self.warmup_mode or not self._prefix_gdn_replay_enabled)
+                                      else self._prefix_gdn_state_col.get(req_id, c_comp))
+                            c_curr = max(c_sched, c_prev) if self._prefix_gdn_replay_enabled else c_sched
+                            if gdn_gids:
+                                c_prev = min(c_prev, max_col)
+                                c_curr = min(c_curr, max_col)
+                            curr_cols_1t.append(c_curr)
+                            if c_curr != c_prev and not self.warmup_mode:
+                                for gid in gdn_gids:
+                                    tbl_np = self.input_batch.block_table[gid].get_numpy_array()
+                                    s_blk = int(tbl_np[i, c_prev])
+                                    d_blk = int(tbl_np[i, c_curr])
+                                    if s_blk > 0 and d_blk > 0 and s_blk != d_blk:
+                                        src_by_group[gid].append(s_blk)
+                                        dst_by_group[gid].append(d_blk)
+                            if self._prefix_gdn_replay_enabled and not self.warmup_mode:
+                                self._prefix_gdn_state_col[req_id] = c_curr
+                        if any(src_by_group.values()):
+                            self._copy_gdn_and_ple_blocks(src_by_group, dst_by_group)
+                        load_state_indices_cpu = store_state_indices_cpu = self.prepare_mamba_state_idxs(
+                            req_indices, curr_cols_1t, padded_batch_size)
+                    else:
+                        load_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices,
+                                                                               block_idx_last_computed_token_cpu,
+                                                                               padded_batch_size)
+                        store_state_indices_cpu = self.prepare_mamba_state_idxs(req_indices,
+                                                                                block_idx_last_scheduled_token_cpu,
+                                                                                padded_batch_size)
                 elif num_tokens > 1 and self._gdn_spec_tokens > 1 and self._compact_gdn_group_ids:
                     # Spec verify: without ReplaySSM read row (a - 1) and write rows 0..k;
                     # with ReplaySSM each request owns 1 row and replays replay_n tokens in Pass 0.
@@ -6337,6 +6942,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                     if gdn_num_accepted_cpu is not None else None)
                 gdn_replay_n = (async_h2d_copy(gdn_replay_n_cpu, device=self.device)
                                 if gdn_replay_n_cpu is not None else None)
+            gdn_replay_slots = (async_h2d_copy(gdn_replay_slots_cpu, device=self.device)
+                                if gdn_replay_slots_cpu is not None else None)
 
             mamba_spec_load_indices = mamba_spec_store_indices = mamba_spec_conv_offsets = None
             if self._mamba_spec_decode:
@@ -6541,6 +7148,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             direct_gdn_state=direct_gdn_state,
             gdn_num_accepted=gdn_num_accepted,
             gdn_replay_n=gdn_replay_n,
+            gdn_replay_slots=gdn_replay_slots,
             block_logical_idx=block_logical_idx_device,
             mamba_spec_load_indices=mamba_spec_load_indices,
             mamba_spec_store_indices=mamba_spec_store_indices,
@@ -7424,6 +8032,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.run_defragmenter(scheduler_output, warmup_mode)
 
         batch_changed = self._update_states(scheduler_output)
+        if getattr(scheduler_output, "kv_cache_block_copies", None) and not warmup_mode:
+            self._execute_kv_cache_block_copies(scheduler_output)
         if self.use_async_spec:
             self._fix_async_spec_computed_tokens()
         if not scheduler_output.total_num_scheduled_tokens:
@@ -7938,10 +8548,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                             decode_sampled_token_ids = decode_sampled_token_ids[:num_decodes]
                             # convert decode_sampled_token_ids as list of tensor
                             spec_decode_num_tokens = [len(v) for v in decode_sampled_token_ids]
-                            if self._gdn_spec_tokens > 1 and self._compact_gdn_group_ids:
+                            if self._use_compact_gdn_spec():
                                 # Next verify step reads GDN state row (accepted - 1) or replays `n` tokens.
                                 for req_id, n in zip(pd_info.decode_req_ids, spec_decode_num_tokens):
                                     self._gdn_num_accepted[req_id] = n
+                            if self._prefix_gdn_replay_enabled and num_decodes > 0 and not warmup_mode:
+                                self._commit_prefix_gdn_boundary_states(
+                                    scheduler_output, num_decodes, spec_decode_num_tokens, is_async=False)
                             if self._spec_governor.enabled and not warmup_mode:
                                 prev_paused = self._spec_governor_next_paused
                                 for req_id, n, nd in zip(pd_info.decode_req_ids, spec_decode_num_tokens,
@@ -8047,6 +8660,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
 
         max_req_index = max(self.input_batch.req_id_to_index.values())
         postprocessed_sampled_token_ids: list[list[int]] = [[] for _ in range(max_req_index + 1)]
+        cur_step_committed_gdn: set[str] = set()
         if async_spec_step:
             pass  # the host bookkeeping runs at the start of the next step (_finalize_async_spec_step)
         elif use_async_output:
@@ -8070,6 +8684,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 if self._mamba_spec_decode and self.use_prefix_caching and num_decodes > 0 and not warmup_mode:
                     self._async_spec_prev_resume_valid = self._copy_mamba_spec_boundary_states_async(
                         scheduler_output, num_decodes, self._async_spec_prev_num_valid)
+                if (self._prefix_gdn_replay_enabled and num_decodes > 0 and not warmup_mode
+                        and decode_data is not None and decode_data.spec_decode_metadata is not None):
+                    cur_step_committed_gdn = self._commit_prefix_gdn_boundary_states(
+                        scheduler_output, num_decodes, self._async_spec_prev_num_valid, is_async=True)
+                    self._prefix_gdn_committed_reqs.update(cur_step_committed_gdn)
                 self._async_spec_prev_num_drafts = np.array([
                     len(scheduler_output.scheduled_spec_decode_tokens.get(req_id, ()))
                     for req_id in self.input_batch.req_ids
@@ -8249,6 +8868,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     self.input_batch.prev_req_id_to_index or {},
                     self._async_spec_prev_num_drafts,
                     cur_step_governor_paused,
+                    committed_gdn_reqs=frozenset(cur_step_committed_gdn),
                 ) if self.use_async_spec_decode and (
                     self._mamba_spec_decode or self._use_compact_gdn_spec() or self._spec_governor.enabled
                 ) else None,
@@ -9080,7 +9700,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     continue
                 decode_reqs, ctx_tokens, decode_num_tokens = batch_size, None, 1
                 if (not is_prompt and not self._mamba_spec_decode and self._gdn_spec_tokens > 1
-                        and (bool(self._compact_gdn_group_ids)
+                        and (self._use_compact_gdn_spec()
                              or (self.speculative_config is not None and self.speculative_config.use_dflash()))):
                     # Compact GDN / DFlash spec decode runs every decode graph on bs * (1 + k) verify rows
                     # (bs = padded requests), with the block bucket of those rows: warm each (rows, blocks)
@@ -10346,7 +10966,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                         use_compact_spec = (
                             not self._mamba_spec_decode
                             and self._gdn_spec_tokens > 1
-                            and (bool(self._compact_gdn_group_ids)
+                            and (self._use_compact_gdn_spec()
                                  or (self.speculative_config is not None and self.speculative_config.use_dflash()))
                         )
                         sparse_decode_num_tokens = self._gdn_spec_tokens if use_compact_spec else 1
@@ -10652,6 +11272,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 kernel_block_size_by_gid[gid] = kernel_block_sizes[kernel_idx]
                 kernel_idx += 1
 
+            self._kernel_block_size_by_gid = dict(kernel_block_size_by_gid)
             selected_attn_kernel_sizes = [
                 kernel_block_size_by_gid[gid] for gid, kv_cache_group in enumerate(kv_cache_config.kv_cache_groups)
                 if isinstance(kv_cache_group.kv_cache_spec, FullAttentionSpec)
@@ -11051,9 +11672,67 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     "unique_replay_bufs=%d",
                     compact_total, self._gdn_spec_tokens, self._gdn_spec_tokens, len(shared_replay_bufs),
                 )
+        elif (self._gdn_replay_enabled and self.use_prefix_caching and self.num_gdn > 0
+              and not self.use_async_spec):
+            self._prefix_gdn_replay_enabled = True
+            self._prefix_gdn_group_ids = [
+                gid for gid, g in enumerate(kv_cache_config.kv_cache_groups)
+                if isinstance(g.kv_cache_spec, MambaSpec) and g.kv_cache_spec.mamba_type in _GDN_MAMBA_TYPES
+            ]
+            gdn_max_reqs = self._gdn_max_reqs
+            # 1-based replay slots [1..gdn_max_reqs], slot 0 unused, trailing slot for -1 pad.
+            replay_total = gdn_max_reqs + 2
+            self._gdn_replay_slot_free_list = list(range(gdn_max_reqs, 0, -1))
+            self._gdn_req_to_replay_slot.clear()
+            self._prefix_gdn_state_col.clear()
+            self._prefix_gdn_committed_reqs.clear()
+            num_replay_bufs = 0
+            for m in self.model.modules():
+                init_fn = getattr(m, "init_gdn_replay_buf", None)
+                if callable(init_fn):
+                    # Each GDN layer keeps its own compact replay_buf so cross-group
+                    # shared ssm_state pools never collide on per-request rslot.
+                    init_fn(replay_total, self._gdn_spec_tokens, self.device, shared_buf=None)
+                    num_replay_bufs += 1
+            logger.info(
+                "Prefix-cache GDN ReplaySSM enabled: pool_blocks=%d, replay_total=%d, "
+                "max_spec_tokens=%d, per_layer_replay_bufs=%d",
+                num_blocks + 1, replay_total, self._gdn_spec_tokens, num_replay_bufs,
+            )
         elif self._gdn_replay_enabled:
             self._gdn_replay_enabled = False
             self._gdn_rows_per_req = self._gdn_spec_tokens
+
+        if self.is_qwen4_exp:
+            first_mamba_gid = 0
+            for gid, grp in enumerate(kv_cache_config.kv_cache_groups):
+                if isinstance(grp.kv_cache_spec, MambaSpec):
+                    first_mamba_gid = gid
+                    break
+            self._qwen4_ple_mamba_group_idx = first_mamba_gid
+            self._qwen4_ple_layers = [
+                m for m in self.model.modules() if callable(getattr(m, "resize_state_cache", None))
+            ]
+            from vllm_gaudi.models.qwen4_exp import HpuQwen4ExpForwardMetadata
+            HpuQwen4ExpForwardMetadata.mamba_group_idx = first_mamba_gid
+            HpuQwen4ExpForwardMetadata.mamba_pad_block_id = (
+                self._MAMBA_PAD_BLOCK_ID if self.use_prefix_caching else None
+            )
+            if self.use_prefix_caching and self._qwen4_ple_layers:
+                use_rewind = self._prefix_gdn_replay_enabled and self._gdn_spec_tokens > 1
+                max_spec_k = self._gdn_spec_tokens - 1 if use_rewind else 0
+                for ple in self._qwen4_ple_layers:
+                    ple.resize_state_cache(
+                        num_blocks + 1,
+                        max_spec_k=max_spec_k,
+                        use_conv_rewind=use_rewind,
+                        prefix_caching=True,
+                    )
+                logger.info(
+                    "Qwen4 PLE prefix-cache state resized: num_layers=%d, num_slots=%d, "
+                    "mamba_group_idx=%d, conv_rewind_k=%d",
+                    len(self._qwen4_ple_layers), num_blocks + 1, first_mamba_gid, max_spec_k,
+                )
 
         if has_kv_transfer_group():
             # Registers the caches with the KV transfer group.
@@ -11404,7 +12083,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             if idx is None:
                 continue
             tokens = [t for t in tokens if t != -1]
-            if row < step.num_decodes and self._gdn_spec_tokens > 1 and self._compact_gdn_group_ids:
+            if row < step.num_decodes and self._use_compact_gdn_spec():
                 # The next verify step reads GDN state row (accepted - 1) or replays `len(tokens)` tokens.
                 self._gdn_num_accepted[req_id] = len(tokens)
             start = int(self.input_batch.num_tokens_no_spec[idx])
