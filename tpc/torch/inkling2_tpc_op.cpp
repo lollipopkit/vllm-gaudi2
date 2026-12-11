@@ -55,6 +55,8 @@ constexpr const char* kQwen4W4A8W2Schema = "custom_op::qwen4_moe_w4a8_w2";
 constexpr const char* kQwen4W4A8W2Guid = "qwen4_moe_w4a8_w2_gaudi2";
 constexpr const char* kQwen4MoeTopkSumSchema = "custom_op::qwen4_moe_topk_sum_bf16";
 constexpr const char* kQwen4MoeTopkSumGuid = "qwen4_moe_topk_sum_bf16_gaudi2";
+constexpr const char* kQwen4MoeCombineFinalizeSchema = "custom_op::qwen4_moe_combine_finalize_bf16";
+constexpr const char* kQwen4MoeCombineFinalizeGuid = "qwen4_moe_combine_finalize_bf16_gaudi2";
 constexpr const char* kQwen4MoeBinTilesSchema = "custom_op::qwen4_moe_bin_tiles";
 constexpr const char* kQwen4MoeBinTilesGuid = "qwen4_moe_bin_tiles_gaudi2";
 constexpr const char* kQwen4W4UnpackW13Schema = "custom_op::qwen4_moe_w4_unpack_w13_bf16";
@@ -194,6 +196,15 @@ habana::PartialOutputMetaDataVector Qwen4MoeTopkSumOutputMeta(const at::Stack& i
 {
     const auto partial = inputs[0].toTensor();  // [M, topK, H]
     return {{c10::ScalarType::BFloat16, {partial.size(0), partial.size(2)}}};
+}
+
+std::shared_ptr<void> FillQwen4MoeCombineFinalizeParams(const at::Stack& inputs, size_t& size)
+{
+    HPU_PARAMS_STUB(qwen4_w4a8_tpc::CombineFinalizeParams);
+    params->hasShared = inputs[4].toInt() != 0 ? 1 : 0;
+    params->hasGate = inputs[5].toInt() != 0 ? 1 : 0;
+    params->hasMask = inputs[6].toInt() != 0 ? 1 : 0;
+    return params;
 }
 
 habana::PartialOutputMetaDataVector Qwen4MoeBinTilesOutputMeta(const at::Stack& inputs)
@@ -505,6 +516,8 @@ bool Register()
                                             FillQwen4W4A8W2Params);
     habana::custom_op::registerUserCustomOp(kQwen4MoeTopkSumSchema, kQwen4MoeTopkSumGuid, Qwen4MoeTopkSumOutputMeta,
                                             FillNoParams);
+    habana::custom_op::registerUserCustomOp(kQwen4MoeCombineFinalizeSchema, kQwen4MoeCombineFinalizeGuid,
+                                            Qwen4MoeTopkSumOutputMeta, FillQwen4MoeCombineFinalizeParams);
     habana::custom_op::registerUserCustomOp(kQwen4MoeBinTilesSchema, kQwen4MoeBinTilesGuid,
                                             Qwen4MoeBinTilesOutputMeta, FillQwen4MoeBinTilesParams);
     habana::custom_op::registerUserCustomOp(kQwen4W4UnpackW13Schema, kQwen4W4UnpackW13Guid,
@@ -892,6 +905,42 @@ at::Tensor Qwen4MoeTopkSumBf16Meta(at::Tensor partial_bf16)
                                          partial_bf16.options().dtype(c10::ScalarType::BFloat16));
 }
 
+at::Tensor Qwen4MoeCombineFinalizeBf16(at::Tensor partial_bf16, at::Tensor shared_bf16, at::Tensor shared_gate_bf16,
+                                       at::Tensor token_mask_u8, int64_t has_shared, int64_t has_gate,
+                                       int64_t has_mask)
+{
+    TORCH_CHECK(partial_bf16.dim() == 3 && partial_bf16.is_contiguous() &&
+                    partial_bf16.scalar_type() == c10::ScalarType::BFloat16,
+                "qwen4_moe_combine_finalize_bf16 expects contiguous 3D bfloat16 partial [M, topK, H]");
+    const int64_t m = partial_bf16.size(0);
+    const int64_t top_k = partial_bf16.size(1);
+    const int64_t h = partial_bf16.size(2);
+    TORCH_CHECK(m > 0 && top_k >= 1 && top_k <= 16 && h > 0 && (h % 256) == 0,
+                "qwen4_moe_combine_finalize_bf16 expects M >= 1, 1 <= topK <= 16, and H > 0 divisible by 256");
+    TORCH_CHECK(shared_bf16.dim() == 2 && shared_bf16.is_contiguous() &&
+                    shared_bf16.scalar_type() == c10::ScalarType::BFloat16 && shared_bf16.size(1) == h &&
+                    (has_shared == 0 ? shared_bf16.size(0) >= 1 : shared_bf16.size(0) == m),
+                "qwen4_moe_combine_finalize_bf16 invalid shared_bf16 shape/dtype");
+    TORCH_CHECK(shared_gate_bf16.dim() == 2 && shared_gate_bf16.is_contiguous() &&
+                    shared_gate_bf16.scalar_type() == c10::ScalarType::BFloat16 && shared_gate_bf16.size(1) == 1 &&
+                    ((has_shared == 0 || has_gate == 0) ? shared_gate_bf16.size(0) >= 1
+                                                        : shared_gate_bf16.size(0) == m),
+                "qwen4_moe_combine_finalize_bf16 invalid shared_gate_bf16 shape/dtype");
+    TORCH_CHECK(token_mask_u8.dim() == 1 && token_mask_u8.is_contiguous() &&
+                    token_mask_u8.scalar_type() == c10::ScalarType::Byte &&
+                    (has_mask == 0 ? token_mask_u8.size(0) >= 1 : token_mask_u8.size(0) == m),
+                "qwen4_moe_combine_finalize_bf16 invalid token_mask_u8 shape/dtype");
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kQwen4MoeCombineFinalizeSchema);
+    return op.execute({partial_bf16, shared_bf16, shared_gate_bf16, token_mask_u8, has_shared, has_gate, has_mask})[0];
+}
+
+at::Tensor Qwen4MoeCombineFinalizeBf16Meta(at::Tensor partial_bf16, at::Tensor, at::Tensor, at::Tensor, int64_t,
+                                           int64_t, int64_t)
+{
+    return partial_bf16.new_empty_symint({partial_bf16.sym_size(0), partial_bf16.sym_size(2)},
+                                         partial_bf16.options().dtype(c10::ScalarType::BFloat16));
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> Qwen4MoeBinTiles(
     at::Tensor local_ids, at::Tensor local_w, int64_t num_experts, int64_t tile_m, int64_t max_tiles)
 {
@@ -1022,6 +1071,8 @@ TORCH_LIBRARY_FRAGMENT(custom_op, m)
     m.def("qwen4_moe_w4a8_w2(Tensor act_i32, Tensor act_scale, Tensor w2_w4_packed, Tensor s2_packed, "
           "Tensor group_meta, Tensor group_count, int lut0, int lut1, int lut2, int lut3) -> Tensor");
     m.def("qwen4_moe_topk_sum_bf16(Tensor partial_bf16) -> Tensor");
+    m.def("qwen4_moe_combine_finalize_bf16(Tensor partial_bf16, Tensor shared_bf16, Tensor shared_gate_bf16, "
+          "Tensor token_mask_u8, int has_shared, int has_gate, int has_mask) -> Tensor");
     m.def("qwen4_moe_bin_tiles(Tensor local_ids, Tensor local_w, int num_experts, int tile_m, int max_tiles) -> "
           "(Tensor, Tensor, Tensor, Tensor)");
     m.def("qwen4_moe_w4_unpack_w13_bf16(Tensor w13_w4_packed, Tensor s13_packed, int lut0, int lut1, "
@@ -1052,6 +1103,7 @@ TORCH_LIBRARY_IMPL(custom_op, HPU, m)
     m.impl("qwen4_moe_w4a8_w13", Qwen4MoeW4A8W13);
     m.impl("qwen4_moe_w4a8_w2", Qwen4MoeW4A8W2);
     m.impl("qwen4_moe_topk_sum_bf16", Qwen4MoeTopkSumBf16);
+    m.impl("qwen4_moe_combine_finalize_bf16", Qwen4MoeCombineFinalizeBf16);
     m.impl("qwen4_moe_bin_tiles", Qwen4MoeBinTiles);
     m.impl("qwen4_moe_w4_unpack_w13_bf16", Qwen4MoeW4UnpackW13Bf16);
     m.impl("qwen4_moe_w4_unpack_w2_bf16", Qwen4MoeW4UnpackW2Bf16);
@@ -1079,6 +1131,7 @@ TORCH_LIBRARY_IMPL(custom_op, Meta, m)
     m.impl("qwen4_moe_w4a8_w13", Qwen4MoeW4A8W13Meta);
     m.impl("qwen4_moe_w4a8_w2", Qwen4MoeW4A8W2Meta);
     m.impl("qwen4_moe_topk_sum_bf16", Qwen4MoeTopkSumBf16Meta);
+    m.impl("qwen4_moe_combine_finalize_bf16", Qwen4MoeCombineFinalizeBf16Meta);
     m.impl("qwen4_moe_bin_tiles", Qwen4MoeBinTilesMeta);
     m.impl("qwen4_moe_w4_unpack_w13_bf16", Qwen4MoeW4UnpackW13Bf16Meta);
     m.impl("qwen4_moe_w4_unpack_w2_bf16", Qwen4MoeW4UnpackW2Bf16Meta);

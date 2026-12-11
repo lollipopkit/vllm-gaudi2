@@ -1050,6 +1050,112 @@ int TestQwen4MoeSoftmaxTopk(int E, int topK, int B, bool isBf16)
     return ok ? 0 : 1;
 }
 
+int TestQwen4MoeSoftmaxTopkMasked(int E, int topK, int B, bool isBf16)
+{
+    const uint64_t lgSz[] = {(uint64_t)E, (uint64_t)B};
+    const uint64_t tmSz[] = {(uint64_t)B};
+    const uint64_t tkSz[] = {(uint64_t)topK, (uint64_t)B};
+    test::Tensor<uint16_t, 2> lgBf16(lgSz);
+    test::Tensor<float, 2> lgF32(lgSz);
+    test::Tensor<uint8_t, 1> tmask(tmSz);
+    test::Tensor<int32_t, 2> outIds(tkSz);
+    test::Tensor<float, 2> outWts(tkSz);
+
+    std::mt19937 rng(6101 + E * 7 + B * 13 + (isBf16 ? 1 : 0));
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    for (int b = 0; b < B; b++)
+    {
+        tmask.Data()[b] = (b % 3 == 2) ? 0u : 1u;
+        for (int e = 0; e < E; e++)
+        {
+            const float v = (tmask.Data()[b] == 0u) ? std::numeric_limits<float>::quiet_NaN() : nd(rng);
+            lgF32.Data()[(size_t)b * E + e] = v;
+            lgBf16.Data()[(size_t)b * E + e] = (tmask.Data()[b] == 0u) ? 0x7FC0u : FloatToBf16Rhne(v);
+        }
+    }
+
+    tpc_lib_api::HabanaKernelParams in = {};
+    tpc_lib_api::HabanaKernelInstantiation inst = {};
+    std::vector<tpc_lib_api::Tensor> ins(2), outs(2);
+    std::vector<tpc_lib_api::TensorAccessPattern> iap(2), oap(2);
+    std::vector<char> elf(1 << 20);
+    in.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+    strcpy(in.guid.name, Qwen4MoeSoftmaxTopkMaskedGaudi2::kGuid);
+    in.inputTensors = ins.data();
+    in.inputTensorNr = 2;
+    in.outputTensors = outs.data();
+    in.outputTensorNr = 2;
+    if (isBf16)
+        Describe(&ins[0], tpc_lib_api::DATA_BF16, lgBf16);
+    else
+        Describe(&ins[0], tpc_lib_api::DATA_F32, lgF32);
+    Describe(&ins[1], tpc_lib_api::DATA_U8, tmask);
+    Describe(&outs[0], tpc_lib_api::DATA_I32, outIds);
+    Describe(&outs[1], tpc_lib_api::DATA_F32, outWts);
+    Qwen4MoeSoftmaxTopkMaskedGaudi2::Params p = {topK};
+    in.nodeParams.nodeParams = &p;
+    in.nodeParams.nodeParamsSize = sizeof(p);
+    inst.inputTensorAccessPattern = iap.data();
+    inst.outputTensorAccessPattern = oap.data();
+    inst.kernel.kernelElf = elf.data();
+    inst.kernel.elfSize = elf.size();
+    if (InstantiateTpcKernel(&in, &inst) != tpc_lib_api::GLUE_SUCCESS)
+    {
+        printf("qwen4_moe_softmax_topk_masked glue failed\n");
+        return 1;
+    }
+    std::vector<TensorDesc2> descs = {
+        isBf16 ? lgBf16.GetTensorDescriptor() : lgF32.GetTensorDescriptor(),
+        tmask.GetTensorDescriptor(),
+        outIds.GetTensorDescriptor(),
+        outWts.GetTensorDescriptor(),
+    };
+    VPEStats st;
+    const unsigned cyc = tpc_tests::RunSimulation(in, inst, descs, st);
+
+    int idErr = 0;
+    double maxWtErr = 0.0;
+    for (int b = 0; b < B; b++)
+    {
+        if (tmask.Data()[b] == 0u)
+        {
+            for (int k = 0; k < topK; k++)
+            {
+                if (outIds.Data()[(size_t)b * topK + k] != -1)
+                    idErr++;
+                if (outWts.Data()[(size_t)b * topK + k] != 0.0f)
+                    maxWtErr = 1.0;
+            }
+            continue;
+        }
+        std::vector<std::pair<double, int>> scores(E);
+        for (int e = 0; e < E; e++)
+        {
+            const double v = isBf16 ? (double)bf16ToFloat(lgBf16.Data()[(size_t)b * E + e])
+                                    : (double)lgF32.Data()[(size_t)b * E + e];
+            scores[e] = {v, e};
+        }
+        std::stable_sort(scores.begin(), scores.end(), [](const auto& a, const auto& c) {
+            return a.first != c.first ? a.first > c.first : a.second < c.second;
+        });
+        const double maxL = scores[0].first;
+        double sumExp = 0.0;
+        for (int k = 0; k < topK; k++)
+            sumExp += std::exp(scores[k].first - maxL);
+        for (int k = 0; k < topK; k++)
+        {
+            if (outIds.Data()[(size_t)b * topK + k] != scores[k].second)
+                idErr++;
+            const double refW = std::exp(scores[k].first - maxL) / sumExp;
+            maxWtErr = std::max(maxWtErr, std::fabs((double)outWts.Data()[(size_t)b * topK + k] - refW));
+        }
+    }
+    const bool ok = (idErr == 0) && (maxWtErr < 1e-4);
+    printf("qwen4_moe_softmax_topk_masked(E=%d,K=%d,B=%d,%s) | cyc=%u | id_err=%d wt_err=%.2e -> %s\n", E, topK, B,
+           isBf16 ? "bf16" : "f32", cyc, idErr, maxWtErr, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int TestQwen4QsaIndexerPrep(int B, int T, int totalBlocks, int attnBlockSize)
 {
     const int headDim = 128;
@@ -1619,6 +1725,8 @@ int main()
     rc |= TestQwen4MoeSoftmaxTopk(256, 8, 4, true);   // Qwen4 BF16 B=4
     rc |= TestQwen4MoeSoftmaxTopk(256, 8, 8, true);   // Qwen4 BF16 B=8
     rc |= TestQwen4MoeSoftmaxTopk(256, 8, 4, false);  // Qwen4 F32 B=4
+    rc |= TestQwen4MoeSoftmaxTopkMasked(256, 8, 6, true);   // Qwen4 BF16 masked B=6
+    rc |= TestQwen4MoeSoftmaxTopkMasked(256, 8, 6, false);  // Qwen4 F32 masked B=6
 
     rc |= TestQwen4QsaIndexerPrep(6, 1, 14, 128);  // T=1 (non-spec / MTP draft)
     rc |= TestQwen4QsaIndexerPrep(6, 2, 14, 128);  // T=2 (k=1 verify)

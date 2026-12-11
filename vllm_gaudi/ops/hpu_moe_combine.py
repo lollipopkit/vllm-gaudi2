@@ -43,7 +43,117 @@ logger = init_logger(__name__)
 _TPC_MOE_MAX_DRAWS = max(128, min(1024, int(os.environ.get("VLLM_HPU_TPC_MOE_MAX_DRAWS", "1024"))))
 _W4A8_DIRECT_B1 = os.environ.get("VLLM_HPU_QWEN4_W4A8_DIRECT_B1", "1") != "0"
 _W4A8_DUMMY_GROUP_COUNT_CACHE: dict[torch.device, torch.Tensor] = {}
+_COMBINE_FINALIZE_DUMMY_CACHE: dict[tuple[torch.device, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _W4A8_LOGGED = False
+
+
+def _get_combine_finalize_dummies(
+    layer,
+    device: torch.device,
+    hidden: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    d_sh = getattr(layer, "_tpc_dummy_shared", None)
+    d_sg = getattr(layer, "_tpc_dummy_sgate", None)
+    d_mk = getattr(layer, "_tpc_dummy_mask", None)
+    if (d_sh is not None and d_sg is not None and d_mk is not None
+            and d_sh.device == device and d_sg.device == device and d_mk.device == device
+            and d_sh.shape == (1, hidden)):
+        return d_sh, d_sg, d_mk
+    key = (device, hidden)
+    cached = _COMBINE_FINALIZE_DUMMY_CACHE.get(key)
+    if cached is None:
+        cached = (
+            torch.zeros((1, hidden), dtype=torch.bfloat16, device=device),
+            torch.zeros((1, 1), dtype=torch.bfloat16, device=device),
+            torch.ones((1,), dtype=torch.uint8, device=device),
+        )
+        _COMBINE_FINALIZE_DUMMY_CACHE[key] = cached
+    return cached
+
+
+def _register_combine_finalize_attrs(layer, device: torch.device, hidden: int, has_combine_finalize: bool) -> None:
+    layer._use_tpc_moe_combine_finalize = has_combine_finalize
+    if has_combine_finalize:
+        layer.register_buffer("_tpc_dummy_shared", torch.zeros((1, hidden), dtype=torch.bfloat16, device=device), persistent=False)
+        layer.register_buffer("_tpc_dummy_sgate", torch.zeros((1, 1), dtype=torch.bfloat16, device=device), persistent=False)
+        layer.register_buffer("_tpc_dummy_mask", torch.ones((1,), dtype=torch.uint8, device=device), persistent=False)
+
+
+def _finalize_tpc_moe_output(
+    layer,
+    partial: torch.Tensor,
+    m: int,
+    topk: int,
+    hidden: int,
+    out_dtype: torch.dtype,
+    *,
+    shared_raw: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+    mask_1d: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Reduce `[m, topk, hidden]` MoE partial and optionally fuse mask zeroing + gated shared expert add."""
+    has_shared = shared_raw is not None
+    has_gate = has_shared and shared_gate is not None
+    has_mask = mask_1d is not None
+    partial_3d = partial.view(m, topk, hidden)
+
+    if (
+        out_dtype == torch.bfloat16
+        and partial.dtype == torch.bfloat16
+        and 1 <= topk <= 16
+        and hidden % 256 == 0
+        and (has_shared or has_mask)
+        and getattr(layer, "_use_tpc_moe_combine_finalize", False)
+    ):
+        d_sh, d_sg, d_mk = _get_combine_finalize_dummies(layer, partial.device, hidden)
+        sh_t = (
+            shared_raw.view(m, hidden).to(torch.bfloat16).contiguous()
+            if has_shared
+            else d_sh
+        )
+        sg_t = (
+            shared_gate.view(m, 1).to(torch.bfloat16).contiguous()
+            if has_gate
+            else d_sg
+        )
+        if has_mask:
+            assert mask_1d is not None
+            mk_flat = mask_1d.reshape(m)
+            mk_t = mk_flat if (mk_flat.dtype == torch.uint8 and mk_flat.is_contiguous()) else mk_flat.to(torch.uint8).contiguous()
+        else:
+            mk_t = d_mk
+        return torch.ops.custom_op.qwen4_moe_combine_finalize_bf16(
+            partial_3d.contiguous(),
+            sh_t,
+            sg_t,
+            mk_t,
+            1 if has_shared else 0,
+            1 if has_gate else 0,
+            1 if has_mask else 0,
+        )
+
+    if (
+        out_dtype == torch.bfloat16
+        and partial.dtype == torch.bfloat16
+        and 1 <= topk <= 16
+        and hidden % 256 == 0
+        and getattr(layer, "_use_tpc_moe_topk_sum", False)
+    ):
+        out = torch.ops.custom_op.qwen4_moe_topk_sum_bf16(partial_3d)
+    else:
+        out = partial_3d.float().sum(dim=1).to(out_dtype)
+
+    if has_mask:
+        # Zero skipped token rows via torch.where (not mul) so uninitialized partial HBM cannot leak NaN/Inf.
+        out = torch.where(mask_1d.bool().unsqueeze(-1), out, out.new_zeros(()))
+    if has_shared:
+        assert shared_raw is not None
+        sh = shared_raw.view(m, hidden)
+        if has_gate:
+            assert shared_gate is not None
+            sh = torch.nn.functional.sigmoid(shared_gate.view(m, 1)) * sh
+        out = out + sh
+    return out
 
 
 def _u32_to_i32(v: int) -> int:
@@ -286,7 +396,11 @@ def can_pack_tpc_swiglu_fp8_moe(layer) -> bool:
 
 def pack_tpc_swiglu_fp8_moe_weights(layer) -> bool:
     """Repack per-channel FP8 MoE weights in-place for zero-copy Gaudi2 TPC SwiGLU GEMV."""
-    from vllm_gaudi.models.inkling2.hpu.tpc_ops import has_tpc_moe_grouped, has_tpc_moe_topk_sum
+    from vllm_gaudi.models.inkling2.hpu.tpc_ops import (
+        has_tpc_moe_combine_finalize,
+        has_tpc_moe_grouped,
+        has_tpc_moe_topk_sum,
+    )
 
     if not can_pack_tpc_swiglu_fp8_moe(layer):
         return False
@@ -339,6 +453,7 @@ def pack_tpc_swiglu_fp8_moe_weights(layer) -> bool:
     layer._tpc_moe_meta = (e, inter, h)
     layer._use_tpc_moe_grouped = has_tpc_moe_grouped()
     layer._use_tpc_moe_topk_sum = has_tpc_moe_topk_sum()
+    _register_combine_finalize_attrs(layer, w2_p.device, h, has_tpc_moe_combine_finalize())
     layer.w2_weight.data = layer.w2_weight.data.new_empty((0,))
     layer.w2_weight_scale_inv.data = layer.w2_weight_scale_inv.data.new_empty((0,))
     if hasattr(layer, "moe_op"):
@@ -387,6 +502,7 @@ def can_pack_tpc_w4a8_moe(layer) -> bool:
 def pack_tpc_w4a8_moe_weights(layer) -> bool:
     """Online-quantize FP8 (block-128 or per-channel) MoE weights in 32-expert chunks into W4A8 TPC layout."""
     from vllm_gaudi.models.inkling2.hpu.tpc_ops import (
+        has_tpc_moe_combine_finalize,
         has_tpc_moe_grouped,
         has_tpc_moe_topk_sum,
         has_tpc_w4_mme_prefill,
@@ -480,6 +596,7 @@ def pack_tpc_w4a8_moe_weights(layer) -> bool:
     layer._use_tpc_w4a8_moe = True
     layer._use_tpc_moe_grouped = has_tpc_moe_grouped()
     layer._use_tpc_moe_topk_sum = has_topk_sum
+    _register_combine_finalize_attrs(layer, device, h, has_tpc_moe_combine_finalize())
     layer._use_tpc_w4a8_direct_b1 = _W4A8_DIRECT_B1 and has_topk_sum
     layer._use_tpc_w4_mme_prefill = has_tpc_w4_mme_prefill()
     layer.w2_weight.data = layer.w2_weight.data.new_empty((0,))
@@ -647,6 +764,7 @@ def finalize_prepacked_tpc_w4a8_moe(layer, *, allow_dummy: bool = False) -> bool
     """Activate Gaudi2 TPC W4A8 MoE directly from pre-packed checkpoint buffers (zero online quant)."""
     from vllm_gaudi.models.inkling2.hpu.tpc_ops import (
         has_tpc_moe,
+        has_tpc_moe_combine_finalize,
         has_tpc_moe_grouped,
         has_tpc_moe_topk_sum,
         has_tpc_w4_mme_prefill,
@@ -776,6 +894,7 @@ def finalize_prepacked_tpc_w4a8_moe(layer, *, allow_dummy: bool = False) -> bool
     layer._use_tpc_w4a8_moe = True
     layer._use_tpc_moe_grouped = has_tpc_moe_grouped()
     layer._use_tpc_moe_topk_sum = has_topk_sum
+    _register_combine_finalize_attrs(layer, device, h, has_tpc_moe_combine_finalize())
     layer._use_tpc_w4a8_direct_b1 = _W4A8_DIRECT_B1 and has_topk_sum
     layer._use_tpc_w4_mme_prefill = has_tpc_w4_mme_prefill()
     for attr in ("w13_weight", "w13_weight_scale_inv", "w2_weight", "w2_weight_scale_inv"):
@@ -829,9 +948,16 @@ def _tpc_w4_mme_prefill_moe(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
+    token_mask: torch.Tensor | None = None,
+    shared_raw: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Static-shape MME-accelerated W4 MoE for prefill (tokens >= 256) with zero extra persistent HBM."""
     num_experts, inter, hidden = layer._tpc_moe_meta
+    if shared_raw is not None and shared_raw.ndim != 2:
+        shared_raw = shared_raw.view(-1, shared_raw.shape[-1])
+    if shared_gate is not None and shared_gate.ndim != 2:
+        shared_gate = shared_gate.view(-1, shared_gate.shape[-1])
     tokens = x.shape[0]
     topk = topk_ids.shape[-1]
     w13_lut0, w13_lut1, w13_lut2, w13_lut3 = getattr(layer, "_tpc_w13_lut", layer._tpc_w4a8_lut)
@@ -897,14 +1023,18 @@ def _tpc_w4_mme_prefill_moe(
     # (avoids serialized 170 ms/layer compiled index_add_ collisions on padded sink rows).
     gathered = y_all.index_select(0, unbin_pos.view(-1)).view(tokens, topk, hidden)
     del y_all
-    if (
-        x.dtype == torch.bfloat16
-        and 1 <= topk <= 16
-        and hidden % 256 == 0
-        and getattr(layer, "_use_tpc_moe_topk_sum", False)
-    ):
-        return torch.ops.custom_op.qwen4_moe_topk_sum_bf16(gathered)
-    return gathered.float().sum(dim=1).to(x.dtype)
+    mask_1d = token_mask.reshape(-1)[:tokens] if (token_mask is not None and token_mask.numel() >= tokens) else None
+    return _finalize_tpc_moe_output(
+        layer,
+        gathered,
+        tokens,
+        topk,
+        hidden,
+        x.dtype,
+        shared_raw=shared_raw,
+        shared_gate=shared_gate,
+        mask_1d=mask_1d,
+    )
 
 
 def _tpc_swiglu_fp8_moe_chunk(
@@ -915,6 +1045,9 @@ def _tpc_swiglu_fp8_moe_chunk(
     prequant_f8: torch.Tensor | None = None,
     prequant_scale: torch.Tensor | None = None,
     token_mask: torch.Tensor | None = None,
+    shared_raw: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+    mask_applied_to_ids: bool = False,
 ) -> torch.Tensor:
     """Zero-copy indirect FP8 SwiGLU MoE via Gaudi2 TPC kernels for M * topk <= _TPC_MOE_MAX_DRAWS."""
     num_experts, inter, hidden = layer._tpc_moe_meta
@@ -926,9 +1059,9 @@ def _tpc_swiglu_fp8_moe_chunk(
     local_ids, local_w = _prepare_local_routing(layer, topk_ids, topk_weights, num_experts)
     mask_1d = token_mask.reshape(-1)[:m] if (token_mask is not None and token_mask.numel() >= m) else None
     use_w4a8 = getattr(layer, "_use_tpc_w4a8_moe", False)
-    use_grouped_f8 = (not use_w4a8 and m >= 2 and m * topk <= _TPC_MOE_MAX_DRAWS
+    use_grouped_f8 = (not use_w4a8 and (m >= 2 or mask_applied_to_ids) and m * topk <= _TPC_MOE_MAX_DRAWS
                       and getattr(layer, "_use_tpc_moe_grouped", False))
-    if mask_1d is not None and m >= 2 and (use_w4a8 or use_grouped_f8):
+    if mask_1d is not None and m >= 2 and (use_w4a8 or use_grouped_f8) and not mask_applied_to_ids:
         # Pure int32 arithmetic (no int32 torch.where on HPU): keeps local_ids when mask=1, sets -1 when mask=0
         # so inkling2_moe_group_experts skips all draws of padded/truncated tokens completely.
         m_i32 = mask_1d.to(torch.int32).unsqueeze(-1)
@@ -946,6 +1079,7 @@ def _tpc_swiglu_fp8_moe_chunk(
         w2_is_fp8 = getattr(layer, "_tpc_w2_is_fp8", False)
         use_direct_b1 = (
             m == 1
+            and not mask_applied_to_ids
             and getattr(layer, "_use_tpc_w4a8_direct_b1", False)
             and (not w2_is_fp8 or getattr(layer, "_use_tpc_moe_w2_f8", False))
         )
@@ -1034,12 +1168,13 @@ def _tpc_swiglu_fp8_moe_chunk(
             group_count,
         )
     else:
+        safe_ids = local_ids.clamp(min=0).contiguous() if mask_applied_to_ids else local_ids
         act_f8, act_sc = torch.ops.custom_op.inkling2_moe_w13_situ_f8(
             x_q_i32,
             x_sc_1d,
             layer._tpc_w13_packed,
             layer._tpc_s13_packed,
-            local_ids,
+            safe_ids,
             local_w,
             -1.0,
             -1.0,
@@ -1050,21 +1185,19 @@ def _tpc_swiglu_fp8_moe_chunk(
             act_sc.view(m, topk, n_groups),
             layer._tpc_w2_packed,
             layer._tpc_s2_packed,
-            local_ids,
+            safe_ids,
         )
-    if (
-        x_chunk.dtype == torch.bfloat16
-        and 1 <= topk <= 16
-        and hidden % 256 == 0
-        and getattr(layer, "_use_tpc_moe_topk_sum", False)
-    ):
-        out = torch.ops.custom_op.qwen4_moe_topk_sum_bf16(partial.view(m, topk, hidden))
-    else:
-        out = partial.view(m, topk, hidden).float().sum(dim=1).to(x_chunk.dtype)
-    if mask_1d is not None:
-        # Zero skipped token rows via torch.where (not mul) so uninitialized partial HBM cannot leak NaN/Inf.
-        out = torch.where(mask_1d.unsqueeze(-1), out, out.new_zeros(()))
-    return out
+    return _finalize_tpc_moe_output(
+        layer,
+        partial,
+        m,
+        topk,
+        hidden,
+        x_chunk.dtype,
+        shared_raw=shared_raw,
+        shared_gate=shared_gate,
+        mask_1d=mask_1d,
+    )
 
 
 def tpc_swiglu_fp8_moe(
@@ -1075,15 +1208,30 @@ def tpc_swiglu_fp8_moe(
     prequant_f8: torch.Tensor | None = None,
     prequant_scale: torch.Tensor | None = None,
     token_mask: torch.Tensor | None = None,
+    shared_raw: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+    mask_applied_to_ids: bool = False,
 ) -> torch.Tensor:
     """Zero-copy indirect FP8 SwiGLU MoE for arbitrary token count (chunks M * topk > _TPC_MOE_MAX_DRAWS)."""
+    if shared_raw is not None and shared_raw.ndim != 2:
+        shared_raw = shared_raw.view(-1, shared_raw.shape[-1])
+    if shared_gate is not None and shared_gate.ndim != 2:
+        shared_gate = shared_gate.view(-1, shared_gate.shape[-1])
     tokens = x.shape[0]
     if (
         tokens >= 256
         and getattr(layer, "_use_tpc_w4a8_moe", False)
         and getattr(layer, "_use_tpc_w4_mme_prefill", False)
     ):
-        return _tpc_w4_mme_prefill_moe(layer, x, topk_ids, topk_weights)
+        return _tpc_w4_mme_prefill_moe(
+            layer,
+            x,
+            topk_ids,
+            topk_weights,
+            token_mask=token_mask,
+            shared_raw=shared_raw,
+            shared_gate=shared_gate,
+        )
     topk = topk_ids.shape[-1]
     max_chunk = max(1, _TPC_MOE_MAX_DRAWS // topk)
     if tokens <= max_chunk:
@@ -1095,6 +1243,9 @@ def tpc_swiglu_fp8_moe(
             prequant_f8=prequant_f8,
             prequant_scale=prequant_scale,
             token_mask=token_mask,
+            shared_raw=shared_raw,
+            shared_gate=shared_gate,
+            mask_applied_to_ids=mask_applied_to_ids,
         )
     token_mask_1d = token_mask.reshape(-1) if token_mask is not None else None
     chunks = []
@@ -1109,6 +1260,9 @@ def tpc_swiglu_fp8_moe(
                 prequant_f8=prequant_f8[start:end] if prequant_f8 is not None else None,
                 prequant_scale=prequant_scale[start:end] if prequant_scale is not None else None,
                 token_mask=token_mask_1d[start:end] if token_mask_1d is not None else None,
+                shared_raw=shared_raw[start:end] if shared_raw is not None else None,
+                shared_gate=shared_gate[start:end] if shared_gate is not None else None,
+                mask_applied_to_ids=mask_applied_to_ids,
             )
         )
     return torch.cat(chunks, dim=0)

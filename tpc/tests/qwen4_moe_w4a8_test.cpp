@@ -792,6 +792,115 @@ int TestTopkSumBf16(int H, int topK, int M)
     return ok ? 0 : 1;
 }
 
+int TestCombineFinalizeBf16(int H, int topK, int M, int hasShared, int hasGate, int hasMask)
+{
+    std::mt19937 rng(8841 + H + topK * 17 + M * 31 + hasShared * 3 + hasGate * 5 + hasMask * 7);
+    std::uniform_real_distribution<float> u(-1.5f, 1.5f);
+
+    const uint64_t inSz[] = {(uint64_t)H, (uint64_t)topK, (uint64_t)M};
+    const uint64_t shSz[] = {(uint64_t)H, (uint64_t)(hasShared ? M : 1)};
+    const uint64_t sgSz[] = {1u, (uint64_t)((hasShared && hasGate) ? M : 1)};
+    const uint64_t tmSz[] = {(uint64_t)(hasMask ? M : 1)};
+    const uint64_t outSz[] = {(uint64_t)H, (uint64_t)M};
+
+    test::Tensor<uint16_t, 3> partial(inSz);
+    test::Tensor<uint16_t, 2> shared(shSz);
+    test::Tensor<uint16_t, 2> sgate(sgSz);
+    test::Tensor<uint8_t, 1> tmask(tmSz);
+    test::Tensor<uint16_t, 2> out(outSz);
+
+    for (size_t i = 0; i < (size_t)M * topK * H; i++)
+        partial.Data()[i] = floatToBf16(u(rng));
+    for (size_t i = 0; i < (size_t)(hasShared ? M : 1) * H; i++)
+        shared.Data()[i] = floatToBf16(u(rng));
+    for (size_t i = 0; i < (size_t)((hasShared && hasGate) ? M : 1); i++)
+        sgate.Data()[i] = floatToBf16(u(rng) * 2.5f);
+    for (int m = 0; m < (hasMask ? M : 1); m++)
+    {
+        tmask.Data()[m] = (hasMask && (m % 3 == 2)) ? 0u : 1u;
+        // Poison masked rows of partial with NaN to verify the kernel truly skips reading them.
+        if (hasMask && tmask.Data()[m] == 0u)
+        {
+            for (int k = 0; k < topK; k++)
+                for (int h = 0; h < H; h++)
+                    partial.Data()[((size_t)m * topK + k) * H + h] = 0x7FC0u;
+        }
+    }
+
+    qwen4_w4a8_tpc::CombineFinalizeParams params{hasShared, hasGate, hasMask};
+    tpc_lib_api::HabanaKernelParams in = {};
+    tpc_lib_api::HabanaKernelInstantiation inst = {};
+    std::vector<tpc_lib_api::Tensor> ins(4), outs(1);
+    std::vector<tpc_lib_api::TensorAccessPattern> iap(4), oap(1);
+    std::vector<char> elf(1 << 20);
+    in.deviceId = tpc_lib_api::DEVICE_ID_GAUDI2;
+    in.maxAvailableTpc = 24;
+    strcpy(in.guid.name, Qwen4MoeCombineFinalizeBf16Gaudi2::kGuid);
+    in.inputTensors = ins.data();
+    in.inputTensorNr = 4;
+    in.outputTensors = outs.data();
+    in.outputTensorNr = 1;
+    in.nodeParams.nodeParams = &params;
+    in.nodeParams.nodeParamsSize = sizeof(params);
+    Describe(&ins[0], tpc_lib_api::DATA_BF16, partial);
+    Describe(&ins[1], tpc_lib_api::DATA_BF16, shared);
+    Describe(&ins[2], tpc_lib_api::DATA_BF16, sgate);
+    Describe(&ins[3], tpc_lib_api::DATA_U8, tmask);
+    Describe(&outs[0], tpc_lib_api::DATA_BF16, out);
+    inst.inputTensorAccessPattern = iap.data();
+    inst.outputTensorAccessPattern = oap.data();
+    inst.kernel.kernelElf = elf.data();
+    inst.kernel.elfSize = elf.size();
+    if (InstantiateTpcKernel(&in, &inst) != tpc_lib_api::GLUE_SUCCESS)
+    {
+        printf("qwen4_moe_combine_finalize_bf16 glue failed\n");
+        return 1;
+    }
+
+    std::vector<TensorDesc2> descs = {
+        partial.GetTensorDescriptor(), shared.GetTensorDescriptor(), sgate.GetTensorDescriptor(),
+        tmask.GetTensorDescriptor(), out.GetTensorDescriptor(),
+    };
+    VPEStats st;
+    const unsigned cyc = tpc_tests::RunSimulation(in, inst, descs, st);
+
+    double maxErr = 0.0, maxRef = 0.0;
+    int maxUlp = 0;
+    for (int m = 0; m < M; m++)
+    {
+        const bool valid = (!hasMask) || (tmask.Data()[m] != 0u);
+        const float sw = (hasShared && hasGate)
+                             ? (1.0f / (1.0f + std::exp(-bf16ToFloat(sgate.Data()[m]))))
+                             : 1.0f;
+        for (int h = 0; h < H; h++)
+        {
+            float acc = 0.0f;
+            if (valid)
+                for (int k = 0; k < topK; k++)
+                    acc += bf16ToFloat(partial.Data()[((size_t)m * topK + k) * H + h]);
+            if (hasShared)
+                acc += sw * bf16ToFloat(shared.Data()[(size_t)m * H + h]);
+            const uint16_t refBf = floatToBf16(acc);
+            const uint16_t gotBf = out.Data()[(size_t)m * H + h];
+            const double refVal = bf16ToFloat(refBf);
+            const double gotVal = bf16ToFloat(gotBf);
+            if (!std::isfinite(gotVal))
+                maxUlp = 999;
+            maxErr = std::max(maxErr, std::fabs(gotVal - refVal));
+            maxRef = std::max(maxRef, std::fabs(refVal));
+            if ((refBf & 0x8000u) == (gotBf & 0x8000u))
+                maxUlp = std::max(maxUlp, std::abs((int)gotBf - (int)refBf));
+            else if (std::fabs(gotVal - refVal) > 1e-5)
+                maxUlp = std::max(maxUlp, 2);
+        }
+    }
+    const double rel = maxErr / std::max(maxRef, 1e-12);
+    const bool ok = (maxUlp <= 1) && (rel < 1e-2);
+    printf("qwen4_moe_combine_finalize_bf16(H=%d,K=%d,M=%d,sh=%d,g=%d,mk=%d) | cyc=%6u | rel=%.4e max_ulp=%d -> %s\n",
+           H, topK, M, hasShared, hasGate, hasMask, cyc, rel, maxUlp, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 static int Bf16UlpDiff(uint16_t a, uint16_t b)
 {
     const float fa = bf16ToFloat(a);
@@ -1246,6 +1355,10 @@ int main(int argc, char** argv)
     rc |= TestTopkSumBf16(2048, 8, 8);
     rc |= TestTopkSumBf16(512, 4, 3);
     rc |= TestTopkSumBf16(256, 1, 2);
+    rc |= TestCombineFinalizeBf16(2048, 8, 1, 1, 1, 0);
+    rc |= TestCombineFinalizeBf16(2048, 8, 4, 1, 1, 1);
+    rc |= TestCombineFinalizeBf16(2048, 8, 8, 1, 0, 1);
+    rc |= TestCombineFinalizeBf16(512, 4, 5, 0, 0, 1);
     rc |= TestW4UnpackBf16(512, 256, 4);
     rc |= TestW4UnpackBf16(2048, 512, 4);
     rc |= TestBinTiles(256, 8, 256, 128);

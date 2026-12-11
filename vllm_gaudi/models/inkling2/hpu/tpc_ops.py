@@ -16,6 +16,7 @@ logger = init_logger(__name__)
 
 _LOADED: bool | None = None
 _HAS_MOE_TOPK_SUM: bool | None = None
+_HAS_MOE_COMBINE_FINALIZE: bool | None = None
 _HAS_W4_MME_PREFILL: bool | None = None
 
 _REQUIRED_OPS = (
@@ -154,6 +155,19 @@ def has_tpc_moe_topk_sum() -> bool:
         and _gc_kernel_has_guid(b"qwen4_moe_topk_sum_bf16_gaudi2\x00")
     )
     return _HAS_MOE_TOPK_SUM
+
+
+def has_tpc_moe_combine_finalize() -> bool:
+    global _HAS_MOE_COMBINE_FINALIZE
+    if _HAS_MOE_COMBINE_FINALIZE is not None:
+        return _HAS_MOE_COMBINE_FINALIZE
+    _HAS_MOE_COMBINE_FINALIZE = (
+        _env_enabled("VLLM_HPU_QWEN4_MOE_FUSED_FINALIZE", "1")
+        and has_tpc_moe()
+        and hasattr(torch.ops.custom_op, "qwen4_moe_combine_finalize_bf16")
+        and _gc_kernel_has_guid(b"qwen4_moe_combine_finalize_bf16_gaudi2\x00")
+    )
+    return _HAS_MOE_COMBINE_FINALIZE
 
 
 def has_tpc_w4_mme_prefill() -> bool:

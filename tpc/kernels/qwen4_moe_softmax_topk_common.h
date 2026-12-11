@@ -76,7 +76,11 @@ static inline tpc_argmax_pair_t reduce_argmax_pair_nolut(tpc_argmax_pair_t a, tp
     return a;
 }
 
+#ifdef HAS_TOKEN_MASK
+void main(tensor logits, tensor token_mask_u8, tensor topk_ids, tensor topk_weights, int topK)
+#else
 void main(tensor logits, tensor topk_ids, tensor topk_weights, int topK)
+#endif
 {
     const int E = get_dim_size(logits, 0);
     const int nVec = E >> 6;  // 1..4 (E in {64, 128, 192, 256})
@@ -90,6 +94,16 @@ void main(tensor logits, tensor topk_ids, tensor topk_weights, int topK)
 
     for (int b = is_start[1]; b < is_end[1]; b++)
     {
+#ifdef HAS_TOKEN_MASK
+        int5 mc = {b, 0, 0, 0, 0};
+        if (s_u8_ld_g((__global__ unsigned char*)gen_addr(mc, token_mask_u8)) == 0)
+        {
+            int5 oc = {0, b, 0, 0, 0};
+            v_i32_st_tnsr_partial(oc, topk_ids, (int64)(-1), topK - 1, 0, 0, 1, 0);
+            v_f32_st_tnsr_partial(oc, topk_weights, (float64)0.0f, topK - 1, 0, 0, 1, 0);
+            continue;
+        }
+#endif
         float64 lg[4];
         for (int v = 0; v < nVec; v++)
         {

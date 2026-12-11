@@ -12,6 +12,8 @@ extern unsigned char _binary___qwen4_moe_w4a8_w2_gaudi2_o_start;
 extern unsigned char _binary___qwen4_moe_w4a8_w2_gaudi2_o_end;
 extern unsigned char _binary___qwen4_moe_topk_sum_bf16_gaudi2_o_start;
 extern unsigned char _binary___qwen4_moe_topk_sum_bf16_gaudi2_o_end;
+extern unsigned char _binary___qwen4_moe_combine_finalize_bf16_gaudi2_o_start;
+extern unsigned char _binary___qwen4_moe_combine_finalize_bf16_gaudi2_o_end;
 extern unsigned char _binary___qwen4_moe_bin_tiles_gaudi2_o_start;
 extern unsigned char _binary___qwen4_moe_bin_tiles_gaudi2_o_end;
 extern unsigned char _binary___qwen4_moe_w4_unpack_w13_bf16_gaudi2_o_start;
@@ -297,6 +299,85 @@ tpc_lib_api::GlueCodeReturn Qwen4MoeTopkSumBf16Gaudi2::GetGcDefinitions(
 
     return CopyElf(out_defs, &_binary___qwen4_moe_topk_sum_bf16_gaudi2_o_start,
                    &_binary___qwen4_moe_topk_sum_bf16_gaudi2_o_end);
+}
+
+tpc_lib_api::GlueCodeReturn Qwen4MoeCombineFinalizeBf16Gaudi2::GetKernelName(
+    char kernelName[tpc_lib_api::MAX_NODE_NAME])
+{
+    strcpy(kernelName, kGuid);
+    return tpc_lib_api::GLUE_SUCCESS;
+}
+
+tpc_lib_api::GlueCodeReturn Qwen4MoeCombineFinalizeBf16Gaudi2::GetGcDefinitions(
+    tpc_lib_api::HabanaKernelParams* in_defs, tpc_lib_api::HabanaKernelInstantiation* out_defs)
+{
+    enum Input { PARTIAL_BF16 = 0, SHARED_BF16, SHARED_GATE_BF16, TOKEN_MASK_U8, NUM_INPUTS };
+    enum Output { OUT_BF16 = 0, NUM_OUTPUTS };
+
+    if (in_defs->inputTensorNr != NUM_INPUTS)
+    {
+        in_defs->inputTensorNr = NUM_INPUTS;
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_COUNT;
+    }
+    if (in_defs->outputTensorNr != NUM_OUTPUTS)
+    {
+        in_defs->outputTensorNr = NUM_OUTPUTS;
+        return tpc_lib_api::GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+    }
+    if (in_defs->nodeParams.nodeParams == nullptr || in_defs->nodeParams.nodeParamsSize < sizeof(Params))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const auto* params = static_cast<const Params*>(in_defs->nodeParams.nodeParams);
+    const int hasShared = params->hasShared ? 1 : 0;
+    const int hasGate = (hasShared && params->hasGate) ? 1 : 0;
+    const int hasMask = params->hasMask ? 1 : 0;
+
+    const uint64_t H = in_defs->inputTensors[PARTIAL_BF16].geometry.maxSizes[0];
+    const uint64_t topK = in_defs->inputTensors[PARTIAL_BF16].geometry.maxSizes[1];
+    const uint64_t M = in_defs->inputTensors[PARTIAL_BF16].geometry.maxSizes[2];
+
+    if (H == 0 || (H % 256) != 0 || topK == 0 || topK > 16 || M == 0)
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const uint64_t inSz[] = {H, topK, M};
+    const uint64_t outSz[] = {H, M};
+    if (!Is(in_defs->inputTensors[PARTIAL_BF16], tpc_lib_api::DATA_BF16, 3, inSz) ||
+        !Is(in_defs->outputTensors[OUT_BF16], tpc_lib_api::DATA_BF16, 2, outSz))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const uint64_t shM = hasShared ? M : in_defs->inputTensors[SHARED_BF16].geometry.maxSizes[1];
+    const uint64_t shSz[] = {H, shM};
+    if (shM == 0 || !Is(in_defs->inputTensors[SHARED_BF16], tpc_lib_api::DATA_BF16, 2, shSz))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const uint64_t sgM = hasGate ? M : in_defs->inputTensors[SHARED_GATE_BF16].geometry.maxSizes[1];
+    const uint64_t sgSz[] = {1, sgM};
+    if (sgM == 0 || !Is(in_defs->inputTensors[SHARED_GATE_BF16], tpc_lib_api::DATA_BF16, 2, sgSz))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const uint64_t tmM = hasMask ? M : in_defs->inputTensors[TOKEN_MASK_U8].geometry.maxSizes[0];
+    const uint64_t tmSz[] = {tmM};
+    if (tmM == 0 || !Is(in_defs->inputTensors[TOKEN_MASK_U8], tpc_lib_api::DATA_U8, 1, tmSz))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    out_defs->indexSpaceRank = 2;
+    out_defs->indexSpaceGeometry[0] = H / 256;
+    out_defs->indexSpaceGeometry[1] = M;
+
+    for (unsigned i = 0; i < NUM_INPUTS; i++)
+        out_defs->inputTensorAccessPattern[i].allRequired = true;
+
+    auto& apOut = out_defs->outputTensorAccessPattern[OUT_BF16];
+    Map(apOut.mapping[0], 0, 256, 0, 255);
+    Map(apOut.mapping[1], 1, 1, 0, 0);
+
+    out_defs->kernel.paramsNr = 3;
+    out_defs->kernel.scalarParams[0] = static_cast<uint32_t>(hasShared);
+    out_defs->kernel.scalarParams[1] = static_cast<uint32_t>(hasGate);
+    out_defs->kernel.scalarParams[2] = static_cast<uint32_t>(hasMask);
+
+    return CopyElf(out_defs, &_binary___qwen4_moe_combine_finalize_bf16_gaudi2_o_start,
+                   &_binary___qwen4_moe_combine_finalize_bf16_gaudi2_o_end);
 }
 
 tpc_lib_api::GlueCodeReturn Qwen4MoeBinTilesGaudi2::GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME])

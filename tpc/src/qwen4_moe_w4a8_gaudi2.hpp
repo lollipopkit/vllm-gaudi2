@@ -53,6 +53,13 @@ struct BinTilesParams
     int32_t tileM;
     int32_t maxTiles;
 };
+
+struct CombineFinalizeParams
+{
+    int32_t hasShared;
+    int32_t hasGate;
+    int32_t hasMask;
+};
 }  // namespace qwen4_w4a8_tpc
 
 #ifndef QWEN4_MOE_W4A8_PARAMS_ONLY
@@ -80,6 +87,16 @@ class Qwen4MoeTopkSumBf16Gaudi2
 {
 public:
     static constexpr const char* kGuid = "qwen4_moe_topk_sum_bf16_gaudi2";
+    tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out_defs);
+};
+
+class Qwen4MoeCombineFinalizeBf16Gaudi2
+{
+public:
+    static constexpr const char* kGuid = "qwen4_moe_combine_finalize_bf16_gaudi2";
+    using Params = qwen4_w4a8_tpc::CombineFinalizeParams;
     tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);
     tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
                                                  tpc_lib_api::HabanaKernelInstantiation* out_defs);

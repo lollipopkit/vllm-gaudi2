@@ -35,6 +35,10 @@ extern unsigned char _binary___qwen4_moe_softmax_topk_gaudi2_o_start;
 extern unsigned char _binary___qwen4_moe_softmax_topk_gaudi2_o_end;
 extern unsigned char _binary___qwen4_moe_softmax_topk_f32_gaudi2_o_start;
 extern unsigned char _binary___qwen4_moe_softmax_topk_f32_gaudi2_o_end;
+extern unsigned char _binary___qwen4_moe_softmax_topk_masked_gaudi2_o_start;
+extern unsigned char _binary___qwen4_moe_softmax_topk_masked_gaudi2_o_end;
+extern unsigned char _binary___qwen4_moe_softmax_topk_masked_f32_gaudi2_o_start;
+extern unsigned char _binary___qwen4_moe_softmax_topk_masked_f32_gaudi2_o_end;
 extern unsigned char _binary___qwen4_qsa_indexer_prep_gaudi2_o_start;
 extern unsigned char _binary___qwen4_qsa_indexer_prep_gaudi2_o_end;
 extern unsigned char _binary___qwen4_qsa_qkv_norm_rope_gaudi2_o_start;
@@ -811,6 +815,73 @@ tpc_lib_api::GlueCodeReturn Qwen4MoeSoftmaxTopkGaudi2::GetGcDefinitions(
                        &_binary___qwen4_moe_softmax_topk_gaudi2_o_end);
     return CopyElf(out_defs, &_binary___qwen4_moe_softmax_topk_f32_gaudi2_o_start,
                    &_binary___qwen4_moe_softmax_topk_f32_gaudi2_o_end);
+}
+
+tpc_lib_api::GlueCodeReturn Qwen4MoeSoftmaxTopkMaskedGaudi2::GetKernelName(
+    char kernelName[tpc_lib_api::MAX_NODE_NAME])
+{
+    strcpy(kernelName, kGuid);
+    return tpc_lib_api::GLUE_SUCCESS;
+}
+
+tpc_lib_api::GlueCodeReturn Qwen4MoeSoftmaxTopkMaskedGaudi2::GetGcDefinitions(
+    tpc_lib_api::HabanaKernelParams* in_defs, tpc_lib_api::HabanaKernelInstantiation* out_defs)
+{
+    enum Input { LOGITS = 0, TOKEN_MASK_U8, NUM_INPUTS };
+    enum Output { TOPK_IDS = 0, TOPK_WEIGHTS, NUM_OUTPUTS };
+
+    if (in_defs->inputTensorNr != NUM_INPUTS)
+    {
+        in_defs->inputTensorNr = NUM_INPUTS;
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_COUNT;
+    }
+    if (in_defs->outputTensorNr != NUM_OUTPUTS)
+    {
+        in_defs->outputTensorNr = NUM_OUTPUTS;
+        return tpc_lib_api::GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+    }
+    if (in_defs->nodeParams.nodeParams == nullptr || in_defs->nodeParams.nodeParamsSize < sizeof(Params))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const auto* params = static_cast<const Params*>(in_defs->nodeParams.nodeParams);
+    const auto logitsDt = in_defs->inputTensors[LOGITS].geometry.dataType;
+    const bool isBf16 = (logitsDt == tpc_lib_api::DATA_BF16);
+    if (!isBf16 && logitsDt != tpc_lib_api::DATA_F32)
+        return tpc_lib_api::GLUE_INCOMPATIBLE_DATA_TYPE;
+
+    const uint64_t E = in_defs->inputTensors[LOGITS].geometry.maxSizes[0];
+    const uint64_t B = in_defs->inputTensors[LOGITS].geometry.maxSizes[1];
+    const int topK = params->topK;
+    if (E == 0 || (E % 64) != 0 || E > static_cast<uint64_t>(kMaxExperts) || B == 0 || topK <= 0 ||
+        topK > kMaxTopK || static_cast<uint64_t>(topK) > E)
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const uint64_t lgSz[] = {E, B};
+    const uint64_t tmSz[] = {B};
+    const uint64_t tkSz[] = {static_cast<uint64_t>(topK), B};
+    if (!Is(in_defs->inputTensors[LOGITS], logitsDt, 2, lgSz) ||
+        !Is(in_defs->inputTensors[TOKEN_MASK_U8], tpc_lib_api::DATA_U8, 1, tmSz) ||
+        !Is(in_defs->outputTensors[TOPK_IDS], tpc_lib_api::DATA_I32, 2, tkSz) ||
+        !Is(in_defs->outputTensors[TOPK_WEIGHTS], tpc_lib_api::DATA_F32, 2, tkSz))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    out_defs->indexSpaceRank = 2;
+    out_defs->indexSpaceGeometry[0] = 1;
+    out_defs->indexSpaceGeometry[1] = B;
+
+    MapRow2D(out_defs->inputTensorAccessPattern[LOGITS], E);
+    out_defs->inputTensorAccessPattern[TOKEN_MASK_U8].allRequired = true;
+    MapRow2D(out_defs->outputTensorAccessPattern[TOPK_IDS], static_cast<uint64_t>(topK));
+    MapRow2D(out_defs->outputTensorAccessPattern[TOPK_WEIGHTS], static_cast<uint64_t>(topK));
+
+    out_defs->kernel.paramsNr = 1;
+    out_defs->kernel.scalarParams[0] = static_cast<uint32_t>(topK);
+
+    if (isBf16)
+        return CopyElf(out_defs, &_binary___qwen4_moe_softmax_topk_masked_gaudi2_o_start,
+                       &_binary___qwen4_moe_softmax_topk_masked_gaudi2_o_end);
+    return CopyElf(out_defs, &_binary___qwen4_moe_softmax_topk_masked_f32_gaudi2_o_start,
+                   &_binary___qwen4_moe_softmax_topk_masked_f32_gaudi2_o_end);
 }
 
 // ============================================================================

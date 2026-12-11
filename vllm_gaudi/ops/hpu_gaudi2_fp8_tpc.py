@@ -30,6 +30,7 @@ logger = init_logger(__name__)
 _LOADED: bool | None = None
 _HAS_GDN_PREP_VERIFY: bool | None = None
 _HAS_QWEN4_MOE_SOFTMAX_TOPK: bool | None = None
+_HAS_QWEN4_MOE_SOFTMAX_TOPK_MASKED: bool | None = None
 _HAS_QWEN4_QSA_INDEXER_PREP: bool | None = None
 _HAS_QWEN4_QSA_QKV_NORM_ROPE: bool | None = None
 _SILU_REGISTERED: bool = False
@@ -242,6 +243,19 @@ def has_qwen4_moe_softmax_topk() -> bool:
         and _gc_kernel_has_guid(b"qwen4_moe_softmax_topk_gaudi2\x00")
     )
     return _HAS_QWEN4_MOE_SOFTMAX_TOPK
+
+
+def has_qwen4_moe_softmax_topk_masked() -> bool:
+    global _HAS_QWEN4_MOE_SOFTMAX_TOPK_MASKED
+    if _HAS_QWEN4_MOE_SOFTMAX_TOPK_MASKED is not None:
+        return _HAS_QWEN4_MOE_SOFTMAX_TOPK_MASKED
+    _HAS_QWEN4_MOE_SOFTMAX_TOPK_MASKED = (
+        os.environ.get("VLLM_HPU_QWEN4_MOE_FUSED_FINALIZE", "1").strip().lower() not in ("0", "false", "no")
+        and ensure_gaudi2_fp8_tpc_loaded()
+        and hasattr(torch.ops.custom_op, "qwen4_moe_softmax_topk_masked")
+        and _gc_kernel_has_guid(b"qwen4_moe_softmax_topk_masked_gaudi2\x00")
+    )
+    return _HAS_QWEN4_MOE_SOFTMAX_TOPK_MASKED
 
 
 def has_qwen4_qsa_indexer_prep() -> bool:

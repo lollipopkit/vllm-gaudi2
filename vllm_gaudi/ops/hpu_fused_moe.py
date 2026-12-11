@@ -758,6 +758,29 @@ def _hpu_apply_moe_dp1(
             router_logits = torch.nn.functional.linear(hidden_states, self._combined_gate_weight)
         else:
             router_logits, _ = self.gate(hidden_states)
+    # Fused MoE combine+finalize fast path: compute raw shared expert + gate scalar and fold
+    # sigmoid(gate)*shared + mask + topk_sum + add into a single Gaudi2 TPC kernel.
+    if (
+        getattr(self, "_hpu_fuse_shared_combine", False)
+        and not shared_experts_overlapping
+        and not self._fse_fuse_gate
+        and not self.moe_config.is_sequence_parallel
+        and self.moe_config.ep_size == 1
+        and self._shared_experts is not None
+        and shared_experts_input is not None
+        and shared_experts_input.shape == hidden_states.shape
+        and hasattr(self._shared_experts, "forward_raw_and_gate")
+        and hidden_states.dtype == torch.bfloat16
+    ):
+        shared_raw, shared_gate = self._shared_experts.forward_raw_and_gate(shared_experts_input)
+        fused_hidden = self.routed_experts.quant_method.apply_monolithic(
+            self.routed_experts,
+            hidden_states,
+            router_logits,
+            shared_raw=shared_raw,
+            shared_gate=shared_gate,
+        )
+        return self._maybe_combine(None, fused_hidden)
     # Core MoERunner._apply_quant_method takes no layer argument — it reads
     # everything it needs off the runner (self.routed_experts / self.router).
     # Call it exactly as upstream _forward_impl does. Only pass

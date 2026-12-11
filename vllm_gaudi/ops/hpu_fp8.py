@@ -446,10 +446,16 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
                     and getattr(layer, "expert_map", None) is None):
                 layer._use_tpc_swiglu_moe = pack_tpc_swiglu_fp8_moe_weights(layer)
 
-        from vllm_gaudi.ops.hpu_gaudi2_fp8_tpc import has_qwen4_moe_softmax_topk
+        from vllm_gaudi.ops.hpu_gaudi2_fp8_tpc import (
+            has_qwen4_moe_softmax_topk,
+            has_qwen4_moe_softmax_topk_masked,
+        )
         layer._use_tpc_softmax_topk = (
             os.environ.get("VLLM_HPU_QWEN4_TPC_SOFTMAX_TOPK", "1").strip().lower() not in ("0", "false", "no")
             and has_qwen4_moe_softmax_topk()
+        )
+        layer._use_tpc_softmax_topk_masked = (
+            layer._use_tpc_softmax_topk and has_qwen4_moe_softmax_topk_masked()
         )
 
     def apply_monolithic(
@@ -463,7 +469,19 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
         input_shape = x.shape
         x = x.view(-1, x.shape[-1])
         use_tpc_swiglu = getattr(layer, "_use_tpc_swiglu_moe", False) and tpc_swiglu_fp8_moe is not None
+        shared_raw = kwargs.get("shared_raw")
+        shared_gate = kwargs.get("shared_gate")
+        if shared_raw is not None and shared_raw.ndim != 2:
+            shared_raw = shared_raw.view(-1, shared_raw.shape[-1])
+        if shared_gate is not None and shared_gate.ndim != 2:
+            shared_gate = shared_gate.view(-1, shared_gate.shape[-1])
+        token_mask = kwargs.get("token_mask")
+        if (token_mask is None and use_tpc_swiglu and layer.moe_config.dp_size == 1 and not is_sequence_parallel):
+            mask_slot = getattr(layer, "_hpu_token_mask_slot", None)
+            if mask_slot is not None and mask_slot[0] is not None and mask_slot[0].numel() == x.shape[0]:
+                token_mask = mask_slot[0]
         tpc_routed = False
+        mask_applied_to_ids = False
         if not is_plain_softmax_topk(layer):
             topk_weights, topk_ids = select_experts_from_routed(layer, x, router_logits)
         elif (getattr(layer, "_use_tpc_softmax_topk", False)
@@ -473,9 +491,27 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
               and layer.top_k == 8
               and router_logits.dtype in (torch.bfloat16, torch.float32)
               and router_logits.device.type == "hpu"):
-            topk_ids, topk_weights = torch.ops.custom_op.qwen4_moe_softmax_topk(
-                router_logits.contiguous(), layer.top_k
-            )
+            if (use_tpc_swiglu
+                    and getattr(layer, "_use_tpc_softmax_topk_masked", False)
+                    and (getattr(layer, "_use_tpc_w4a8_moe", False) or getattr(layer, "_use_tpc_moe_grouped", False))
+                    and token_mask is not None
+                    and router_logits.shape[0] >= 2
+                    and router_logits.shape[0] == x.shape[0]
+                    and token_mask.numel() >= router_logits.shape[0]
+                    and layer.moe_config.dp_size == 1
+                    and layer.moe_config.ep_size == 1
+                    and not is_sequence_parallel
+                    and getattr(layer, "expert_map", None) is None):
+                mask_u8 = token_mask.reshape(-1)[:router_logits.shape[0]].to(torch.uint8).contiguous()
+                topk_ids, topk_weights = torch.ops.custom_op.qwen4_moe_softmax_topk_masked(
+                    router_logits.contiguous(), mask_u8, layer.top_k
+                )
+                token_mask = mask_u8
+                mask_applied_to_ids = True
+            else:
+                topk_ids, topk_weights = torch.ops.custom_op.qwen4_moe_softmax_topk(
+                    router_logits.contiguous(), layer.top_k
+                )
             tpc_routed = True
         else:
             import torch.nn.functional as F
@@ -543,11 +579,6 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
 
         activation = _normalize_moe_activation(layer.activation)
         if use_tpc_swiglu:
-            token_mask = kwargs.get("token_mask")
-            if (token_mask is None and layer.moe_config.dp_size == 1 and not is_sequence_parallel):
-                mask_slot = getattr(layer, "_hpu_token_mask_slot", None)
-                if mask_slot is not None and mask_slot[0] is not None and mask_slot[0].numel() == x.shape[0]:
-                    token_mask = mask_slot[0]
             output = tpc_swiglu_fp8_moe(
                 layer,
                 x,
@@ -556,8 +587,17 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
                 prequant_f8=prequant_f8,
                 prequant_scale=prequant_scale,
                 token_mask=token_mask,
+                shared_raw=shared_raw,
+                shared_gate=shared_gate,
+                mask_applied_to_ids=mask_applied_to_ids,
             )
             return output.view(*(output.size(0), *input_shape[1:]))
+        # Safety fallback: if shared_raw was deferred for fused combine but the TPC path was not taken.
+        def _maybe_add_deferred_shared(out_t: torch.Tensor) -> torch.Tensor:
+            if shared_raw is None:
+                return out_t
+            sh = torch.sigmoid(shared_gate) * shared_raw if shared_gate is not None else shared_raw
+            return out_t + sh.view_as(out_t)
         # Use the custom gathered-expert combine only when it wins: the number of
         # distinct routed experts g = min(local_experts, tokens*K) must stay below
         # a fraction of this rank's local_experts. Beyond that (large batch / long
@@ -600,6 +640,7 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
                 permuted_weights=True,
                 activation=activation,
             )
+        output = _maybe_add_deferred_shared(output)
         return output.view(*(output.size(0), *input_shape[1:]))
 
 

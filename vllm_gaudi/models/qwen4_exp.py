@@ -4062,7 +4062,7 @@ class _HPUOnlineFp8LinearMethod(QuantizeMethodBase):
 class _HPUFp8SharedExpertMixin:
     """Routes SwiGLU activation through fused ``gaudi2_silu_mul_f8`` into FP8 ``down_proj``."""
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward_raw_and_gate(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         slot = getattr(self, "_hpu_prequant_slot", None)
         if slot is not None and slot[0] is not None and slot[1] is not None and slot[0].shape == x.shape:
             gu_in: torch.Tensor | QuantizedActivation = QuantizedActivation(
@@ -4078,10 +4078,16 @@ class _HPUFp8SharedExpertMixin:
         act = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         out, _ = self.down_proj(act)
         expert_gate = getattr(self, "expert_gate", None)
+        gate_out: torch.Tensor | None = None
         if expert_gate is not None:
             gate_out = expert_gate(x)
             if isinstance(gate_out, tuple):
                 gate_out = gate_out[0]
+        return out, gate_out
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out, gate_out = self.forward_raw_and_gate(x)
+        if gate_out is not None:
             out = torch.nn.functional.sigmoid(gate_out) * out
         return out
 
@@ -4699,6 +4705,21 @@ class HpuQwen4ExpModel(nn.Module):
                 mask_slot: list[torch.Tensor | None] = [None]
                 routed_obj._hpu_token_mask_slot = mask_slot
                 layer._mlp_token_mask_slot = mask_slot
+                shared_obj = getattr(mlp_obj, "shared_expert", None)
+                moe_cfg = getattr(routed_obj, "moe_config", None)
+                if (
+                    experts_obj is not None
+                    and experts_obj is not routed_obj
+                    and getattr(routed_obj, "_use_tpc_moe_combine_finalize", False)
+                    and shared_obj is not None
+                    and isinstance(shared_obj, _HPUFp8SharedExpertMixin)
+                    and get_tensor_model_parallel_world_size() == 1
+                    and getattr(moe_cfg, "dp_size", 1) == 1
+                    and getattr(moe_cfg, "ep_size", 1) == 1
+                    and not getattr(moe_cfg, "is_sequence_parallel", False)
+                    and getattr(routed_obj, "expert_map", None) is None
+                ):
+                    experts_obj._hpu_fuse_shared_combine = True
             if mlp_emit:
                 hc_f8_mlp += 1
 
