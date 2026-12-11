@@ -317,16 +317,20 @@ def pack_tpc_swiglu_fp8_moe_weights(layer) -> bool:
     layer.w13_weight.data = layer.w13_weight.data.new_empty((0,))
     layer.w13_weight_scale_inv.data = layer.w13_weight_scale_inv.data.new_empty((0,))
     # Pack w2 [E, H, I] -> [E, n_w2_blks, I_compact, 256] matching compact [even0..63, odd0..63] act_f8.
+    # Split into <=5D permutes for Gaudi2 Synapse compatibility.
     w2_p = (
-        layer.w2_weight.data.view(e, n_w2_blks, 2, 64, 2, n_w13_blks, 64, 2)
-        .permute(0, 1, 5, 7, 6, 3, 2, 4)
+        layer.w2_weight.data.view(e * n_w2_blks, 256, n_w13_blks, 64, 2)
+        .permute(0, 2, 4, 3, 1)
+        .contiguous()
+        .view(e * n_w2_blks * inter, 2, 64, 2)
+        .permute(0, 2, 1, 3)
         .contiguous()
         .view(e, n_w2_blks, inter, 256)
     )
     s2_p = (
         layer.w2_weight_scale_inv.data.float()
-        .view(e, n_w2_blks, 2, 64, 2)
-        .permute(0, 1, 2, 4, 3)
+        .view(e * n_w2_blks * 2, 64, 2)
+        .permute(0, 2, 1)
         .contiguous()
         .view(e, h)
     )
@@ -464,8 +468,14 @@ def pack_tpc_w4a8_moe_weights(layer) -> bool:
     )
     has_topk_sum = has_tpc_moe_topk_sum()
     layer._tpc_moe_meta = (e, inter, h)
-    layer._tpc_w4a8_lut = _W4A8_FP4_E2M1_LUT if mode == "fp4_g128" else _W4A8_INT4_LUT
+    w_lut = _W4A8_FP4_E2M1_LUT if mode == "fp4_g128" else _W4A8_INT4_LUT
+    layer._tpc_w4a8_lut = w_lut
+    layer._tpc_w13_lut = w_lut
+    layer._tpc_w2_lut = w_lut
+    layer._tpc_w2_is_fp8 = False
+    layer._use_tpc_moe_w2_f8 = False
     layer._tpc_w4a8_mode = mode
+    layer._tpc_w2_mode = mode
     layer._use_tpc_swiglu_moe = True
     layer._use_tpc_w4a8_moe = True
     layer._use_tpc_moe_grouped = has_tpc_moe_grouped()
@@ -491,6 +501,138 @@ def pack_tpc_w4a8_moe_weights(layer) -> bool:
 
 
 _VALID_PREPACKED_W4A8_MODES = ("int4_pc", "int4_g128", "fp4_g128")
+_VALID_PREPACKED_W2_MODES = ("int4_pc", "int4_g128", "fp4_g128", "fp8")
+
+
+def _canonical_prequant_layer_key(module_path: str, *, is_mtp: bool = False) -> str:
+    """Normalize a runtime MoE module path to its checkpoint layer prefix."""
+    p = module_path.strip(".")
+    for suffix in (".mlp.experts.routed_experts", ".mlp.experts", ".routed_experts", ".experts"):
+        if p.endswith(suffix):
+            p = p[:-len(suffix)]
+            break
+    for lm_pref in (
+        "model.language_model.model.layers.",
+        "language_model.model.layers.",
+        "language_model.layers.",
+    ):
+        if p.startswith(lm_pref):
+            return "model.language_model.layers." + p[len(lm_pref):]
+    for mtp_pref in ("model.mtp.layers.", "mtp.mtp.layers."):
+        if p.startswith(mtp_pref):
+            return "mtp.layers." + p[len(mtp_pref):]
+    if p.startswith("model.language_model.layers.") or p.startswith("mtp.layers."):
+        return p
+    if p.startswith("model.layers."):
+        rest = p[len("model.layers."):]
+        return f"mtp.layers.{rest}" if is_mtp else f"model.language_model.layers.{rest}"
+    if p.startswith("layers."):
+        rest = p[len("layers."):]
+        return f"mtp.layers.{rest}" if is_mtp else f"model.language_model.layers.{rest}"
+    return p
+
+
+def _parse_layer_moe_entry(
+    entry: object,
+    default_w13: str,
+    default_w2: str,
+    ctx: str,
+) -> tuple[str, str]:
+    if isinstance(entry, dict):
+        w13_mode = str(entry.get("w13", default_w13))
+        w2_mode = str(entry.get("w2", entry.get("w13", default_w2)))
+    elif isinstance(entry, str):
+        w13_mode = entry
+        w2_mode = entry
+    else:
+        raise ValueError(
+            f"Invalid gaudi2_prequant.moe_layer_modes entry for {ctx!r}: "
+            f"expected dict or str, got {type(entry).__name__}"
+        )
+    if w13_mode not in _VALID_PREPACKED_W4A8_MODES:
+        raise ValueError(
+            f"Unsupported pre-packed W4A8 w13 mode {w13_mode!r} for {ctx}; "
+            f"expected one of {_VALID_PREPACKED_W4A8_MODES}"
+        )
+    if w2_mode not in _VALID_PREPACKED_W2_MODES:
+        raise ValueError(
+            f"Unsupported pre-packed MoE w2 mode {w2_mode!r} for {ctx}; "
+            f"expected one of {_VALID_PREPACKED_W2_MODES}"
+        )
+    return w13_mode, w2_mode
+
+
+def resolve_prequant_moe_modes(
+    prequant_meta: dict | None,
+    module_path: str = "",
+    *,
+    is_mtp: bool = False,
+) -> tuple[str, str]:
+    """Resolve validated `(w13_mode, w2_mode)` for a pre-packed Qwen4 MoE layer."""
+    if not isinstance(prequant_meta, dict):
+        return ("int4_pc", "int4_pc")
+    default_w13 = str(prequant_meta.get("moe_w4a8_mode", "int4_pc"))
+    default_w2 = str(prequant_meta.get("moe_w2_mode", default_w13))
+    w13_mode, w2_mode = _parse_layer_moe_entry(
+        {"w13": default_w13, "w2": default_w2}, default_w13, default_w2, "<default>"
+    )
+    layer_modes = prequant_meta.get("moe_layer_modes")
+    if isinstance(layer_modes, dict) and module_path:
+        canon = _canonical_prequant_layer_key(module_path, is_mtp=is_mtp)
+        if canon in layer_modes:
+            return _parse_layer_moe_entry(layer_modes[canon], default_w13, default_w2, canon)
+        if module_path in layer_modes:
+            return _parse_layer_moe_entry(layer_modes[module_path], default_w13, default_w2, module_path)
+    return w13_mode, w2_mode
+
+
+def validate_prequant_moe_meta(prequant_meta: dict) -> tuple[str, str, bool]:
+    """Validate all default and per-layer MoE modes in `gaudi2_prequant` metadata.
+
+    Returns `(default_w13_mode, default_w2_mode, uses_fp8_w2)`.
+    """
+    default_w13, default_w2 = resolve_prequant_moe_modes(prequant_meta)
+    uses_fp8_w2 = (default_w2 == "fp8")
+    layer_modes = prequant_meta.get("moe_layer_modes")
+    if layer_modes is not None:
+        if not isinstance(layer_modes, dict):
+            raise ValueError(f"Invalid gaudi2_prequant.moe_layer_modes: expected dict, got {type(layer_modes).__name__}")
+        for lkey, entry in layer_modes.items():
+            _, lw2 = _parse_layer_moe_entry(entry, default_w13, default_w2, str(lkey))
+            if lw2 == "fp8":
+                uses_fp8_w2 = True
+    return default_w13, default_w2, uses_fp8_w2
+
+
+def _unpack_tpc_fp8_w2_bf16(
+    w2_packed: torch.Tensor,
+    s2_packed: torch.Tensor,
+    num_experts: int,
+    inter: int,
+    hidden: int,
+    expert_chunk: int = 64,
+) -> torch.Tensor:
+    """Unpack Gaudi2 TPC FP8 w2 `[E, H/256, I, 256]` + `[E, H]` to MME layout `[E, I, H]` bf16.
+
+    Uses strictly <=4D permutes (Gaudi2 Synapse compatible) and chunked FP32 scaling to match
+    decode/W4 unpacker precision without exceeding transient HBM bounds.
+    """
+    n_w2_blks = hidden // 256
+    n_w13_blks = inter // 128
+    out_chunks: list[torch.Tensor] = []
+    for e0 in range(0, num_experts, expert_chunk):
+        e1 = min(e0 + expert_chunk, num_experts)
+        ec = e1 - e0
+        # Undo i_eo/i64 interleave: [ec*n_w2_blks*n_w13_blks, 2(i_eo), 64(i64), 256] -> (..., 64, 2, 256)
+        w = w2_packed[e0:e1].view(ec * n_w2_blks * n_w13_blks, 2, 64, 256).permute(0, 2, 1, 3)
+        # Undo h64/h_half/h_eo interleave: [ec*n_w2_blks*inter, 64(h64), 2(h_half), 2(h_eo)] -> (..., h_half, h64, h_eo)
+        w = w.reshape(ec * n_w2_blks * inter, 64, 2, 2).permute(0, 2, 1, 3)
+        # Transpose [ec, n_w2_blks, inter, 256] -> [ec, inter, hidden]
+        w_eih = w.reshape(ec, n_w2_blks, inter, 256).permute(0, 2, 1, 3).reshape(ec, inter, hidden)
+        # Undo s2_packed: [ec*n_w2_blks*2(h_half), 2(h_eo), 64(h64)] -> (..., h64, h_eo) -> [ec, 1, hidden]
+        s_eh = s2_packed[e0:e1].view(ec * n_w2_blks * 2, 2, 64).permute(0, 2, 1).reshape(ec, 1, hidden)
+        out_chunks.append((w_eih.float() * s_eh).to(torch.bfloat16))
+    return out_chunks[0] if len(out_chunks) == 1 else torch.cat(out_chunks, dim=0)
 
 
 def _validate_tpc_w4a8_dims(e: int, inter: int, h: int, context: str = "pre-packed W4A8 MoE") -> None:
@@ -504,6 +646,7 @@ def _validate_tpc_w4a8_dims(e: int, inter: int, h: int, context: str = "pre-pack
 def finalize_prepacked_tpc_w4a8_moe(layer, *, allow_dummy: bool = False) -> bool:
     """Activate Gaudi2 TPC W4A8 MoE directly from pre-packed checkpoint buffers (zero online quant)."""
     from vllm_gaudi.models.inkling2.hpu.tpc_ops import (
+        has_tpc_moe,
         has_tpc_moe_grouped,
         has_tpc_moe_topk_sum,
         has_tpc_w4_mme_prefill,
@@ -514,14 +657,25 @@ def finalize_prepacked_tpc_w4a8_moe(layer, *, allow_dummy: bool = False) -> bool
     mode = getattr(layer, "_prepacked_w4a8_mode", None)
     if not mode:
         return False
+    w2_mode = getattr(layer, "_prepacked_w2_mode", None) or mode
     if mode not in _VALID_PREPACKED_W4A8_MODES:
         raise ValueError(
             f"Unsupported pre-packed W4A8 MoE mode {mode!r}; expected one of {_VALID_PREPACKED_W4A8_MODES}"
+        )
+    if w2_mode not in _VALID_PREPACKED_W2_MODES:
+        raise ValueError(
+            f"Unsupported pre-packed MoE w2 mode {w2_mode!r}; expected one of {_VALID_PREPACKED_W2_MODES}"
         )
     if not has_tpc_w4a8_moe():
         raise RuntimeError(
             "Pre-packed qwen4_gaudi2_w4a8_v1 checkpoint requires Gaudi2 TPC W4A8 MoE kernels "
             "(GC_KERNEL_PATH pointing to libgaudi2_tpc_proxy.so on Gaudi2)"
+        )
+    w2_is_fp8 = (w2_mode == "fp8")
+    if w2_is_fp8 and not has_tpc_moe_grouped():
+        raise RuntimeError(
+            "Pre-packed FP8 down_proj (w2_mode='fp8') requires Gaudi2 TPC grouped FP8 MoE kernels "
+            "(inkling2_moe_w2_grouped_f8)"
         )
 
     w13_packed = getattr(layer, "_tpc_w13_packed", None)
@@ -544,12 +698,16 @@ def finalize_prepacked_tpc_w4a8_moe(layer, *, allow_dummy: bool = False) -> bool
         n_w13_blks = inter // 128
         n_w2_blks = h // 256
         n_w13_groups = 1 if mode == "int4_pc" else (h // 128)
-        n_w2_groups = 1 if mode == "int4_pc" else (inter // 128)
         dev = layer.w13_weight.device if hasattr(layer, "w13_weight") else torch.device("hpu")
         w13_packed = torch.zeros((e, n_w13_blks, h // 2, 256), dtype=torch.uint8, device=dev)
         s13_packed = torch.ones((e, n_w13_groups, 2 * inter), dtype=torch.float32, device=dev)
-        w2_packed = torch.zeros((e, n_w2_blks, inter // 2, 256), dtype=torch.uint8, device=dev)
-        s2_packed = torch.ones((e, n_w2_groups, h), dtype=torch.float32, device=dev)
+        if w2_is_fp8:
+            w2_packed = torch.zeros((e, n_w2_blks, inter, 256), dtype=torch.float8_e4m3fn, device=dev)
+            s2_packed = torch.ones((e, h), dtype=torch.float32, device=dev)
+        else:
+            n_w2_groups = 1 if w2_mode == "int4_pc" else (inter // 128)
+            w2_packed = torch.zeros((e, n_w2_blks, inter // 2, 256), dtype=torch.uint8, device=dev)
+            s2_packed = torch.ones((e, n_w2_groups, h), dtype=torch.float32, device=dev)
         layer.register_buffer("_tpc_w13_packed", w13_packed, persistent=False)
         layer.register_buffer("_tpc_s13_packed", s13_packed, persistent=False)
         layer.register_buffer("_tpc_w2_packed", w2_packed, persistent=False)
@@ -577,17 +735,24 @@ def finalize_prepacked_tpc_w4a8_moe(layer, *, allow_dummy: bool = False) -> bool
         )
 
     n_w13_groups = 1 if mode == "int4_pc" else (h // 128)
-    n_w2_groups = 1 if mode == "int4_pc" else (inter // 128)
-    expected_specs = (
-        ("_tpc_s13_packed", s13_packed, (e, n_w13_groups, 2 * inter), torch.float32),
-        ("_tpc_w2_packed", w2_packed, (e, h // 256, inter // 2, 256), torch.uint8),
-        ("_tpc_s2_packed", s2_packed, (e, n_w2_groups, h), torch.float32),
-    )
+    if w2_is_fp8:
+        expected_specs = (
+            ("_tpc_s13_packed", s13_packed, (e, n_w13_groups, 2 * inter), torch.float32),
+            ("_tpc_w2_packed", w2_packed, (e, h // 256, inter, 256), torch.float8_e4m3fn),
+            ("_tpc_s2_packed", s2_packed, (e, h), torch.float32),
+        )
+    else:
+        n_w2_groups = 1 if w2_mode == "int4_pc" else (inter // 128)
+        expected_specs = (
+            ("_tpc_s13_packed", s13_packed, (e, n_w13_groups, 2 * inter), torch.float32),
+            ("_tpc_w2_packed", w2_packed, (e, h // 256, inter // 2, 256), torch.uint8),
+            ("_tpc_s2_packed", s2_packed, (e, n_w2_groups, h), torch.float32),
+        )
     for bname, buf, exp_shape, exp_dtype in expected_specs:
         if tuple(buf.shape) != exp_shape or buf.dtype != exp_dtype:
             raise ValueError(
                 f"Invalid {bname}: got shape={tuple(buf.shape)} dtype={buf.dtype}, "
-                f"expected shape={exp_shape} dtype={exp_dtype} for mode={mode!r}"
+                f"expected shape={exp_shape} dtype={exp_dtype} for w13={mode!r}/w2={w2_mode!r}"
             )
 
     device = w13_packed.device
@@ -597,9 +762,16 @@ def finalize_prepacked_tpc_w4a8_moe(layer, *, allow_dummy: bool = False) -> bool
         persistent=False,
     )
     has_topk_sum = has_tpc_moe_topk_sum()
+    w13_lut = _W4A8_FP4_E2M1_LUT if mode == "fp4_g128" else _W4A8_INT4_LUT
+    w2_lut = _W4A8_FP4_E2M1_LUT if w2_mode == "fp4_g128" else _W4A8_INT4_LUT
     layer._tpc_moe_meta = (e, inter, h)
-    layer._tpc_w4a8_lut = _W4A8_FP4_E2M1_LUT if mode == "fp4_g128" else _W4A8_INT4_LUT
+    layer._tpc_w4a8_lut = w13_lut
+    layer._tpc_w13_lut = w13_lut
+    layer._tpc_w2_lut = w2_lut
+    layer._tpc_w2_is_fp8 = w2_is_fp8
+    layer._use_tpc_moe_w2_f8 = w2_is_fp8 and has_tpc_moe()
     layer._tpc_w4a8_mode = mode
+    layer._tpc_w2_mode = w2_mode
     layer._use_tpc_swiglu_moe = True
     layer._use_tpc_w4a8_moe = True
     layer._use_tpc_moe_grouped = has_tpc_moe_grouped()
@@ -616,8 +788,9 @@ def finalize_prepacked_tpc_w4a8_moe(layer, *, allow_dummy: bool = False) -> bool
     if not _W4A8_LOGGED:
         _W4A8_LOGGED = True
         logger.info(
-            "Enabled Gaudi2 TPC W4A8 MoE from pre-packed checkpoint (%s, E=%d, H=%d, I=%d, mme_prefill=%s)",
+            "Enabled Gaudi2 TPC W4A8 MoE from pre-packed checkpoint (w13=%s, w2=%s, E=%d, H=%d, I=%d, mme_prefill=%s)",
             mode,
+            w2_mode,
             e,
             h,
             inter,
@@ -661,7 +834,9 @@ def _tpc_w4_mme_prefill_moe(
     num_experts, inter, hidden = layer._tpc_moe_meta
     tokens = x.shape[0]
     topk = topk_ids.shape[-1]
-    lut0, lut1, lut2, lut3 = layer._tpc_w4a8_lut
+    w13_lut0, w13_lut1, w13_lut2, w13_lut3 = getattr(layer, "_tpc_w13_lut", layer._tpc_w4a8_lut)
+    w2_lut0, w2_lut1, w2_lut2, w2_lut3 = getattr(layer, "_tpc_w2_lut", layer._tpc_w4a8_lut)
+    w2_is_fp8 = getattr(layer, "_tpc_w2_is_fp8", False)
 
     tile_m = 128 if tokens <= 1024 else 256
     max_tiles = (tokens * topk + tile_m - 1) // tile_m + num_experts
@@ -675,7 +850,7 @@ def _tpc_w4_mme_prefill_moe(
 
     # Unpack W4 w13 directly to native non-transposed MME layout [E, H, 2*I] (1.0 GiB transient).
     w13_bf16 = torch.ops.custom_op.qwen4_moe_w4_unpack_w13_bf16(
-        layer._tpc_w13_packed, layer._tpc_s13_packed, lut0, lut1, lut2, lut3
+        layer._tpc_w13_packed, layer._tpc_s13_packed, w13_lut0, w13_lut1, w13_lut2, w13_lut3
     ).view(num_experts, hidden, 2 * inter)
 
     act_slices: list[torch.Tensor] = []
@@ -697,10 +872,15 @@ def _tpc_w4_mme_prefill_moe(
     # Release w13_bf16 before unpacking w2_bf16 so the two unpacked weight tensors never overlap in HBM.
     del w13_bf16
 
-    # Unpack W4 w2 directly to native non-transposed MME layout [E, I, H] (0.5 GiB transient).
-    w2_bf16 = torch.ops.custom_op.qwen4_moe_w4_unpack_w2_bf16(
-        layer._tpc_w2_packed, layer._tpc_s2_packed, lut0, lut1, lut2, lut3
-    )
+    # Unpack w2 (FP8 or W4) directly to native non-transposed MME layout [E, I, H] (0.5 GiB transient).
+    if w2_is_fp8:
+        w2_bf16 = _unpack_tpc_fp8_w2_bf16(
+            layer._tpc_w2_packed, layer._tpc_s2_packed, num_experts, inter, hidden
+        )
+    else:
+        w2_bf16 = torch.ops.custom_op.qwen4_moe_w4_unpack_w2_bf16(
+            layer._tpc_w2_packed, layer._tpc_s2_packed, w2_lut0, w2_lut1, w2_lut2, w2_lut3
+        )
 
     y_slices: list[torch.Tensor] = []
     for slice_idx, t0 in enumerate(range(0, max_tiles, tile_chunk)):
@@ -762,8 +942,14 @@ def _tpc_swiglu_fp8_moe_chunk(
     x_sc_1d = x_sc.reshape(-1).float().contiguous()
 
     if use_w4a8:
-        lut0, lut1, lut2, lut3 = layer._tpc_w4a8_lut
-        if m == 1 and getattr(layer, "_use_tpc_w4a8_direct_b1", False):
+        w13_lut0, w13_lut1, w13_lut2, w13_lut3 = getattr(layer, "_tpc_w13_lut", layer._tpc_w4a8_lut)
+        w2_is_fp8 = getattr(layer, "_tpc_w2_is_fp8", False)
+        use_direct_b1 = (
+            m == 1
+            and getattr(layer, "_use_tpc_w4a8_direct_b1", False)
+            and (not w2_is_fp8 or getattr(layer, "_use_tpc_moe_w2_f8", False))
+        )
+        if use_direct_b1:
             group_meta = local_ids
             group_count = getattr(layer, "_tpc_dummy_group_count", None)
             if group_count is None or group_count.device != local_ids.device:
@@ -784,23 +970,45 @@ def _tpc_swiglu_fp8_moe_chunk(
             group_meta,
             group_count,
             fp8_max,
-            lut0,
-            lut1,
-            lut2,
-            lut3,
+            w13_lut0,
+            w13_lut1,
+            w13_lut2,
+            w13_lut3,
         )
-        partial = torch.ops.custom_op.qwen4_moe_w4a8_w2(
-            act_f8.view(m, topk, inter).view(torch.int32),
-            act_sc.view(m, topk, n_groups),
-            layer._tpc_w2_packed,
-            layer._tpc_s2_packed,
-            group_meta,
-            group_count,
-            lut0,
-            lut1,
-            lut2,
-            lut3,
-        )
+        act_i32 = act_f8.view(m, topk, inter).view(torch.int32)
+        act_sc_3d = act_sc.view(m, topk, n_groups)
+        if w2_is_fp8:
+            if use_direct_b1:
+                partial = torch.ops.custom_op.inkling2_moe_w2_f8(
+                    act_i32,
+                    act_sc_3d,
+                    layer._tpc_w2_packed,
+                    layer._tpc_s2_packed,
+                    local_ids,
+                )
+            else:
+                partial = torch.ops.custom_op.inkling2_moe_w2_grouped_f8(
+                    act_i32,
+                    act_sc_3d,
+                    layer._tpc_w2_packed,
+                    layer._tpc_s2_packed,
+                    group_meta,
+                    group_count,
+                )
+        else:
+            w2_lut0, w2_lut1, w2_lut2, w2_lut3 = getattr(layer, "_tpc_w2_lut", layer._tpc_w4a8_lut)
+            partial = torch.ops.custom_op.qwen4_moe_w4a8_w2(
+                act_i32,
+                act_sc_3d,
+                layer._tpc_w2_packed,
+                layer._tpc_s2_packed,
+                group_meta,
+                group_count,
+                w2_lut0,
+                w2_lut1,
+                w2_lut2,
+                w2_lut3,
+            )
     elif use_grouped_f8:
         group_meta, group_count = torch.ops.custom_op.inkling2_moe_group_experts(
             local_ids, num_experts, n_groups, hidden // 256

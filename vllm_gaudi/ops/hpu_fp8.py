@@ -61,7 +61,9 @@ from vllm_gaudi.ops.hpu_moe_combine import (
     gather_silu_fp8_moe,
     pack_tpc_swiglu_fp8_moe_weights,
     pack_tpc_w4a8_moe_weights,
+    resolve_prequant_moe_modes,
     tpc_swiglu_fp8_moe,
+    validate_prequant_moe_meta,
 )
 
 if _HPU_MOE_GATHER_VERIFY:
@@ -301,6 +303,8 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
         # scales; both would crash or silently mis-scale in gather_silu_fp8_moe.
         self._moe_gather_ok = self.block_quant and envs.VLLM_HPU_FORCE_CHANNEL_FP8
         self._prepacked_w4a8_mode: Optional[str] = None
+        self._prepacked_w2_mode: Optional[str] = None
+        self._prequant_meta: Optional[dict] = None
         self._is_dummy_load: bool = False
         try:
             vcfg = get_current_vllm_config()
@@ -311,7 +315,10 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
             hf_cfg = getattr(getattr(vcfg, "model_config", None), "hf_config", None)
             prequant = getattr(hf_cfg, "gaudi2_prequant", None)
             if isinstance(prequant, dict) and prequant.get("format") == "qwen4_gaudi2_w4a8_v1":
-                from vllm_gaudi.models.inkling2.hpu.tpc_ops import has_tpc_w4a8_moe
+                from vllm_gaudi.models.inkling2.hpu.tpc_ops import (
+                    has_tpc_moe_grouped,
+                    has_tpc_w4a8_moe,
+                )
                 pcfg = getattr(vcfg, "parallel_config", None)
                 tp_size = int(getattr(pcfg, "tensor_parallel_size", 1) or 1)
                 dp_size = int(getattr(pcfg, "data_parallel_size", 1) or 1)
@@ -326,10 +333,15 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
                         "Pre-packed qwen4_gaudi2_w4a8_v1 checkpoint requires VLLM_HPU_TPC_MOE=1 "
                         "and Gaudi2 TPC W4A8 kernels (GC_KERNEL_PATH=libgaudi2_tpc_proxy.so)"
                     )
-                mode = str(prequant.get("moe_w4a8_mode", "int4_pc"))
-                if mode not in ("int4_pc", "int4_g128", "fp4_g128"):
-                    raise ValueError(f"Invalid gaudi2_prequant.moe_w4a8_mode: {mode!r}")
+                mode, w2_mode, uses_fp8_w2 = validate_prequant_moe_meta(prequant)
+                if uses_fp8_w2 and not has_tpc_moe_grouped():
+                    raise RuntimeError(
+                        "Pre-packed qwen4_gaudi2_w4a8_v1 checkpoint with FP8 down_proj requires "
+                        "Gaudi2 TPC grouped FP8 MoE kernels (inkling2_moe_w2_grouped_f8)"
+                    )
                 self._prepacked_w4a8_mode = mode
+                self._prepacked_w2_mode = w2_mode
+                self._prequant_meta = prequant
 
     @property
     def is_monolithic(self) -> bool:
@@ -351,7 +363,14 @@ class HPUFp8MoEMethod(Fp8MoEMethod):
                 layer.register_parameter(pname, p)
             for opt_attr in ("w13_input_scale", "w2_input_scale", "w13_weight_scale", "w2_weight_scale"):
                 layer.register_parameter(opt_attr, None)
-            layer._prepacked_w4a8_mode = self._prepacked_w4a8_mode
+            layer_prefix = str(getattr(layer, "prefix", "") or getattr(layer, "layer_name", "") or "")
+            if self._prequant_meta is not None and layer_prefix:
+                l_w13_mode, l_w2_mode = resolve_prequant_moe_modes(self._prequant_meta, layer_prefix)
+            else:
+                l_w13_mode = self._prepacked_w4a8_mode
+                l_w2_mode = self._prepacked_w2_mode or self._prepacked_w4a8_mode
+            layer._prepacked_w4a8_mode = l_w13_mode
+            layer._prepacked_w2_mode = l_w2_mode
             layer._prepacked_w4a8_shape = (int(num_experts), int(inter_size), int(hidden_size))
             return
         if hpu_ops.is_hpu_gaudi2:

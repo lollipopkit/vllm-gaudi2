@@ -4102,11 +4102,14 @@ def _load_qwen4_prequant_weights(
     items: list[tuple[str, torch.Tensor]],
     loaded: set[str],
     prequant_meta: dict[str, Any] | None = None,
+    *,
+    is_mtp: bool = False,
 ) -> list[tuple[str, torch.Tensor]]:
     """Intercept pre-packed Gaudi2 W4A8 MoE and per-channel FP8 linear/lm_head tensors.
 
     Returns the remaining standard `(name, weight)` entries for ``AutoWeightsLoader``.
     """
+    from vllm_gaudi.ops.hpu_moe_combine import resolve_prequant_moe_modes
     from vllm_gaudi.ops.hpu_weights import HPUFp8LMHeadMethod
 
     try:
@@ -4124,7 +4127,6 @@ def _load_qwen4_prequant_weights(
         ".tpc_w2_packed": "_tpc_w2_packed",
         ".tpc_s2_packed": "_tpc_s2_packed",
     }
-    w4a8_mode = str(prequant_meta.get("moe_w4a8_mode", "int4_pc")) if prequant_meta else "int4_pc"
 
     has_prequant_items = any(
         name.endswith((".tpc_w13_packed", ".tpc_s13_packed", ".tpc_w2_packed", ".tpc_s2_packed",
@@ -4178,8 +4180,13 @@ def _load_qwen4_prequant_weights(
                     )
                 dev = getattr(getattr(mod, "w13_weight", None), "device", default_device)
                 mod.register_buffer(buf_name, weight.to(device=dev).contiguous(), persistent=False)
-                if not getattr(mod, "_prepacked_w4a8_mode", None):
-                    mod._prepacked_w4a8_mode = w4a8_mode
+                if resolved_path not in moe_bufs_seen:
+                    if prequant_meta is not None or not getattr(mod, "_prepacked_w4a8_mode", None):
+                        l_w13_mode, l_w2_mode = resolve_prequant_moe_modes(
+                            prequant_meta, raw_path, is_mtp=is_mtp
+                        )
+                        mod._prepacked_w4a8_mode = l_w13_mode
+                        mod._prepacked_w2_mode = l_w2_mode
                 moe_bufs_seen.setdefault(resolved_path, set()).add(buf_name)
                 transferred += 1
                 if htcore is not None and dev.type == "hpu" and transferred % 16 == 0:
@@ -6842,7 +6849,9 @@ class HpuQwen4ExpMTP(nn.Module):
             ignore_unexpected_suffixes=_IGNORED_MISSING_SUFFIXES.copy(),
         )
         loaded: set[str] = set()
-        remapped = _load_qwen4_prequant_weights(self, remapped, loaded, prequant_meta=self._prequant_meta)
+        remapped = _load_qwen4_prequant_weights(
+            self, remapped, loaded, prequant_meta=self._prequant_meta, is_mtp=True
+        )
         loaded.update(loader.load_weights(remapped, mapper=_HF_TO_VLLM_MAPPER))
         return loaded
 
