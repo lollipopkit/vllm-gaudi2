@@ -442,7 +442,7 @@ class HpuPlatform(Platform):
             if explicit and is_qwen4_hybrid_model(model_config) and get_config().VLLM_CONTIGUOUS_PA:
                 return False
             return explicit
-        if is_qwen4_hybrid_model(model_config) and getattr(get_config(), 'async_spec_decode', False):
+        if is_qwen4_hybrid_model(model_config):
             return not get_config().VLLM_CONTIGUOUS_PA
         return (model_config is not None and getattr(model_config.hf_config, 'model_type', None) == 'nemotron_h'
                 and not get_config().VLLM_CONTIGUOUS_PA)
