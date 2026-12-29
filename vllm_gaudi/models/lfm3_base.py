@@ -6,6 +6,7 @@ head, and sandwich RMSNorms around every operator and feed-forward block."""
 
 from collections.abc import Iterable
 from itertools import islice
+import math
 
 import torch
 import torch.nn as nn
@@ -24,8 +25,12 @@ from vllm_gaudi.ops.hpu_gaudi2_fp8_tpc import (
     can_fuse_sandwich_rms_norm_f8,
     fused_add_rms_norm_f8,
     fused_add_rms_norm_f8_bf16,
+    fused_lfm3_attn_gate_f8,
+    fused_lfm3_qkv_norm_rope,
     fused_sandwich_rms_norm_f8,
     has_add_rms_norm_f8,
+    has_lfm3_attn_gate_f8,
+    has_lfm3_qkv_norm_rope,
     has_sandwich_rms_norm_f8,
     within_fp8_tpc_max_rows,
 )
@@ -189,6 +194,32 @@ class Lfm3Attention(nn.Module):
             per_layer_sliding_window=sliding_window,
             prefix=f"{prefix}.attn",
         )
+        self._hpu_fuse_qkv_rope = False
+        self._hpu_fuse_attn_gate_f8 = False
+        self._hpu_cos_sin_bf16: torch.Tensor | None = None
+
+    def prepare_hpu_constants(self) -> None:
+        q_eps = float(self.q_norm.variance_epsilon)
+        k_eps = float(self.k_norm.variance_epsilon)
+        cache = getattr(self.rotary_emb, "cos_sin_cache", None)
+        if (self.head_dim == 128 and has_lfm3_qkv_norm_rope()
+                and self.q_norm.weight.dtype == torch.bfloat16
+                and self.k_norm.weight.dtype == torch.bfloat16
+                and q_eps == k_eps and q_eps > 0.0 and math.isfinite(q_eps)
+                and getattr(self.rotary_emb, "is_neox_style", False)
+                and isinstance(cache, torch.Tensor) and cache.ndim == 2
+                and cache.shape[0] > 0 and cache.shape[1] == 128):
+            bf16_cache = getattr(self.rotary_emb, "cos_sin_cache_bf16", None)
+            if (not isinstance(bf16_cache, torch.Tensor)
+                    or bf16_cache.device != self.q_norm.weight.device
+                    or bf16_cache.dtype != torch.bfloat16):
+                bf16_cache = cache.to(device=self.q_norm.weight.device, dtype=torch.bfloat16).contiguous()
+                self.rotary_emb.cos_sin_cache_bf16 = bf16_cache
+            self._hpu_cos_sin_bf16 = bf16_cache
+            self._hpu_fuse_qkv_rope = True
+        if (self.head_dim == 128 and self.num_heads <= 64 and has_lfm3_attn_gate_f8()
+                and get_input_quant_key(self.o_proj) == kFp8DynamicTokenSym):
+            self._hpu_fuse_attn_gate_f8 = True
 
     def forward(
         self,
@@ -203,15 +234,30 @@ class Lfm3Attention(nn.Module):
         qkv, _ = self.qkv_proj(qkv_in)
         # Compute gate before self.attn so any QuantizedActivation does not cross the attention graph break.
         gate, _ = self.gate_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        q = self.q_norm(q.view(*lead, self.num_heads, self.head_dim))
-        k = self.k_norm(k.view(*lead, self.num_kv_heads, self.head_dim))
-        q, k = self.rotary_emb(positions, q, k)
-        attn_output = self.attn(q.view(*lead, -1), k.view(*lead, -1), v)
-        attn_output = attn_output.view(*lead, self.num_heads, self.head_dim) * (
-            torch.sigmoid(gate).unsqueeze(-1)
-        )
-        output, _ = self.o_proj(attn_output.view(*lead, -1))
+        n_rows = qkv.numel() // qkv.shape[-1] if qkv.ndim >= 2 and qkv.shape[-1] > 0 else 0
+        if (self._hpu_fuse_qkv_rope and self._hpu_cos_sin_bf16 is not None
+                and n_rows > 0 and positions.numel() == n_rows
+                and qkv.dtype == torch.bfloat16 and qkv.device.type == "hpu"):
+            q, k, v = fused_lfm3_qkv_norm_rope(
+                qkv, self.q_norm, self.k_norm, positions, self._hpu_cos_sin_bf16,
+                self.num_heads, self.num_kv_heads,
+            )
+            attn_output = self.attn(q, k, v)
+        else:
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            q = self.q_norm(q.view(*lead, self.num_heads, self.head_dim))
+            k = self.k_norm(k.view(*lead, self.num_kv_heads, self.head_dim))
+            q, k = self.rotary_emb(positions, q, k)
+            attn_output = self.attn(q.view(*lead, -1), k.view(*lead, -1), v)
+        if (self._hpu_fuse_attn_gate_f8 and attn_output.dtype == torch.bfloat16
+                and gate.dtype == torch.bfloat16 and attn_output.device.type == "hpu"
+                and gate.device.type == "hpu" and within_fp8_tpc_max_rows(attn_output)):
+            output, _ = self.o_proj(fused_lfm3_attn_gate_f8(attn_output, gate))
+        else:
+            attn_output = attn_output.view(*lead, self.num_heads, self.head_dim) * (
+                torch.sigmoid(gate).unsqueeze(-1)
+            )
+            output, _ = self.o_proj(attn_output.view(*lead, -1))
         return output
 
 

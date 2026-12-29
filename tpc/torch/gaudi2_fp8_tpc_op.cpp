@@ -5,6 +5,7 @@
 #include <torch/extension.h>
 
 #include <cmath>
+#include <limits>
 #include <tuple>
 
 #define GAUDI2_FP8_OPS_PARAMS_ONLY
@@ -58,6 +59,15 @@ constexpr const char* kQwen4QsaIndexerPrepGuid = "qwen4_qsa_indexer_prep_gaudi2"
 constexpr const char* kQwen4QsaQkvNormRopeSchema = "custom_op::qwen4_qsa_qkv_norm_rope";
 constexpr const char* kQwen4QsaQkvNormRopeGuid = "qwen4_qsa_qkv_norm_rope_gaudi2";
 
+constexpr const char* kLfm3QkvNormRopeSchema = "custom_op::lfm3_qkv_norm_rope";
+constexpr const char* kLfm3QkvNormRopeGuid = "lfm3_qkv_norm_rope_gaudi2";
+
+constexpr const char* kLfm3AttnGateF8Schema = "custom_op::lfm3_attn_gate_f8";
+constexpr const char* kLfm3AttnGateF8Guid = "lfm3_attn_gate_f8_gaudi2";
+
+constexpr const char* kLfm3GqaDecodeAttnSchema = "custom_op::lfm3_gqa_decode_attn";
+constexpr const char* kLfm3GqaDecodeAttnGuid = "lfm3_gqa_decode_attn_gaudi2";
+
 constexpr int64_t kMaxRmsNormDim = 12288;
 constexpr int64_t kMaxSiluMulDim = 28672;
 constexpr int64_t kMaxGdnValueHeads = 128;
@@ -66,6 +76,9 @@ using gaudi2_fp8_params::AddRmsNormF8Params;
 using gaudi2_fp8_params::GdnGatedRmsNormF8Params;
 using gaudi2_fp8_params::GdnPrepDecodeParams;
 using gaudi2_fp8_params::GdnPrepVerifyParams;
+using gaudi2_fp8_params::Lfm3AttnGateF8Params;
+using gaudi2_fp8_params::Lfm3GqaDecodeAttnParams;
+using gaudi2_fp8_params::Lfm3QkvNormRopeParams;
 using gaudi2_fp8_params::Lfm3ShortConvDecodeParams;
 using gaudi2_fp8_params::Qwen4HcCombineNormParams;
 using gaudi2_fp8_params::Qwen4HcGateMixF8Params;
@@ -334,6 +347,55 @@ std::shared_ptr<void> FillQwen4QsaQkvNormRopeParams(const at::Stack& inputs, siz
     return params;
 }
 
+habana::PartialOutputMetaDataVector Lfm3QkvNormRopeOutputMeta(const at::Stack& inputs)
+{
+    const auto qkv = inputs[0].toTensor();
+    const int64_t n = qkv.size(0);
+    const int64_t num_heads = inputs[6].toInt();
+    const int64_t num_kv_heads = inputs[7].toInt();
+    return {{c10::ScalarType::BFloat16, {n, num_heads * 128}},
+            {c10::ScalarType::BFloat16, {n, num_kv_heads * 128}},
+            {c10::ScalarType::BFloat16, {n, num_kv_heads * 128}}};
+}
+
+std::shared_ptr<void> FillLfm3QkvNormRopeParams(const at::Stack& inputs, size_t& size)
+{
+    HPU_PARAMS_STUB(Lfm3QkvNormRopeParams);
+    params->eps = static_cast<float>(inputs[5].toDouble());
+    params->numHeads = static_cast<int>(inputs[6].toInt());
+    params->numKvHeads = static_cast<int>(inputs[7].toInt());
+    return params;
+}
+
+habana::PartialOutputMetaDataVector Lfm3AttnGateF8OutputMeta(const at::Stack& inputs)
+{
+    const auto attn_out = inputs[0].toTensor();
+    return {{c10::ScalarType::Float8_e4m3fn, {attn_out.size(0), attn_out.size(1)}},
+            {c10::ScalarType::Float, {attn_out.size(0), 1}}};
+}
+
+std::shared_ptr<void> FillLfm3AttnGateF8Params(const at::Stack& inputs, size_t& size)
+{
+    HPU_PARAMS_STUB(Lfm3AttnGateF8Params);
+    params->fp8Max = static_cast<float>(inputs[2].toDouble());
+    return params;
+}
+
+habana::PartialOutputMetaDataVector Lfm3GqaDecodeAttnOutputMeta(const at::Stack& inputs)
+{
+    const auto q = inputs[0].toTensor();
+    return {{c10::ScalarType::BFloat16, {q.size(0), q.size(1)}}};
+}
+
+std::shared_ptr<void> FillLfm3GqaDecodeAttnParams(const at::Stack& inputs, size_t& size)
+{
+    HPU_PARAMS_STUB(Lfm3GqaDecodeAttnParams);
+    params->scale = static_cast<float>(inputs[7].toDouble());
+    params->slidingWindow = static_cast<int>(inputs[8].toInt());
+    params->hasGate = inputs[9].toInt() != 0 ? 1 : 0;
+    return params;
+}
+
 bool Register()
 {
     habana::custom_op::registerUserCustomOp(kAddRmsNormF8Schema, kAddRmsNormF8Guid, AddRmsNormF8OutputMeta,
@@ -365,6 +427,12 @@ bool Register()
                                             Qwen4QsaIndexerPrepOutputMeta, FillQwen4QsaIndexerPrepParams);
     habana::custom_op::registerUserCustomOp(kQwen4QsaQkvNormRopeSchema, kQwen4QsaQkvNormRopeGuid,
                                             Qwen4QsaQkvNormRopeOutputMeta, FillQwen4QsaQkvNormRopeParams);
+    habana::custom_op::registerUserCustomOp(kLfm3QkvNormRopeSchema, kLfm3QkvNormRopeGuid,
+                                            Lfm3QkvNormRopeOutputMeta, FillLfm3QkvNormRopeParams);
+    habana::custom_op::registerUserCustomOp(kLfm3AttnGateF8Schema, kLfm3AttnGateF8Guid,
+                                            Lfm3AttnGateF8OutputMeta, FillLfm3AttnGateF8Params);
+    habana::custom_op::registerUserCustomOp(kLfm3GqaDecodeAttnSchema, kLfm3GqaDecodeAttnGuid,
+                                            Lfm3GqaDecodeAttnOutputMeta, FillLfm3GqaDecodeAttnParams);
     return true;
 }
 
@@ -877,6 +945,110 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> Qwen4QsaQkvNormRopeMe
             qkv.new_empty_symint({n, num_kv_heads * 256}, bf16_opts),
             qkv.new_empty_symint({n, num_heads * 256}, bf16_opts)};
 }
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> Lfm3QkvNormRope(
+    at::Tensor qkv, at::Tensor q_norm_w, at::Tensor k_norm_w, at::Tensor positions,
+    at::Tensor cos_sin_cache, double eps, int64_t num_heads, int64_t num_kv_heads)
+{
+    TORCH_CHECK(qkv.dim() == 2 && q_norm_w.dim() == 1 && k_norm_w.dim() == 1 &&
+                    positions.dim() == 1 && cos_sin_cache.dim() == 2,
+                "lfm3_qkv_norm_rope tensor rank mismatch");
+    TORCH_CHECK(qkv.is_contiguous() && q_norm_w.is_contiguous() && k_norm_w.is_contiguous() &&
+                    positions.is_contiguous() && cos_sin_cache.is_contiguous(),
+                "lfm3_qkv_norm_rope requires contiguous tensors");
+    TORCH_CHECK(qkv.scalar_type() == c10::ScalarType::BFloat16 &&
+                    q_norm_w.scalar_type() == c10::ScalarType::BFloat16 &&
+                    k_norm_w.scalar_type() == c10::ScalarType::BFloat16 &&
+                    cos_sin_cache.scalar_type() == c10::ScalarType::BFloat16 &&
+                    positions.scalar_type() == c10::ScalarType::Int,
+                "lfm3_qkv_norm_rope dtype mismatch");
+    const int64_t n = qkv.size(0);
+    const float eps_f = static_cast<float>(eps);
+    TORCH_CHECK(n > 0 && num_heads > 0 && num_kv_heads > 0 &&
+                    qkv.size(1) == (num_heads + 2 * num_kv_heads) * 128 &&
+                    q_norm_w.size(0) == 128 && k_norm_w.size(0) == 128 &&
+                    positions.size(0) == n && cos_sin_cache.size(0) > 0 && cos_sin_cache.size(1) == 128 &&
+                    IsPosFinite(eps) && std::isfinite(eps_f) && eps_f > 0.0f,
+                "lfm3_qkv_norm_rope shape/param mismatch");
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kLfm3QkvNormRopeSchema);
+    auto outs = op.execute({qkv, q_norm_w, k_norm_w, positions, cos_sin_cache, eps, num_heads, num_kv_heads});
+    return {outs[0], outs[1], outs[2]};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> Lfm3QkvNormRopeMeta(
+    at::Tensor qkv, at::Tensor, at::Tensor, at::Tensor, at::Tensor, double,
+    int64_t num_heads, int64_t num_kv_heads)
+{
+    TORCH_CHECK(num_heads > 0 && num_kv_heads > 0, "lfm3_qkv_norm_rope requires positive head counts");
+    const auto n = qkv.sym_size(0);
+    auto bf16_opts = qkv.options().dtype(c10::ScalarType::BFloat16);
+    return {qkv.new_empty_symint({n, num_heads * 128}, bf16_opts),
+            qkv.new_empty_symint({n, num_kv_heads * 128}, bf16_opts),
+            qkv.new_empty_symint({n, num_kv_heads * 128}, bf16_opts)};
+}
+
+std::tuple<at::Tensor, at::Tensor> Lfm3AttnGateF8(at::Tensor attn_out, at::Tensor gate, double fp8_max)
+{
+    TORCH_CHECK(attn_out.dim() == 2 && gate.dim() == 2, "lfm3_attn_gate_f8 expects 2D tensors");
+    TORCH_CHECK(attn_out.is_contiguous() && gate.is_contiguous(), "lfm3_attn_gate_f8 requires contiguous tensors");
+    TORCH_CHECK(attn_out.scalar_type() == c10::ScalarType::BFloat16 && gate.scalar_type() == c10::ScalarType::BFloat16,
+                "lfm3_attn_gate_f8 expects bf16 tensors");
+    const int64_t m = gate.size(0);
+    const int64_t h = gate.size(1);
+    const float fp8_max_f = static_cast<float>(fp8_max);
+    TORCH_CHECK(m > 0 && h > 0 && h <= 64 && attn_out.size(0) == m && attn_out.size(1) == h * 128 &&
+                    IsPosFinite(fp8_max) && std::isfinite(fp8_max_f) && fp8_max_f > 0.0f,
+                "lfm3_attn_gate_f8 shape/param mismatch");
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kLfm3AttnGateF8Schema);
+    auto outs = op.execute({attn_out, gate, fp8_max});
+    return {outs[0], outs[1]};
+}
+
+std::tuple<at::Tensor, at::Tensor> Lfm3AttnGateF8Meta(at::Tensor attn_out, at::Tensor, double)
+{
+    const auto m = attn_out.sym_size(0);
+    const auto d = attn_out.sym_size(1);
+    return {attn_out.new_empty_symint({m, d}, attn_out.options().dtype(c10::ScalarType::Float8_e4m3fn)),
+            attn_out.new_empty_symint({m, 1}, attn_out.options().dtype(c10::ScalarType::Float))};
+}
+
+at::Tensor Lfm3GqaDecodeAttn(at::Tensor q, at::Tensor k_cache, at::Tensor v_cache, at::Tensor k_new, at::Tensor v_new,
+                             at::Tensor positions, at::Tensor gate, double scale, int64_t sliding_window,
+                             int64_t has_gate)
+{
+    TORCH_CHECK(q.dim() == 2 && k_cache.dim() == 4 && v_cache.dim() == 4 && k_new.dim() == 2 && v_new.dim() == 2 &&
+                    positions.dim() == 1 && gate.dim() == 2,
+                "lfm3_gqa_decode_attn tensor rank mismatch");
+    TORCH_CHECK(q.is_contiguous() && k_cache.is_contiguous() && v_cache.is_contiguous() && k_new.is_contiguous() &&
+                    v_new.is_contiguous() && positions.is_contiguous() && gate.is_contiguous(),
+                "lfm3_gqa_decode_attn requires contiguous tensors");
+    TORCH_CHECK(q.scalar_type() == c10::ScalarType::BFloat16 && k_cache.scalar_type() == c10::ScalarType::BFloat16 &&
+                    v_cache.scalar_type() == c10::ScalarType::BFloat16 && k_new.scalar_type() == c10::ScalarType::BFloat16 &&
+                    v_new.scalar_type() == c10::ScalarType::BFloat16 && gate.scalar_type() == c10::ScalarType::BFloat16 &&
+                    positions.scalar_type() == c10::ScalarType::Int,
+                "lfm3_gqa_decode_attn dtype mismatch");
+    const int64_t b = q.size(0);
+    const int64_t h = q.size(1) / 128;
+    const int64_t h_kv = k_new.size(1) / 128;
+    const float scale_f = static_cast<float>(scale);
+    TORCH_CHECK(b > 0 && h > 0 && h <= 64 && h_kv > 0 && (q.size(1) % 128) == 0 && (k_new.size(1) % 128) == 0 &&
+                    (h % h_kv) == 0 && (h / h_kv) <= 8 && k_new.size(0) == b && v_new.sizes() == k_new.sizes() &&
+                    k_cache.size(0) == b && k_cache.size(1) == h_kv && k_cache.size(2) > 0 && k_cache.size(3) == 128 &&
+                    v_cache.sizes() == k_cache.sizes() && positions.size(0) == b &&
+                    gate.size(0) == b && gate.size(1) == h &&
+                    IsPosFinite(scale) && std::isfinite(scale_f) && scale_f > 0.0f &&
+                    sliding_window >= 0 && sliding_window <= std::numeric_limits<int>::max(),
+                "lfm3_gqa_decode_attn shape/param mismatch");
+    auto op = habana::custom_op::UserCustomOpDescriptor::getUserCustomOpDescriptor(kLfm3GqaDecodeAttnSchema);
+    auto outs = op.execute({q, k_cache, v_cache, k_new, v_new, positions, gate, scale, sliding_window, has_gate});
+    return outs[0];
+}
+
+at::Tensor Lfm3GqaDecodeAttnMeta(at::Tensor q, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+                                 double, int64_t, int64_t)
+{
+    return q.new_empty_symint({q.sym_size(0), q.sym_size(1)}, q.options().dtype(c10::ScalarType::BFloat16));
+}
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(custom_op, m)
@@ -910,6 +1082,11 @@ TORCH_LIBRARY_FRAGMENT(custom_op, m)
     m.def("qwen4_qsa_qkv_norm_rope(Tensor qkv, Tensor q_norm_w, Tensor k_norm_w, Tensor positions_3d, "
           "Tensor cos_sin_cache, float eps, int num_heads, int num_kv_heads, int mrope_s1, int mrope_s2) -> "
           "(Tensor, Tensor, Tensor, Tensor)");
+    m.def("lfm3_qkv_norm_rope(Tensor qkv, Tensor q_norm_w, Tensor k_norm_w, Tensor positions, "
+          "Tensor cos_sin_cache, float eps, int num_heads, int num_kv_heads) -> (Tensor, Tensor, Tensor)");
+    m.def("lfm3_attn_gate_f8(Tensor attn_out, Tensor gate, float fp8_max) -> (Tensor, Tensor)");
+    m.def("lfm3_gqa_decode_attn(Tensor q, Tensor k_cache, Tensor v_cache, Tensor k_new, Tensor v_new, "
+          "Tensor positions, Tensor gate, float scale, int sliding_window, int has_gate) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(custom_op, HPU, m)
 {
@@ -928,6 +1105,9 @@ TORCH_LIBRARY_IMPL(custom_op, HPU, m)
     m.impl("qwen4_moe_softmax_topk_masked", Qwen4MoeSoftmaxTopkMasked);
     m.impl("qwen4_qsa_indexer_prep", Qwen4QsaIndexerPrep);
     m.impl("qwen4_qsa_qkv_norm_rope", Qwen4QsaQkvNormRope);
+    m.impl("lfm3_qkv_norm_rope", Lfm3QkvNormRope);
+    m.impl("lfm3_attn_gate_f8", Lfm3AttnGateF8);
+    m.impl("lfm3_gqa_decode_attn", Lfm3GqaDecodeAttn);
 }
 TORCH_LIBRARY_IMPL(custom_op, Meta, m)
 {
@@ -946,6 +1126,9 @@ TORCH_LIBRARY_IMPL(custom_op, Meta, m)
     m.impl("qwen4_moe_softmax_topk_masked", Qwen4MoeSoftmaxTopkMaskedMeta);
     m.impl("qwen4_qsa_indexer_prep", Qwen4QsaIndexerPrepMeta);
     m.impl("qwen4_qsa_qkv_norm_rope", Qwen4QsaQkvNormRopeMeta);
+    m.impl("lfm3_qkv_norm_rope", Lfm3QkvNormRopeMeta);
+    m.impl("lfm3_attn_gate_f8", Lfm3AttnGateF8Meta);
+    m.impl("lfm3_gqa_decode_attn", Lfm3GqaDecodeAttnMeta);
 }
 
 static const bool kRegistered = Register();

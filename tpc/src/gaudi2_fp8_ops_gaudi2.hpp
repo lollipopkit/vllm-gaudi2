@@ -99,6 +99,45 @@ public:
                                                  tpc_lib_api::HabanaKernelInstantiation* out_defs);
 };
 
+class Lfm3QkvNormRopeGaudi2
+{
+public:
+    static constexpr const char* kGuid = "lfm3_qkv_norm_rope_gaudi2";
+    static constexpr int kHeadDim = 128;
+    using Params = gaudi2_fp8_params::Lfm3QkvNormRopeParams;
+
+    tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out_defs);
+};
+
+class Lfm3AttnGateF8Gaudi2
+{
+public:
+    static constexpr const char* kGuid = "lfm3_attn_gate_f8_gaudi2";
+    static constexpr int kHeadDim = 128;
+    static constexpr int kMaxHeads = 64;
+    using Params = gaudi2_fp8_params::Lfm3AttnGateF8Params;
+
+    tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out_defs);
+};
+
+class Lfm3GqaDecodeAttnGaudi2
+{
+public:
+    static constexpr const char* kGuid = "lfm3_gqa_decode_attn_gaudi2";
+    static constexpr int kHeadDim = 128;
+    static constexpr int kMaxGroup = 8;
+    static constexpr int kMaxHeads = 64;
+    using Params = gaudi2_fp8_params::Lfm3GqaDecodeAttnParams;
+
+    tpc_lib_api::GlueCodeReturn GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME]);
+    tpc_lib_api::GlueCodeReturn GetGcDefinitions(tpc_lib_api::HabanaKernelParams* in_defs,
+                                                 tpc_lib_api::HabanaKernelInstantiation* out_defs);
+};
+
 class Qwen4HcCombineNormGaudi2
 {
 public:

@@ -25,6 +25,12 @@ extern unsigned char _binary___gdn_gated_rms_norm_f8_gaudi2_o_start;
 extern unsigned char _binary___gdn_gated_rms_norm_f8_gaudi2_o_end;
 extern unsigned char _binary___lfm3_short_conv_decode_gaudi2_o_start;
 extern unsigned char _binary___lfm3_short_conv_decode_gaudi2_o_end;
+extern unsigned char _binary___lfm3_qkv_norm_rope_gaudi2_o_start;
+extern unsigned char _binary___lfm3_qkv_norm_rope_gaudi2_o_end;
+extern unsigned char _binary___lfm3_attn_gate_f8_gaudi2_o_start;
+extern unsigned char _binary___lfm3_attn_gate_f8_gaudi2_o_end;
+extern unsigned char _binary___lfm3_gqa_decode_attn_gaudi2_o_start;
+extern unsigned char _binary___lfm3_gqa_decode_attn_gaudi2_o_end;
 extern unsigned char _binary___qwen4_hc_combine_norm_gaudi2_o_start;
 extern unsigned char _binary___qwen4_hc_combine_norm_gaudi2_o_end;
 extern unsigned char _binary___qwen4_hc_gate_mix_gaudi2_o_start;
@@ -1149,4 +1155,256 @@ tpc_lib_api::GlueCodeReturn Qwen4QsaQkvNormRopeGaudi2::GetGcDefinitions(
 
     return CopyElf(out_defs, &_binary___qwen4_qsa_qkv_norm_rope_gaudi2_o_start,
                    &_binary___qwen4_qsa_qkv_norm_rope_gaudi2_o_end);
+}
+
+// ============================================================================
+// Lfm3QkvNormRopeGaudi2
+// ============================================================================
+
+tpc_lib_api::GlueCodeReturn Lfm3QkvNormRopeGaudi2::GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME])
+{
+    strcpy(kernelName, kGuid);
+    return tpc_lib_api::GLUE_SUCCESS;
+}
+
+tpc_lib_api::GlueCodeReturn Lfm3QkvNormRopeGaudi2::GetGcDefinitions(
+    tpc_lib_api::HabanaKernelParams* in_defs, tpc_lib_api::HabanaKernelInstantiation* out_defs)
+{
+    enum Input { QKV = 0, Q_NORM_W, K_NORM_W, POSITIONS, COS_SIN_CACHE, NUM_INPUTS };
+    enum Output { Q_OUT = 0, K_OUT, V_OUT, NUM_OUTPUTS };
+
+    if (in_defs->inputTensorNr != NUM_INPUTS)
+    {
+        in_defs->inputTensorNr = NUM_INPUTS;
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_COUNT;
+    }
+    if (in_defs->outputTensorNr != NUM_OUTPUTS)
+    {
+        in_defs->outputTensorNr = NUM_OUTPUTS;
+        return tpc_lib_api::GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+    }
+    if (in_defs->nodeParams.nodeParams == nullptr || in_defs->nodeParams.nodeParamsSize < sizeof(Params))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const auto* params = static_cast<const Params*>(in_defs->nodeParams.nodeParams);
+    const uint64_t N = in_defs->inputTensors[QKV].geometry.maxSizes[1];
+    const uint64_t maxPos = in_defs->inputTensors[COS_SIN_CACHE].geometry.maxSizes[1];
+    const int numHeads = params->numHeads;
+    const int numKvHeads = params->numKvHeads;
+
+    if (N == 0 || maxPos == 0 || numHeads <= 0 || numKvHeads <= 0 || !IsPosFinite(params->eps))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const uint64_t qSize = static_cast<uint64_t>(numHeads) * kHeadDim;
+    const uint64_t kvSize = static_cast<uint64_t>(numKvHeads) * kHeadDim;
+    const uint64_t qkvW = qSize + 2 * kvSize;
+
+    const uint64_t qkvSz[] = {qkvW, N};
+    const uint64_t wSz[] = {kHeadDim};
+    const uint64_t posSz[] = {N};
+    const uint64_t csSz[] = {kHeadDim, maxPos};
+    const uint64_t qOutSz[] = {qSize, N};
+    const uint64_t kvOutSz[] = {kvSize, N};
+
+    if (!Is(in_defs->inputTensors[QKV], tpc_lib_api::DATA_BF16, 2, qkvSz) ||
+        !Is(in_defs->inputTensors[Q_NORM_W], tpc_lib_api::DATA_BF16, 1, wSz) ||
+        !Is(in_defs->inputTensors[K_NORM_W], tpc_lib_api::DATA_BF16, 1, wSz) ||
+        !Is(in_defs->inputTensors[POSITIONS], tpc_lib_api::DATA_I32, 1, posSz) ||
+        !Is(in_defs->inputTensors[COS_SIN_CACHE], tpc_lib_api::DATA_BF16, 2, csSz) ||
+        !Is(in_defs->outputTensors[Q_OUT], tpc_lib_api::DATA_BF16, 2, qOutSz) ||
+        !Is(in_defs->outputTensors[K_OUT], tpc_lib_api::DATA_BF16, 2, kvOutSz) ||
+        !Is(in_defs->outputTensors[V_OUT], tpc_lib_api::DATA_BF16, 2, kvOutSz))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    out_defs->indexSpaceRank = 2;
+    out_defs->indexSpaceGeometry[0] = static_cast<uint64_t>(numHeads) + static_cast<uint64_t>(numKvHeads);
+    out_defs->indexSpaceGeometry[1] = N;
+
+    MapRow2D(out_defs->inputTensorAccessPattern[QKV], qkvW);
+    out_defs->inputTensorAccessPattern[Q_NORM_W].allRequired = true;
+    out_defs->inputTensorAccessPattern[K_NORM_W].allRequired = true;
+    Map(out_defs->inputTensorAccessPattern[POSITIONS].mapping[0], 1, 1, 0, 0);
+    out_defs->inputTensorAccessPattern[COS_SIN_CACHE].allRequired = true;
+
+    // Non-overlapping affine output maps along indexSpaceDim=0 (head) so Synapse GC
+    // partitions B=1 decode cleanly across up to (numHeads + numKvHeads) TPC cores.
+    Map(out_defs->outputTensorAccessPattern[Q_OUT].mapping[0], 0, static_cast<float>(kHeadDim), 0.0f,
+        static_cast<float>(kHeadDim - 1));
+    Map(out_defs->outputTensorAccessPattern[Q_OUT].mapping[1], 1, 1.0f, 0.0f, 0.0f);
+
+    const float kvShift = -static_cast<float>(static_cast<uint64_t>(numHeads) * kHeadDim);
+    Map(out_defs->outputTensorAccessPattern[K_OUT].mapping[0], 0, static_cast<float>(kHeadDim), kvShift,
+        kvShift + static_cast<float>(kHeadDim - 1));
+    Map(out_defs->outputTensorAccessPattern[K_OUT].mapping[1], 1, 1.0f, 0.0f, 0.0f);
+
+    Map(out_defs->outputTensorAccessPattern[V_OUT].mapping[0], 0, static_cast<float>(kHeadDim), kvShift,
+        kvShift + static_cast<float>(kHeadDim - 1));
+    Map(out_defs->outputTensorAccessPattern[V_OUT].mapping[1], 1, 1.0f, 0.0f, 0.0f);
+
+    out_defs->kernel.paramsNr = 1;
+    memcpy(&out_defs->kernel.scalarParams[0], &params->eps, sizeof(float));
+
+    return CopyElf(out_defs, &_binary___lfm3_qkv_norm_rope_gaudi2_o_start,
+                   &_binary___lfm3_qkv_norm_rope_gaudi2_o_end);
+}
+
+// ============================================================================
+// Lfm3AttnGateF8Gaudi2
+// ============================================================================
+
+tpc_lib_api::GlueCodeReturn Lfm3AttnGateF8Gaudi2::GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME])
+{
+    strcpy(kernelName, kGuid);
+    return tpc_lib_api::GLUE_SUCCESS;
+}
+
+tpc_lib_api::GlueCodeReturn Lfm3AttnGateF8Gaudi2::GetGcDefinitions(
+    tpc_lib_api::HabanaKernelParams* in_defs, tpc_lib_api::HabanaKernelInstantiation* out_defs)
+{
+    enum Input { ATTN_OUT = 0, GATE, NUM_INPUTS };
+    enum Output { OUT_F8 = 0, OUT_SC, NUM_OUTPUTS };
+
+    if (in_defs->inputTensorNr != NUM_INPUTS)
+    {
+        in_defs->inputTensorNr = NUM_INPUTS;
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_COUNT;
+    }
+    if (in_defs->outputTensorNr != NUM_OUTPUTS)
+    {
+        in_defs->outputTensorNr = NUM_OUTPUTS;
+        return tpc_lib_api::GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+    }
+    if (in_defs->nodeParams.nodeParams == nullptr || in_defs->nodeParams.nodeParamsSize < sizeof(Params))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const auto* params = static_cast<const Params*>(in_defs->nodeParams.nodeParams);
+    const uint64_t H = in_defs->inputTensors[GATE].geometry.maxSizes[0];
+    const uint64_t M = in_defs->inputTensors[GATE].geometry.maxSizes[1];
+    if (H == 0 || H > static_cast<uint64_t>(kMaxHeads) || M == 0 || !IsPosFinite(params->fp8Max))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const uint64_t D = H * kHeadDim;
+    const uint64_t matSz[] = {D, M};
+    const uint64_t gSz[] = {H, M};
+    const uint64_t scSz[] = {1, M};
+
+    if (!Is(in_defs->inputTensors[ATTN_OUT], tpc_lib_api::DATA_BF16, 2, matSz) ||
+        !Is(in_defs->inputTensors[GATE], tpc_lib_api::DATA_BF16, 2, gSz) ||
+        !Is(in_defs->outputTensors[OUT_F8], tpc_lib_api::DATA_F8_143, 2, matSz) ||
+        !Is(in_defs->outputTensors[OUT_SC], tpc_lib_api::DATA_F32, 2, scSz))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    out_defs->indexSpaceRank = 2;
+    out_defs->indexSpaceGeometry[0] = 1;
+    out_defs->indexSpaceGeometry[1] = M;
+
+    MapRow2D(out_defs->inputTensorAccessPattern[ATTN_OUT], D);
+    MapRow2D(out_defs->inputTensorAccessPattern[GATE], H);
+    MapRow2D(out_defs->outputTensorAccessPattern[OUT_F8], D);
+    MapRow2D(out_defs->outputTensorAccessPattern[OUT_SC], 1);
+
+    out_defs->kernel.paramsNr = 1;
+    memcpy(&out_defs->kernel.scalarParams[0], &params->fp8Max, sizeof(float));
+
+    return CopyElf(out_defs, &_binary___lfm3_attn_gate_f8_gaudi2_o_start,
+                   &_binary___lfm3_attn_gate_f8_gaudi2_o_end);
+}
+
+// ============================================================================
+// Lfm3GqaDecodeAttnGaudi2
+// ============================================================================
+
+tpc_lib_api::GlueCodeReturn Lfm3GqaDecodeAttnGaudi2::GetKernelName(char kernelName[tpc_lib_api::MAX_NODE_NAME])
+{
+    strcpy(kernelName, kGuid);
+    return tpc_lib_api::GLUE_SUCCESS;
+}
+
+tpc_lib_api::GlueCodeReturn Lfm3GqaDecodeAttnGaudi2::GetGcDefinitions(
+    tpc_lib_api::HabanaKernelParams* in_defs, tpc_lib_api::HabanaKernelInstantiation* out_defs)
+{
+    enum Input { Q = 0, K_CACHE, V_CACHE, K_NEW, V_NEW, POSITIONS, GATE, NUM_INPUTS };
+    enum Output { OUT = 0, NUM_OUTPUTS };
+
+    if (in_defs->inputTensorNr != NUM_INPUTS)
+    {
+        in_defs->inputTensorNr = NUM_INPUTS;
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_COUNT;
+    }
+    if (in_defs->outputTensorNr != NUM_OUTPUTS)
+    {
+        in_defs->outputTensorNr = NUM_OUTPUTS;
+        return tpc_lib_api::GLUE_INCOMPATIBLE_OUTPUT_COUNT;
+    }
+    if (in_defs->nodeParams.nodeParams == nullptr || in_defs->nodeParams.nodeParamsSize < sizeof(Params))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const auto* params = static_cast<const Params*>(in_defs->nodeParams.nodeParams);
+    const uint64_t qW = in_defs->inputTensors[Q].geometry.maxSizes[0];
+    const uint64_t B = in_defs->inputTensors[Q].geometry.maxSizes[1];
+    const uint64_t kvW = in_defs->inputTensors[K_NEW].geometry.maxSizes[0];
+    const uint64_t cacheLen = in_defs->inputTensors[K_CACHE].geometry.maxSizes[1];
+
+    if (B == 0 || cacheLen == 0 || (qW % kHeadDim) != 0 || (kvW % kHeadDim) != 0 || !IsPosFinite(params->scale) ||
+        params->slidingWindow < 0)
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const uint64_t H = qW / kHeadDim;
+    const uint64_t Hkv = kvW / kHeadDim;
+    if (H == 0 || Hkv == 0 || H > static_cast<uint64_t>(kMaxHeads) || (H % Hkv) != 0)
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+    const uint64_t G = H / Hkv;
+    if (G > static_cast<uint64_t>(kMaxGroup))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    const uint64_t qSz[] = {qW, B};
+    const uint64_t kvNewSz[] = {kvW, B};
+    const uint64_t cacheSz[] = {kHeadDim, cacheLen, Hkv, B};
+    const uint64_t posSz[] = {B};
+    const uint64_t gateSz[] = {H, B};
+
+    if (!Is(in_defs->inputTensors[Q], tpc_lib_api::DATA_BF16, 2, qSz) ||
+        !Is(in_defs->inputTensors[K_CACHE], tpc_lib_api::DATA_BF16, 4, cacheSz) ||
+        !Is(in_defs->inputTensors[V_CACHE], tpc_lib_api::DATA_BF16, 4, cacheSz) ||
+        !Is(in_defs->inputTensors[K_NEW], tpc_lib_api::DATA_BF16, 2, kvNewSz) ||
+        !Is(in_defs->inputTensors[V_NEW], tpc_lib_api::DATA_BF16, 2, kvNewSz) ||
+        !Is(in_defs->inputTensors[POSITIONS], tpc_lib_api::DATA_I32, 1, posSz) ||
+        !Is(in_defs->inputTensors[GATE], tpc_lib_api::DATA_BF16, 2, gateSz) ||
+        !Is(in_defs->outputTensors[OUT], tpc_lib_api::DATA_BF16, 2, qSz))
+        return tpc_lib_api::GLUE_INCOMPATIBLE_INPUT_SIZE;
+
+    out_defs->indexSpaceRank = 2;
+    out_defs->indexSpaceGeometry[0] = Hkv;
+    out_defs->indexSpaceGeometry[1] = B;
+
+    const float gStride = static_cast<float>(G * kHeadDim);
+    const float gEnd = static_cast<float>(G * kHeadDim - 1);
+    auto mapQ = [&](tpc_lib_api::TensorAccessPattern& ap) {
+        Map(ap.mapping[0], 0, gStride, 0, gEnd);
+        Map(ap.mapping[1], 1, 1, 0, 0);
+    };
+    auto mapKvNew = [&](tpc_lib_api::TensorAccessPattern& ap) {
+        Map(ap.mapping[0], 0, static_cast<float>(kHeadDim), 0, static_cast<float>(kHeadDim - 1));
+        Map(ap.mapping[1], 1, 1, 0, 0);
+    };
+    auto mapCache = [&](tpc_lib_api::TensorAccessPattern& ap) {
+        ap.allRequired = true;
+    };
+
+    mapQ(out_defs->inputTensorAccessPattern[Q]);
+    mapCache(out_defs->inputTensorAccessPattern[K_CACHE]);
+    mapCache(out_defs->inputTensorAccessPattern[V_CACHE]);
+    mapKvNew(out_defs->inputTensorAccessPattern[K_NEW]);
+    mapKvNew(out_defs->inputTensorAccessPattern[V_NEW]);
+    Map(out_defs->inputTensorAccessPattern[POSITIONS].mapping[0], 1, 1, 0, 0);
+    out_defs->inputTensorAccessPattern[GATE].allRequired = true;
+    mapQ(out_defs->outputTensorAccessPattern[OUT]);
+
+    out_defs->kernel.paramsNr = 3;
+    memcpy(&out_defs->kernel.scalarParams[0], &params->scale, sizeof(float));
+    out_defs->kernel.scalarParams[1] = params->slidingWindow;
+    out_defs->kernel.scalarParams[2] = params->hasGate != 0 ? 1 : 0;
+
+    return CopyElf(out_defs, &_binary___lfm3_gqa_decode_attn_gaudi2_o_start,
+                   &_binary___lfm3_gqa_decode_attn_gaudi2_o_end);
 }

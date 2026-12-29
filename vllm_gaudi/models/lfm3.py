@@ -66,6 +66,9 @@ class HpuLfm3Model(LayerGroupModel, Lfm3Model):
             getattr(layer, "_hpu_fuse_op_norm_f8", 0),
             getattr(layer, "_hpu_fuse_ffn_norm_f8", 0),
             getattr(getattr(layer, "short_conv", None), "_use_tpc_short_conv", False),
+            getattr(getattr(layer, "self_attn", None), "_hpu_fuse_qkv_rope", False),
+            getattr(getattr(layer, "self_attn", None), "_hpu_fuse_attn_gate_f8", False),
+            get_input_quant_key(layer.self_attn.o_proj) if layer.is_attention_layer else None,
             get_input_quant_key(layer.feed_forward.w2),
         ) for idx, (k, layer) in enumerate(zip(base_kinds, layers)))
 

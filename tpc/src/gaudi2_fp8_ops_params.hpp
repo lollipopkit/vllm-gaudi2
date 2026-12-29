@@ -33,6 +33,25 @@ struct Lfm3ShortConvDecodeParams
     int hasBias;
 };
 
+struct Lfm3QkvNormRopeParams
+{
+    float eps;
+    int numHeads;
+    int numKvHeads;
+};
+
+struct Lfm3AttnGateF8Params
+{
+    float fp8Max;
+};
+
+struct Lfm3GqaDecodeAttnParams
+{
+    float scale;
+    int slidingWindow;
+    int hasGate;
+};
+
 struct Qwen4HcCombineNormParams
 {
     float eps;

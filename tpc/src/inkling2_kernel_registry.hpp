@@ -26,6 +26,9 @@
     X(GdnPrepVerifyGaudi2)                      \
     X(GdnGatedRmsNormF8Gaudi2)                  \
     X(Lfm3ShortConvDecodeGaudi2)                \
+    X(Lfm3QkvNormRopeGaudi2)                    \
+    X(Lfm3AttnGateF8Gaudi2)                     \
+    X(Lfm3GqaDecodeAttnGaudi2)                  \
     X(Qwen4HcCombineNormGaudi2)                 \
     X(Qwen4HcGateMixGaudi2)                     \
     X(Qwen4HcGateMixF8Gaudi2)                   \

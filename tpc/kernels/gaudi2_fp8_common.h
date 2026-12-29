@@ -67,7 +67,9 @@ static inline float64 log_f32_nolut(float64 x)
 
 static inline float64 sigmoid_zero_lut(float64 x)
 {
-    return rcp_pos_nolut(1.0f + exp_f32_nolut(-x));
+    const float64 sig = rcp_pos_nolut(1.0f + exp_f32_nolut(-x));
+    const bool64 underflow = v_f32_cmp_less_b(x, -87.0f);
+    return v_f32_mov_vb((float64)0.0f, 0, sig, underflow, 0);
 }
 
 static inline float64 softplus_zero_lut(float64 x)

@@ -33,6 +33,9 @@ _HAS_QWEN4_MOE_SOFTMAX_TOPK: bool | None = None
 _HAS_QWEN4_MOE_SOFTMAX_TOPK_MASKED: bool | None = None
 _HAS_QWEN4_QSA_INDEXER_PREP: bool | None = None
 _HAS_QWEN4_QSA_QKV_NORM_ROPE: bool | None = None
+_HAS_LFM3_QKV_NORM_ROPE: bool | None = None
+_HAS_LFM3_ATTN_GATE_F8: bool | None = None
+_HAS_LFM3_GQA_DECODE_ATTN: bool | None = None
 _SILU_REGISTERED: bool = False
 # Cached as plain ints so torch.compile graphs never read os.environ inside forward().
 _MIN_ROWS: int = gaudi_envs.VLLM_HPU_GAUDI2_FP8_TPC_MIN_ROWS
@@ -284,6 +287,45 @@ def has_qwen4_qsa_qkv_norm_rope() -> bool:
     return _HAS_QWEN4_QSA_QKV_NORM_ROPE
 
 
+def has_lfm3_qkv_norm_rope() -> bool:
+    global _HAS_LFM3_QKV_NORM_ROPE
+    if _HAS_LFM3_QKV_NORM_ROPE is not None:
+        return _HAS_LFM3_QKV_NORM_ROPE
+    _HAS_LFM3_QKV_NORM_ROPE = (
+        os.environ.get("VLLM_HPU_LFM3_TPC_QKV_ROPE", "1") != "0"
+        and ensure_gaudi2_fp8_tpc_loaded()
+        and hasattr(torch.ops.custom_op, "lfm3_qkv_norm_rope")
+        and _gc_kernel_has_guid(b"lfm3_qkv_norm_rope_gaudi2\x00")
+    )
+    return _HAS_LFM3_QKV_NORM_ROPE
+
+
+def has_lfm3_attn_gate_f8() -> bool:
+    global _HAS_LFM3_ATTN_GATE_F8
+    if _HAS_LFM3_ATTN_GATE_F8 is not None:
+        return _HAS_LFM3_ATTN_GATE_F8
+    _HAS_LFM3_ATTN_GATE_F8 = (
+        os.environ.get("VLLM_HPU_LFM3_TPC_ATTN_GATE_F8", "1") != "0"
+        and ensure_gaudi2_fp8_tpc_loaded()
+        and hasattr(torch.ops.custom_op, "lfm3_attn_gate_f8")
+        and _gc_kernel_has_guid(b"lfm3_attn_gate_f8_gaudi2\x00")
+    )
+    return _HAS_LFM3_ATTN_GATE_F8
+
+
+def has_lfm3_gqa_decode_attn() -> bool:
+    global _HAS_LFM3_GQA_DECODE_ATTN
+    if _HAS_LFM3_GQA_DECODE_ATTN is not None:
+        return _HAS_LFM3_GQA_DECODE_ATTN
+    _HAS_LFM3_GQA_DECODE_ATTN = (
+        os.environ.get("VLLM_HPU_LFM3_TPC_GQA_DECODE_ATTN", "1") != "0"
+        and ensure_gaudi2_fp8_tpc_loaded()
+        and hasattr(torch.ops.custom_op, "lfm3_gqa_decode_attn")
+        and _gc_kernel_has_guid(b"lfm3_gqa_decode_attn_gaudi2\x00")
+    )
+    return _HAS_LFM3_GQA_DECODE_ATTN
+
+
 def _silu_mul_f8_supported(act_fn: torch.nn.Module, x: torch.Tensor, linear: LinearBase) -> bool:
     if not isinstance(act_fn, SiluAndMul) or x.dtype != torch.bfloat16 or x.device.type != "hpu":
         return False
@@ -427,6 +469,58 @@ def fused_sandwich_rms_norm_f8(
         quant_key=kFp8DynamicTokenSym,
     )
     return qa, out_res.reshape(residual.shape)
+
+
+def fused_lfm3_qkv_norm_rope(
+    qkv: torch.Tensor,
+    q_norm: torch.nn.Module,
+    k_norm: torch.nn.Module,
+    positions: torch.Tensor,
+    cos_sin_cache_bf16: torch.Tensor,
+    num_heads: int,
+    num_kv_heads: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused LFM3 QKV split + Q/K RMSNorm(128) + full/partial NeoX RoPE."""
+    lead = qkv.shape[:-1]
+    qkv_2d = qkv.reshape(-1, qkv.shape[-1]).contiguous()
+    pos_1d = positions.reshape(-1).to(torch.int32).contiguous()
+    q_out, k_out, v_out = torch.ops.custom_op.lfm3_qkv_norm_rope(
+        qkv_2d,
+        q_norm.weight.contiguous(),
+        k_norm.weight.contiguous(),
+        pos_1d,
+        cos_sin_cache_bf16.contiguous(),
+        float(q_norm.variance_epsilon),
+        int(num_heads),
+        int(num_kv_heads),
+    )
+    return (
+        q_out.reshape(*lead, num_heads * 128),
+        k_out.reshape(*lead, num_kv_heads * 128),
+        v_out.reshape(*lead, num_kv_heads * 128),
+    )
+
+
+def fused_lfm3_attn_gate_f8(
+    attn_output: torch.Tensor,
+    gate: torch.Tensor,
+) -> QuantizedActivation:
+    """Fused LFM3 per-head sigmoid output gate + per-row FP8 E4M3 dynamic quantization."""
+    orig_shape = attn_output.shape
+    attn_2d = attn_output.reshape(-1, orig_shape[-1]).contiguous()
+    gate_2d = gate.reshape(-1, gate.shape[-1]).contiguous()
+    out_f8, out_sc = torch.ops.custom_op.lfm3_attn_gate_f8(
+        attn_2d,
+        gate_2d,
+        float(hpu_ops.FP8_MAX),
+    )
+    return QuantizedActivation(
+        data=out_f8,
+        scale=out_sc,
+        orig_dtype=attn_output.dtype,
+        orig_shape=orig_shape,
+        quant_key=kFp8DynamicTokenSym,
+    )
 
 
 register_fused_silu_mul_f8()
