@@ -18,8 +18,7 @@ import habana_frameworks.torch as htorch
 from vllm.tasks import SupportedTask
 from vllm_gaudi.extension.debug import init_debug_logger
 from vllm_gaudi.extension.defragmentation import OnlineDefragmenter
-from vllm_gaudi.extension.profiler import (HabanaMemoryProfiler, format_bytes,
-                                            make_habana_export_chrome_trace_accept_metadata, setup_profiler)
+from vllm_gaudi.extension.profiler import (HabanaMemoryProfiler, format_bytes, setup_profiler)
 from vllm_gaudi.extension.runtime import get_config
 
 from vllm.config import VllmConfig, set_current_vllm_config
@@ -347,7 +346,6 @@ class HPUWorker(WorkerBase):
         if trace_dir is None:
             self.profiler = None
             return
-        make_habana_export_chrome_trace_accept_metadata()
         logger.info("Profiling enabled (with_stack=%s). Traces will be saved to: %s", with_stack, trace_dir)
         if os.getenv('VLLM_PROFILER_ENABLED') == 'full':
             fn = self.model_runner.profiler.full_trace_handler  # type: ignore[union-attr]

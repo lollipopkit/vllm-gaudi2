@@ -2,30 +2,6 @@
 
 Currently:
 
-* ``torch.accelerator.empty_cache`` — HPU's allocator does not implement the
-  ``c10::DeviceAllocator`` interface, so the upstream helper raises
-  ``RuntimeError: Allocator for hpu is not a DeviceAllocator``.  We replace
-  it with an HPU-safe variant that routes through
-  ``current_platform.empty_cache()`` (a no-op on HPU).  This also makes the
-  ``cleanup_dist_env_and_memory`` patch resilient to import-order issues.
-
-* ``torch._C._host_emptyCache`` — does not exist on HPU; we install a no-op
-  stub to prevent ``AttributeError`` in ``cleanup_dist_env_and_memory``.
-
-* ``torch.accelerator.empty_host_cache`` — vllm PR #51107 switched
-  ``cleanup_dist_env_and_memory`` from ``torch._C._host_emptyCache()`` to
-  ``torch.accelerator.empty_host_cache()``.  On torch>=2.9 the attribute exists,
-  so vllm's ``except AttributeError`` guard no longer catches it; the call
-  dispatches to ``at::accelerator::emptyHostCache()``, which has no HPU host-cache
-  hook and segfaults at teardown.  We replace it with a no-op (sibling of the
-  ``empty_cache`` patch above).
-
-* ``vllm.distributed.parallel_state.cleanup_dist_env_and_memory`` — upstream
-  (since vllm PR #34328) calls ``torch.accelerator.empty_cache()``, which
-  requires the device's allocator to be a ``c10::DeviceAllocator``.  We
-  replace it with an HPU-safe variant that uses
-  ``current_platform.empty_cache()`` instead (see GAUDISW-247825).
-
 * ``batched_count_greater_than`` in the V1 ``sample.ops.logprobs`` and
   ``sample.sampler`` modules — upstream
   decorates this function with ``@torch.compile(dynamic=True, ...)``.
@@ -98,13 +74,6 @@ Currently:
   is configured, providing 1.4-2x performance improvement for models that use
   transformers SDPA attention (e.g., vision encoders in Gemma4 models).
 
-* ``torch.ops.hpu.fp8_gemm_v2`` meta (fake-tensor shape) — habana_frameworks
-  computes the output shape in C++ on concrete ints, which specializes every
-  symbolic input dim: with the FP8 KV cache the paged-attention matmuls pin the
-  decode graph to one batch size and block count, so warmup re-traces each decode
-  layer group per batch size. The replacement computes the matmul shape
-  symbolically (concrete shapes still go through the original).
-
 * Inkling2 config and ``inkling2_fp8`` quantization registration — registers
   ``Inkling2*Config`` in ``vllm.transformers_utils.config`` and ``inkling2_fp8``
   via ``register_quantization_config`` so upstream ``vllm`` stays unmodified.
@@ -123,7 +92,6 @@ Currently:
 """
 
 import functools
-import gc
 import importlib
 import inspect
 import os
@@ -133,8 +101,6 @@ from vllm_gaudi.kimi_k3_gate import (KIMI_K3_ARCHITECTURES, current_config_is_ki
                                      kimi_k3_build_context, kimi_k3_seen, mark_kimi_k3_seen)
 
 import torch
-
-from vllm import envs
 
 # NOTE: neither ``vllm.platforms.current_platform`` nor
 # ``vllm.distributed.parallel_state`` is imported at module top level — both
@@ -153,37 +119,8 @@ from vllm import envs
 #   removed.
 #
 # Both are therefore imported lazily inside the functions that use them, and
-# the ``cleanup_dist_env_and_memory`` patch (which needs ``parallel_state``)
-# is deferred to ``load_general_plugins`` time rather than ``apply()``
-# (platform-registration time). See GAUDISW-249622.
-
-
-def _hpu_accelerator_empty_cache() -> None:
-    """HPU-safe replacement for ``torch.accelerator.empty_cache()``.
-
-    HPU's allocator does not implement the ``c10::DeviceAllocator``
-    interface, so the upstream ``torch.accelerator.empty_cache()`` raises
-    ``RuntimeError``.  Route through ``current_platform.empty_cache``
-    instead (which is ``None`` on HPU, making this a no-op).
-    """
-    from vllm.platforms import current_platform
-
-    empty_cache = current_platform.empty_cache
-    if empty_cache is not None:
-        empty_cache()
-
-
-def _hpu_accelerator_empty_host_cache() -> None:
-    """HPU-safe replacement for ``torch.accelerator.empty_host_cache()``.
-
-    HPU has no host-cache-release hook; the upstream C++ path
-    (``at::accelerator::emptyHostCache()``) segfaults at teardown. vLLM PR
-    #51107 swapped ``torch._C._host_emptyCache()`` for
-    ``torch.accelerator.empty_host_cache()`` in ``cleanup_dist_env_and_memory``,
-    and on torch>=2.9 the attribute exists so the upstream
-    ``except AttributeError`` guard no longer catches it.  Make it a no-op.
-    """
-    return
+# deferred patches are applied at ``load_general_plugins`` time rather than
+# ``apply()`` (platform-registration time). See GAUDISW-249622.
 
 
 def _patch_hf3fs_mock_client_for_cpu_only() -> None:
@@ -247,43 +184,6 @@ def _patch_hf3fs_mock_client_for_cpu_only() -> None:
 
     _batch_write_cpu_safe._vllm_gaudi_cpu_safe_patch = True  # type: ignore[attr-defined]
     client_cls.batch_write = _batch_write_cpu_safe
-
-
-def _hpu_cleanup_dist_env_and_memory(shutdown_ray: bool = False) -> None:
-    """HPU-safe replacement for ``cleanup_dist_env_and_memory``.
-
-    Mirrors the upstream implementation but routes the device-side cache
-    release through ``current_platform.empty_cache()`` instead of
-    ``torch.accelerator.empty_cache()`` (which is incompatible with the
-    HPU allocator).
-    """
-    from vllm.distributed import parallel_state
-    from vllm.platforms import current_platform
-
-    # Re-apply lazy runtime patches that may depend on import timing.
-    _patch_hf3fs_mock_client_for_cpu_only()
-
-    # Reset environment variable cache
-    envs.disable_envs_cache()
-    # Ensure all objects are not frozen before cleanup
-    gc.unfreeze()
-
-    parallel_state.destroy_model_parallel()
-    parallel_state.destroy_distributed_environment()
-    if shutdown_ray:
-        import ray  # Lazy import Ray
-
-        ray.shutdown()
-    gc.collect()
-
-    empty_cache = current_platform.empty_cache
-    if empty_cache is not None:
-        empty_cache()
-    try:
-        if not current_platform.is_cpu():
-            torch._C._host_emptyCache()
-    except AttributeError:
-        parallel_state.logger.warning("torch._C._host_emptyCache() only available in Pytorch >=2.5")
 
 
 def _v1_sample_modules(name: str) -> list[Any]:
@@ -686,22 +586,6 @@ def _patch_use_sequence_parallel_moe() -> None:
     ParallelConfig.use_sequence_parallel_moe = property(_hpu_use_sequence_parallel_moe)
 
 
-def _patch_cleanup_dist_env_and_memory() -> None:
-    """Install the HPU-safe ``cleanup_dist_env_and_memory`` replacement.
-
-    Deferred to ``load_general_plugins`` time (rather than ``apply()`` at
-    platform-registration time) so the ``vllm.distributed.parallel_state``
-    import chain runs *after* the platform is initialised and *after*
-    ``vllm.utils.torch_utils`` has finished importing (see ``apply()`` and
-    the module-level NOTE — GAUDISW-249622).
-    """
-    from vllm.distributed import parallel_state
-    import vllm.distributed as _vllm_distributed
-
-    parallel_state.cleanup_dist_env_and_memory = _hpu_cleanup_dist_env_and_memory
-    _vllm_distributed.cleanup_dist_env_and_memory = _hpu_cleanup_dist_env_and_memory
-
-
 def _hpu_check_shm_free_space(*args, **kwargs) -> None:
     """No-op replacement for ``shm_broadcast.check_shm_free_space``.
 
@@ -988,51 +872,6 @@ def _patch_sdpa_attention_forward() -> None:
     # before torch.compile traces the function. Same pattern as hpu_attn.py
     # which calls kernels.fsdpa() in __init__.
     _ensure_fsdpa_cached()
-
-
-def _fp8_gemm_v2_out_shape(A, trans_A, B, trans_B) -> list:
-    """Output shape of fp8_gemm_v2: matmul broadcasting over the batch dims of op(A) @ op(B)."""
-    m = A.shape[-1] if trans_A else A.shape[-2]
-    n = B.shape[-2] if trans_B else B.shape[-1]
-    batch = torch.broadcast_shapes(A.shape[:-2], B.shape[:-2])
-    return [*batch, m, n]
-
-
-def _patch_fp8_gemm_v2_meta() -> None:
-    # TODO: remove once habana_frameworks' fp8_gemm_v2 meta handles symbolic shapes.
-    try:
-        from habana_frameworks.torch.dynamo import _custom_op_meta_registrations as _hpu_meta
-        hpu_meta_lib = _hpu_meta._meta_lib_dont_use_me_use_register_meta_for_hpu
-        packet = torch.ops.hpu.fp8_gemm_v2
-    except (ImportError, AttributeError):
-        return
-    from torch._decomp import global_decomposition_table
-
-    meta_table = global_decomposition_table["meta"]
-    for name in ("default", "scalar", "scalar_list"):
-        overload = getattr(packet, name, None)
-        original = meta_table.get(overload) if overload is not None else None
-        if original is None or getattr(original, "_vllm_gaudi_symbolic", False):
-            continue
-
-        def meta(A, trans_A, B, trans_B, D, out_dtype, *args, _original=original, **kwargs):
-            # Only plain outputs of symbolic matmuls; D / a default dtype keep the original semantics.
-            if (D is not None or out_dtype is None or A.dim() < 2 or B.dim() < 2
-                    or not any(isinstance(d, torch.SymInt) for d in (*A.shape, *B.shape))):
-                return _original(A, trans_A, B, trans_B, D, out_dtype, *args, **kwargs)
-            return A.new_empty(_fp8_gemm_v2_out_shape(A, trans_A, B, trans_B), dtype=out_dtype)
-
-        meta._vllm_gaudi_symbolic = True  # type: ignore[attr-defined]
-        try:
-            # Same registrations as habana's activate_hpu_custom_op_meta: C++ Meta kernel, then Python dispatcher.
-            hpu_meta_lib.impl(overload, meta)
-        except RuntimeError as e:
-            from vllm.logger import init_logger
-            init_logger(__name__).warning("fp8_gemm_v2.%s: symbolic meta not registered (%s)", name, e)
-            continue
-        meta_table[overload] = meta
-        overload.py_kernels[torch._C.DispatchKey.Meta] = meta
-        overload._dispatch_cache.clear()
 
 
 _KIMI_PATCHES_INSTALLED: list[str] = []
@@ -2180,17 +2019,6 @@ def _silence_remote_tokenizer_notice() -> None:
 def apply() -> None:
     """Install all HPU runtime monkey-patches."""
     _silence_remote_tokenizer_notice()
-    # --- torch.accelerator.empty_cache ---
-    torch.accelerator.empty_cache = _hpu_accelerator_empty_cache
-
-    # --- torch.accelerator.empty_host_cache ---
-    if hasattr(torch.accelerator, "empty_host_cache"):
-        torch.accelerator.empty_host_cache = _hpu_accelerator_empty_host_cache
-
-    # --- torch._C._host_emptyCache ---
-    if not hasattr(torch._C, "_host_emptyCache"):
-        torch._C._host_emptyCache = lambda: None
-
     _patch_hf3fs_mock_client_for_cpu_only()
     _patch_kimi_kda()
     _patch_kimi_attn_res()
@@ -2199,7 +2027,7 @@ def apply() -> None:
     _patch_kimi_k3_hybrid_config()
     _patch_kimi_k3_arch()
 
-    # --- Deferred patches (cleanup_dist_env_and_memory + sampler) ---
+    # --- Deferred patches (sampler / model / plugin hooks) ---
     # We cannot import ``vllm.distributed.parallel_state`` or the sampler
     # modules here, at platform-registration time.  Their import chain
     # re-enters ``vllm.utils.torch_utils`` while it is still initialising
@@ -2219,7 +2047,7 @@ def apply() -> None:
 
     def _load_general_with_hpu_patches():
         _original_load_general()
-        _patch_cleanup_dist_env_and_memory()
+        _patch_hf3fs_mock_client_for_cpu_only()
         _patch_batched_count_greater_than()
         _patch_gather_logprobs()
         _patch_granite_hybrid_layer_types()
@@ -2234,7 +2062,6 @@ def apply() -> None:
         _patch_inc_quantization_config()
         apply_plugin_registrations()
         _patch_engine_core_sleep_host_guard()
-        _patch_fp8_gemm_v2_meta()
         _patch_mla_prefill_selector()
         _patch_moe_runner_delegation()
         _patch_latent_moe_runner_forward()

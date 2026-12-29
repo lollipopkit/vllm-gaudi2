@@ -500,7 +500,7 @@ def test_apply_twice_wraps_load_general_plugins_once(kda_modules, monkeypatch):
     original_calls = []
     plugins.load_general_plugins = lambda: original_calls.append(1)
     deferred_calls = []
-    monkeypatch.setattr(kda_modules, "_patch_cleanup_dist_env_and_memory", lambda: deferred_calls.append(1))
+    monkeypatch.setattr(kda_modules, "_patch_gather_logprobs", lambda: deferred_calls.append(1))
 
     kda_modules.apply()
     wrapper = plugins.load_general_plugins

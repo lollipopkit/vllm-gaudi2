@@ -1332,7 +1332,6 @@ class HpuQSAIndexer(nn.Module):
             q_bf16 = q.to(self.compressed_cache.dtype).view(B, toks_per_req * nh, hd)
             best_val = torch.full((num_tokens, k), float("-inf"), dtype=torch.float32, device=device)
             best_idx = torch.full((num_tokens, k), -1, dtype=torch.int64, device=device)
-            row_idx = torch.arange(num_tokens, device=device, dtype=torch.int64).unsqueeze(1)
             for b0 in range(0, max_vis_blocks, blk_chunk):
                 b1 = min(b0 + blk_chunk, max_vis_blocks)
                 cb = b1 - b0
@@ -1353,9 +1352,7 @@ class HpuQSAIndexer(nn.Module):
                     merged_idx = torch.cat((best_idx, col.unsqueeze(0).expand(num_tokens, -1)), dim=1)
                     top = torch.topk(merged_val, k=k, dim=1)
                     best_val = top.values
-                    # Recover ids by advanced indexing, not torch.gather: 2-D gather
-                    # with an int64 source does not lower on this synapse bridge.
-                    best_idx = merged_idx[row_idx, top.indices]
+                    best_idx = merged_idx.gather(1, top.indices)
             filled = visible.clamp(max=k).unsqueeze(1) > torch.arange(k, device=device, dtype=torch.int64).unsqueeze(0)
             block_indices = torch.where(filled, best_idx, block_indices)
             return block_indices, visible
@@ -3149,9 +3146,7 @@ class HpuQwen4ExpNGramEmbedding(nn.Module):
         for shift in range(1, self.ngram_size):
             source = pos_2d - shift
             gather = source.clamp_min(0).expand(num_reqs, -1)
-            # Advanced indexing, not context.gather(1, ...): 2-D gather with
-            # an int64 source does not lower on this synapse bridge.
-            shifted_tok = context[torch.arange(num_reqs, device=device).unsqueeze(1), gather]
+            shifted_tok = context.gather(1, gather)
             valid = (source.expand(num_reqs, -1) >= 0) & (position_in_segment >= shift)
             shifted.append(torch.where(valid, shifted_tok, torch.full_like(shifted_tok, self.eos_token_id)))
         adjusted_columns = columns + self.ngram_size - 1
