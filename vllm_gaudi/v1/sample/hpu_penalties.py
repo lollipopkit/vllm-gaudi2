@@ -35,6 +35,8 @@ class HpuSamplingMetadata(SamplingMetadata):
     # [num_rows, vocab] statistics in sampling order (HpuPenaltyStats.gather); None selects vLLM's v1 path
     penalty_prompt_mask: Optional[torch.Tensor] = None
     penalty_output_counts: Optional[torch.Tensor] = None
+    # [num_seqs, max_num_draft_tokens] int32 hashed seeds for fallback rejection sampling
+    hpu_draft_row_seeds: Optional[torch.Tensor] = None
 
 
 class HpuPenaltyStats:
@@ -215,6 +217,51 @@ def _fast_topk_topp_pen(logits: torch.Tensor, prompt_mask: torch.Tensor, output_
     return idx.gather(1, choice.unsqueeze(1)).to(torch.int32)
 
 
+def _fast_random_hashed(logits: torch.Tensor, temp: torch.Tensor, row_seeds: torch.Tensor) -> torch.Tensor:
+    scaled = _scale_centered_by_temp(logits.float(), temp)
+    return hpu_sampler.gumbel_argmax(scaled, pre_centered=True, row_seeds=row_seeds).to(torch.int32).unsqueeze(-1)
+
+
+def _fast_random_pen_hashed(logits: torch.Tensor, prompt_mask: torch.Tensor, output_counts: torch.Tensor,
+                            pres_p: torch.Tensor, freq_p: torch.Tensor, rep_p: torch.Tensor, temp: torch.Tensor,
+                            row_seeds: torch.Tensor) -> torch.Tensor:
+    logits_f = apply_penalties_from_stats(logits.float(), prompt_mask, output_counts, pres_p, freq_p, rep_p)
+    scaled = _scale_centered_by_temp(logits_f, temp)
+    return hpu_sampler.gumbel_argmax(scaled, pre_centered=True, row_seeds=row_seeds).to(torch.int32).unsqueeze(-1)
+
+
+def _fast_topk_hashed(logits: torch.Tensor, temp: torch.Tensor, k: torch.Tensor,
+                      row_seeds: torch.Tensor) -> torch.Tensor:
+    vals, idx = hpu_sampler.capped_candidates(logits, k, None, hpu_sampler.TOPK_CAP, temp=temp)
+    choice = hpu_sampler.gumbel_argmax(vals, pre_centered=True, row_seeds=row_seeds, token_ids=idx)
+    return idx.gather(1, choice.unsqueeze(1)).to(torch.int32)
+
+
+def _fast_topk_pen_hashed(logits: torch.Tensor, prompt_mask: torch.Tensor, output_counts: torch.Tensor,
+                          pres_p: torch.Tensor, freq_p: torch.Tensor, rep_p: torch.Tensor, temp: torch.Tensor,
+                          k: torch.Tensor, row_seeds: torch.Tensor) -> torch.Tensor:
+    logits_f = apply_penalties_from_stats(logits.float(), prompt_mask, output_counts, pres_p, freq_p, rep_p)
+    vals, idx = hpu_sampler.capped_candidates(logits_f, k, None, hpu_sampler.TOPK_CAP, temp=temp)
+    choice = hpu_sampler.gumbel_argmax(vals, pre_centered=True, row_seeds=row_seeds, token_ids=idx)
+    return idx.gather(1, choice.unsqueeze(1)).to(torch.int32)
+
+
+def _fast_topk_topp_hashed(logits: torch.Tensor, temp: torch.Tensor, k: torch.Tensor, p: torch.Tensor,
+                           row_seeds: torch.Tensor) -> torch.Tensor:
+    vals, idx = hpu_sampler.capped_candidates(logits, k, p, hpu_sampler.TOPK_CAP, temp=temp)
+    choice = hpu_sampler.gumbel_argmax(vals, pre_centered=True, row_seeds=row_seeds, token_ids=idx)
+    return idx.gather(1, choice.unsqueeze(1)).to(torch.int32)
+
+
+def _fast_topk_topp_pen_hashed(logits: torch.Tensor, prompt_mask: torch.Tensor, output_counts: torch.Tensor,
+                               pres_p: torch.Tensor, freq_p: torch.Tensor, rep_p: torch.Tensor, temp: torch.Tensor,
+                               k: torch.Tensor, p: torch.Tensor, row_seeds: torch.Tensor) -> torch.Tensor:
+    logits_f = apply_penalties_from_stats(logits.float(), prompt_mask, output_counts, pres_p, freq_p, rep_p)
+    vals, idx = hpu_sampler.capped_candidates(logits_f, k, p, hpu_sampler.TOPK_CAP, temp=temp)
+    choice = hpu_sampler.gumbel_argmax(vals, pre_centered=True, row_seeds=row_seeds, token_ids=idx)
+    return idx.gather(1, choice.unsqueeze(1)).to(torch.int32)
+
+
 class HpuSampler(Sampler):
 
     def __init__(self, *args, **kwargs):
@@ -231,6 +278,12 @@ class HpuSampler(Sampler):
         self._topk_pen_fn: Callable[..., torch.Tensor] = _fast_topk_pen
         self._topk_topp_fn: Callable[..., torch.Tensor] = _fast_topk_topp
         self._topk_topp_pen_fn: Callable[..., torch.Tensor] = _fast_topk_topp_pen
+        self._random_hashed_fn: Callable[..., torch.Tensor] = _fast_random_hashed
+        self._random_pen_hashed_fn: Callable[..., torch.Tensor] = _fast_random_pen_hashed
+        self._topk_hashed_fn: Callable[..., torch.Tensor] = _fast_topk_hashed
+        self._topk_pen_hashed_fn: Callable[..., torch.Tensor] = _fast_topk_pen_hashed
+        self._topk_topp_hashed_fn: Callable[..., torch.Tensor] = _fast_topk_topp_hashed
+        self._topk_topp_pen_hashed_fn: Callable[..., torch.Tensor] = _fast_topk_topp_pen_hashed
 
     def _run_fallback_forward(
         self,
@@ -259,6 +312,12 @@ class HpuSampler(Sampler):
         self._topk_pen_fn = compile_fn(_fast_topk_pen)
         self._topk_topp_fn = compile_fn(_fast_topk_topp)
         self._topk_topp_pen_fn = compile_fn(_fast_topk_topp_pen)
+        self._random_hashed_fn = compile_fn(_fast_random_hashed)
+        self._random_pen_hashed_fn = compile_fn(_fast_random_pen_hashed)
+        self._topk_hashed_fn = compile_fn(_fast_topk_hashed)
+        self._topk_pen_hashed_fn = compile_fn(_fast_topk_pen_hashed)
+        self._topk_topp_hashed_fn = compile_fn(_fast_topk_topp_hashed)
+        self._topk_topp_pen_hashed_fn = compile_fn(_fast_topk_topp_pen_hashed)
         self._fallback_fn = compile_fn(self._run_fallback_forward, fullgraph=False)
         self._fast_compiled = True
 
@@ -281,10 +340,17 @@ class HpuSampler(Sampler):
             top_p = torch.full((num_rows, ), 0.9, dtype=torch.float32, device=stats.device)
             top_k = torch.full((num_rows, ), min(50, max(1, stats.vocab_size)), dtype=torch.int32, device=stats.device)
             self._greedy_pen_fn(logits, mask, counts, p, p, rep)
-            self._random_pen_fn(logits, mask, counts, p, p, rep, temp)
-            if hpu_sampler.TOPK_CAP > 0 and stats.vocab_size >= hpu_sampler.TOPK_CAP:
-                self._topk_pen_fn(logits, mask, counts, p, p, rep, temp, top_k)
-                self._topk_topp_pen_fn(logits, mask, counts, p, p, rep, temp, top_k, top_p)
+            if hpu_sampler.HASHED_GUMBEL_ENABLED:
+                row_seeds = torch.zeros(num_rows, dtype=torch.int32, device=stats.device)
+                self._random_pen_hashed_fn(logits, mask, counts, p, p, rep, temp, row_seeds)
+                if hpu_sampler.TOPK_CAP > 0 and stats.vocab_size >= hpu_sampler.TOPK_CAP:
+                    self._topk_pen_hashed_fn(logits, mask, counts, p, p, rep, temp, top_k, row_seeds)
+                    self._topk_topp_pen_hashed_fn(logits, mask, counts, p, p, rep, temp, top_k, top_p, row_seeds)
+            else:
+                self._random_pen_fn(logits, mask, counts, p, p, rep, temp)
+                if hpu_sampler.TOPK_CAP > 0 and stats.vocab_size >= hpu_sampler.TOPK_CAP:
+                    self._topk_pen_fn(logits, mask, counts, p, p, rep, temp, top_k)
+                    self._topk_topp_pen_fn(logits, mask, counts, p, p, rep, temp, top_k, top_p)
 
     def forward(
         self,
@@ -293,11 +359,15 @@ class HpuSampler(Sampler):
         predict_bonus_token: bool = False,
         logprobs_mode_override: Optional[LogprobsMode] = None,
     ) -> SamplerOutput:
+        row_seeds = getattr(self.topk_topp_sampler, "hpu_hashed_seeds", None)
+        use_hashed = (row_seeds is not None and row_seeds.shape[0] == logits.shape[0]
+                      and hpu_sampler.HASHED_GUMBEL_ENABLED)
         if (self._fast_compiled and not predict_bonus_token and sampling_metadata.max_num_logprobs is None
                 and not sampling_metadata.logprob_token_ids and sampling_metadata.allowed_token_ids_mask is None
                 and not sampling_metadata.bad_words_token_ids
                 and not sampling_metadata.logitsprocs.non_argmax_invariant
-                and not sampling_metadata.logitsprocs.argmax_invariant and not sampling_metadata.generators
+                and not sampling_metadata.logitsprocs.argmax_invariant
+                and (use_hashed or not sampling_metadata.generators)
                 and not self.use_fp64_gumbel):
             holder = sampling_metadata.thinking_budget_state_holder
             if holder is None or not holder.has_tracked_requests():
@@ -324,47 +394,86 @@ class HpuSampler(Sampler):
                         cap = getattr(self.topk_topp_sampler, "hpu_topk_cap", None)
                         if k is None and p is None:
                             if no_pen:
-                                sampled = self._random_fn(logits, temp)
+                                sampled = (self._random_hashed_fn(logits, temp, row_seeds)
+                                           if use_hashed else self._random_fn(logits, temp))
                             else:
-                                sampled = self._random_pen_fn(
-                                    logits,
-                                    prompt_mask,
-                                    sampling_metadata.penalty_output_counts,
-                                    sampling_metadata.presence_penalties,
-                                    sampling_metadata.frequency_penalties,
-                                    sampling_metadata.repetition_penalties,
-                                    temp,
+                                sampled = (
+                                    self._random_pen_hashed_fn(
+                                        logits,
+                                        prompt_mask,
+                                        sampling_metadata.penalty_output_counts,
+                                        sampling_metadata.presence_penalties,
+                                        sampling_metadata.frequency_penalties,
+                                        sampling_metadata.repetition_penalties,
+                                        temp,
+                                        row_seeds,
+                                    ) if use_hashed else self._random_pen_fn(
+                                        logits,
+                                        prompt_mask,
+                                        sampling_metadata.penalty_output_counts,
+                                        sampling_metadata.presence_penalties,
+                                        sampling_metadata.frequency_penalties,
+                                        sampling_metadata.repetition_penalties,
+                                        temp,
+                                    )
                                 )
                         elif (cap is not None and cap == hpu_sampler.TOPK_CAP and logits.shape[-1] >= cap
                               and k is not None):
                             if p is None:
                                 if no_pen:
-                                    sampled = self._topk_fn(logits, temp, k)
+                                    sampled = (self._topk_hashed_fn(logits, temp, k, row_seeds)
+                                               if use_hashed else self._topk_fn(logits, temp, k))
                                 else:
-                                    sampled = self._topk_pen_fn(
-                                        logits,
-                                        prompt_mask,
-                                        sampling_metadata.penalty_output_counts,
-                                        sampling_metadata.presence_penalties,
-                                        sampling_metadata.frequency_penalties,
-                                        sampling_metadata.repetition_penalties,
-                                        temp,
-                                        k,
+                                    sampled = (
+                                        self._topk_pen_hashed_fn(
+                                            logits,
+                                            prompt_mask,
+                                            sampling_metadata.penalty_output_counts,
+                                            sampling_metadata.presence_penalties,
+                                            sampling_metadata.frequency_penalties,
+                                            sampling_metadata.repetition_penalties,
+                                            temp,
+                                            k,
+                                            row_seeds,
+                                        ) if use_hashed else self._topk_pen_fn(
+                                            logits,
+                                            prompt_mask,
+                                            sampling_metadata.penalty_output_counts,
+                                            sampling_metadata.presence_penalties,
+                                            sampling_metadata.frequency_penalties,
+                                            sampling_metadata.repetition_penalties,
+                                            temp,
+                                            k,
+                                        )
                                     )
                             else:
                                 if no_pen:
-                                    sampled = self._topk_topp_fn(logits, temp, k, p)
+                                    sampled = (self._topk_topp_hashed_fn(logits, temp, k, p, row_seeds)
+                                               if use_hashed else self._topk_topp_fn(logits, temp, k, p))
                                 else:
-                                    sampled = self._topk_topp_pen_fn(
-                                        logits,
-                                        prompt_mask,
-                                        sampling_metadata.penalty_output_counts,
-                                        sampling_metadata.presence_penalties,
-                                        sampling_metadata.frequency_penalties,
-                                        sampling_metadata.repetition_penalties,
-                                        temp,
-                                        k,
-                                        p,
+                                    sampled = (
+                                        self._topk_topp_pen_hashed_fn(
+                                            logits,
+                                            prompt_mask,
+                                            sampling_metadata.penalty_output_counts,
+                                            sampling_metadata.presence_penalties,
+                                            sampling_metadata.frequency_penalties,
+                                            sampling_metadata.repetition_penalties,
+                                            temp,
+                                            k,
+                                            p,
+                                            row_seeds,
+                                        ) if use_hashed else self._topk_topp_pen_fn(
+                                            logits,
+                                            prompt_mask,
+                                            sampling_metadata.penalty_output_counts,
+                                            sampling_metadata.presence_penalties,
+                                            sampling_metadata.frequency_penalties,
+                                            sampling_metadata.repetition_penalties,
+                                            temp,
+                                            k,
+                                            p,
+                                        )
                                     )
                     if sampled is not None:
                         return SamplerOutput(sampled_token_ids=sampled, logprobs_tensors=None)

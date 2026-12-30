@@ -12,6 +12,7 @@ import math
 import os
 import threading
 import time
+import zlib
 from contextlib import suppress
 from tqdm import tqdm
 from dataclasses import dataclass, field, fields, replace
@@ -2056,6 +2057,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self.kv_connector: KVConnector = NO_OP_KV_CONNECTOR
         # Seeded generators of preempted requests, restored when they resume as new requests.
         self._preempted_generators: dict[str, torch.Generator] = {}
+        # Deterministic hashed Gumbel-max sampling & fused T>0 exact spec verification.
+        self._hashed_gumbel_enabled: bool = bool(gaudi_envs.VLLM_HPU_HASHED_GUMBEL)
+        self._req_gumbel_seed: dict[str, int] = {}
+        self._fast_stochastic_rej_graphs: dict[tuple, Any] = {}
+        self._sam_drafter: Optional[Any] = None
+        self._sam_prev_sampled_token_ids: Optional[torch.Tensor] = None
         # Async scheduling: the last step's sampled ids on CPU, its copy-ready event and the request -> row map.
         self._last_async_copy: Optional[tuple[torch.Tensor, torch.hpu.Event, dict[str, int]]] = None
         # Async scheduling: for each running request skipped while its last id was a placeholder, that step's CPU
@@ -2447,6 +2454,48 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             "Async scheduling supports speculative decoding only with DFlash or 1-4 draft tokens of an EAGLE-style drafter."
         assert not (self.use_async_spec_decode and self.use_contiguous_pa), \
             "Async scheduling with speculative decoding requires VLLM_CONTIGUOUS_PA=false."
+        # Shadow-view Suffix Automaton (raw + JSON-escape + unified-diff) paired with MTP.
+        # Under async spec decode, restrict to TP=1 so asynchronous output-thread timing cannot
+        # diverge across TP ranks. Initialized after use_async_spec_decode is set.
+        tp_size = getattr(self.parallel_config, "tensor_parallel_size", 1)
+        if (self.speculative_config is not None and self.speculative_config.use_eagle()
+                and gaudi_envs.VLLM_HPU_SAM_DRAFTER and (tp_size == 1 or not self.use_async_spec_decode)):
+            from vllm_gaudi.v1.spec_decode.hpu_sam_drafter import HpuSamDrafter
+            sam_tokenizer = None
+            if not getattr(self.model_config, "skip_tokenizer_init", False):
+                try:
+                    if getattr(self.model_config, "tokenizer_mode", "auto") == "auto":
+                        from transformers import AutoTokenizer
+                        sam_tokenizer = AutoTokenizer.from_pretrained(
+                            self.model_config.tokenizer,
+                            revision=self.model_config.tokenizer_revision,
+                            trust_remote_code=self.model_config.trust_remote_code,
+                            use_fast=True,
+                        )
+                    else:
+                        from vllm.tokenizers import get_tokenizer
+                        sam_tokenizer = get_tokenizer(
+                            self.model_config.tokenizer,
+                            revision=self.model_config.tokenizer_revision,
+                            tokenizer_mode=self.model_config.tokenizer_mode,
+                            trust_remote_code=self.model_config.trust_remote_code,
+                        )
+                except Exception as exc:
+                    if tp_size > 1:
+                        raise
+                    logger.warning("SAM drafter shadow-view tokenizer init failed (%s); using raw token SAM only.", exc)
+                    sam_tokenizer = None
+            compile_sam = (
+                (lambda fn: torch.compile(fn, backend="hpu_backend", dynamic=False))
+                if self._can_compile_prep_graph() else None
+            )
+            self._sam_drafter = HpuSamDrafter(
+                device=self.device,
+                tokenizer=sam_tokenizer,
+                min_match=gaudi_envs.VLLM_HPU_SAM_MIN_MATCH,
+                compile_fn=compile_sam,
+            )
+            self._may_truncate_drafts = True
         self.mem_margin = None
         self.use_merged_prefill = get_config().merged_prefill
 
@@ -3648,6 +3697,213 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self._warmed_fast_greedy_rej_keys.add(key)
         return out
 
+    def _prepare_hashed_gumbel_inputs(
+        self,
+        req_ids: Optional[list[str]],
+        pad_to: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(req_seeds_dev, host_pos_dev)`` as ``[pad_to]`` int32 tensors on HPU.
+
+        Hashes by exact target token index:
+          - Prefill (``nct < npt``): ``npt`` (prefix-cache & chunked-prefill invariant, predicts token ``P``).
+          - Decode (``nct >= npt``): ``nct + 1`` (predicts token ``nct + 1``, adjusted on device by ``_async_spec_delta``).
+        This avoids any prefill / first-decode collision (``P`` vs ``P + 1``) and aligns preemption recompute.
+        """
+        seeds = [0] * pad_to
+        positions = [0] * pad_to
+        if req_ids:
+            req_id_to_index = self.input_batch.req_id_to_index
+            nct = self.input_batch.num_computed_tokens_cpu
+            npt = self.input_batch.num_prompt_tokens
+            limit = min(len(req_ids), pad_to)
+            for i in range(limit):
+                rid = req_ids[i]
+                seeds[i] = self._req_gumbel_seed.get(rid, zlib.crc32(rid.encode("utf-8")) & 0x7FFFFFFF)
+                idx = req_id_to_index.get(rid)
+                if idx is not None:
+                    nct_i = int(nct[idx])
+                    npt_i = int(npt[idx])
+                    positions[i] = npt_i if nct_i < npt_i else nct_i + 1
+                elif rid in self.requests:
+                    rs = self.requests[rid]
+                    nct_i = int(rs.num_computed_tokens)
+                    npt_i = int(rs.num_prompt_tokens)
+                    positions[i] = npt_i if nct_i < npt_i else nct_i + 1
+        seeds_dev = async_h2d_copy(torch.tensor(seeds, dtype=torch.int32), device=self.device)
+        pos_dev = async_h2d_copy(torch.tensor(positions, dtype=torch.int32), device=self.device)
+        return seeds_dev, pos_dev
+
+    def _fast_stochastic_rejection_sample(
+        self,
+        spec_decode_metadata: SpecDecodeMetadata,
+        logits: torch.Tensor,
+        sampling_metadata: SamplingMetadata,
+        decode_req_ids: list[str],
+    ) -> Optional[torch.Tensor]:
+        """Single-graph compiled T>0 exact rejection sampler using deterministic hashed Gumbel noise.
+
+        Covers both top-k capped batches (e.g. Qwen4 default top_k=20, top_p=0.95 — zero 248K sort,
+        zero full-vocab FP32 cast/clone) and pure-temperature batches (top_k=None, top_p=None — zero
+        sort, inline hashed Gumbel), including mixed greedy + T>0 batches and seeded requests.
+        """
+        has_active_non_argmax_lp = any(
+            (bool(getattr(p, "min_toks", True)) if isinstance(p, MinTokensLogitsProcessor) else True)
+            for p in sampling_metadata.logitsprocs.non_argmax_invariant
+        )
+        if (not self._hashed_gumbel_enabled or not self._can_compile_prep_graph() or logits.device.type != "hpu"
+                or sampling_metadata.all_greedy or sampling_metadata.temperature is None
+                or not sampling_metadata.no_penalties
+                or bool(sampling_metadata.bad_words_token_ids)
+                or sampling_metadata.allowed_token_ids_mask is not None
+                or sampling_metadata.max_num_logprobs is not None
+                or bool(sampling_metadata.logprob_token_ids)
+                or has_active_non_argmax_lp
+                or bool(sampling_metadata.logitsprocs.argmax_invariant)
+                or bool(self.input_batch.min_p_reqs)
+                or getattr(self.rejection_sampler, "use_fp64_gumbel", False)
+                or getattr(self.rejection_sampler, "synthetic_mode", False)
+                or getattr(self.rejection_sampler, "use_fly", False)):
+            return None
+        holder = getattr(sampling_metadata, "thinking_budget_state_holder", None)
+        if holder is not None and holder.has_tracked_requests():
+            return None
+
+        num_draft_tokens = spec_decode_metadata.num_draft_tokens
+        num_seqs = len(num_draft_tokens)
+        if num_seqs <= 0 or logits.dim() != 2 or (logits.shape[0] % num_seqs) != 0:
+            return None
+        max_spec_len = logits.shape[0] // num_seqs - 1
+        draft_token_ids = spec_decode_metadata.draft_token_ids
+        if max_spec_len < 1 or draft_token_ids.numel() != num_seqs * max_spec_len:
+            return None
+        if sampling_metadata.temperature.shape[0] != num_seqs:
+            return None
+
+        vocab_size = logits.shape[-1]
+        cap = hpu_sampler.TOPK_CAP
+        # Determine regime on host (zero sync):
+        #   Regime A ("capped"): every stochastic decode request has 0 < top_k <= TOPK_CAP (and vocab >= cap).
+        #   Regime B ("temp"):   no top_k and no top_p active (pure temperature).
+        req_id_to_index = self.input_batch.req_id_to_index
+        if not decode_req_ids:
+            return None
+        all_random_capped = (cap > 0 and vocab_size >= cap and sampling_metadata.top_k is not None)
+        if all_random_capped:
+            for rid in decode_req_ids:
+                idx = req_id_to_index.get(rid)
+                if idx is None:
+                    all_random_capped = False
+                    break
+                if rid in self.input_batch.greedy_reqs:
+                    continue
+                k_val = int(self.input_batch.top_k_cpu[idx])
+                if not (0 < k_val <= cap):
+                    all_random_capped = False
+                    break
+        pure_temp = (not all_random_capped and sampling_metadata.top_k is None and sampling_metadata.top_p is None)
+        if not all_random_capped and not pure_temp:
+            return None
+
+        nd_key = tuple(num_draft_tokens)
+        num_drafts_dev = self._spec_num_drafts_device_cache.get(nd_key)
+        if num_drafts_dev is None:
+            num_drafts_dev = async_h2d_copy(
+                torch.tensor(num_draft_tokens, dtype=torch.int32).view(num_seqs, 1),
+                device=logits.device,
+            )
+            if not self.warmup_mode:
+                if len(self._spec_num_drafts_device_cache) >= 64:
+                    self._spec_num_drafts_device_cache.clear()
+                self._spec_num_drafts_device_cache[nd_key] = num_drafts_dev
+
+        req_seeds_dev, host_pos_dev = self._prepare_hashed_gumbel_inputs(decode_req_ids, num_seqs)
+        if self._async_spec_delta is not None and self._async_spec_delta.shape[0] >= num_seqs:
+            delta_dev = self._async_spec_delta[:num_seqs]
+        else:
+            delta_dev = torch.zeros((num_seqs, ), dtype=torch.int32, device=logits.device)
+
+        def _norm_t(t: torch.Tensor) -> torch.Tensor:
+            return t.clone() if (t.storage_offset() != 0 or not t.is_contiguous()) else t
+
+        logits = _norm_t(logits)
+        draft_token_ids = _norm_t(draft_token_ids)
+        temp_dev = _norm_t(sampling_metadata.temperature)
+        delta_dev = _norm_t(delta_dev)
+        if all_random_capped:
+            top_k_dev = sampling_metadata.top_k
+            assert top_k_dev is not None
+            top_k_dev = _norm_t(top_k_dev)
+            top_p_dev = _norm_t(sampling_metadata.top_p) if sampling_metadata.top_p is not None else None
+            has_top_p = top_p_dev is not None
+            key = (
+                "capped",
+                tuple(logits.shape),
+                logits.dtype,
+                tuple(draft_token_ids.shape),
+                draft_token_ids.dtype,
+                temp_dev.dtype,
+                top_k_dev.dtype,
+                top_p_dev.dtype if has_top_p else None,
+                delta_dev.dtype,
+                num_seqs,
+                max_spec_len,
+                cap,
+                has_top_p,
+            )
+            fn = self._fast_stochastic_rej_graphs.get(key)
+            if fn is None:
+                if has_top_p:
+                    raw_fn = (lambda l, d, nd, t, tk, tp, rs, hp, dl, _ns=num_seqs, _msl=max_spec_len, _c=cap:
+                              hpu_sampler.fast_capped_rejection_sample_impl(
+                                  l, d, nd, t, tk, tp, rs, hp, dl, _ns, _msl, _c))
+                else:
+                    raw_fn = (lambda l, d, nd, t, tk, rs, hp, dl, _ns=num_seqs, _msl=max_spec_len, _c=cap:
+                              hpu_sampler.fast_capped_rejection_sample_impl(
+                                  l, d, nd, t, tk, None, rs, hp, dl, _ns, _msl, _c))
+                # Distinct code object per key prevents Dynamo recompile_limit collisions across batch sizes.
+                raw_fn = types.FunctionType(
+                    raw_fn.__code__.replace(co_name=f"fast_capped_rej_{len(self._fast_stochastic_rej_graphs)}"),
+                    raw_fn.__globals__,
+                    raw_fn.__name__,
+                    raw_fn.__defaults__,
+                    raw_fn.__closure__,
+                )
+                fn = torch.compile(raw_fn, backend="hpu_backend", dynamic=False)
+                self._fast_stochastic_rej_graphs[key] = fn
+            out = (fn(logits, draft_token_ids, num_drafts_dev, temp_dev, top_k_dev, top_p_dev,
+                      req_seeds_dev, host_pos_dev, delta_dev)
+                   if has_top_p else
+                   fn(logits, draft_token_ids, num_drafts_dev, temp_dev, top_k_dev,
+                      req_seeds_dev, host_pos_dev, delta_dev))
+            return out
+
+        key = (
+            "temp",
+            tuple(logits.shape),
+            logits.dtype,
+            tuple(draft_token_ids.shape),
+            draft_token_ids.dtype,
+            temp_dev.dtype,
+            delta_dev.dtype,
+            num_seqs,
+            max_spec_len,
+        )
+        fn = self._fast_stochastic_rej_graphs.get(key)
+        if fn is None:
+            raw_fn = (lambda l, d, nd, t, rs, hp, dl, _ns=num_seqs, _msl=max_spec_len:
+                      hpu_sampler.fast_temp_rejection_sample_impl(l, d, nd, t, rs, hp, dl, _ns, _msl))
+            raw_fn = types.FunctionType(
+                raw_fn.__code__.replace(co_name=f"fast_temp_rej_{len(self._fast_stochastic_rej_graphs)}"),
+                raw_fn.__globals__,
+                raw_fn.__name__,
+                raw_fn.__defaults__,
+                raw_fn.__closure__,
+            )
+            fn = torch.compile(raw_fn, backend="hpu_backend", dynamic=False)
+            self._fast_stochastic_rej_graphs[key] = fn
+        out = fn(logits, draft_token_ids, num_drafts_dev, temp_dev, req_seeds_dev, host_pos_dev, delta_dev)
+        return out
+
     @staticmethod
     def _as_spec_rows(token_ids: torch.Tensor, num_rows: int, width: int) -> torch.Tensor:
         """The first num_rows rows of sampled tokens as [num_rows, width] int32.
@@ -3681,6 +3937,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         governor = getattr(self, "_spec_governor", None)
         if governor is not None and not governor.enabled:
             governor = None
+        sam_drafter = getattr(self, "_sam_drafter", None)
+        sam_step_seq = sam_drafter.mark_async_step_submitted(req_id_to_index) if sam_drafter is not None else 0
         gdn_spec_tokens = int(getattr(self, "_gdn_spec_tokens", getattr(self, "_gdn_rows_per_req", 1)))
         gdn_replay_enabled = bool(getattr(self, "_gdn_replay_enabled", False))
         drafts_copy = None if prev_num_drafts is None else prev_num_drafts.tolist()
@@ -3690,6 +3948,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         rows = list(req_id_to_index.items())
 
         def record(valid_rows: list[list[int]], resume: Optional[list[int]] = None) -> None:
+            sam_entries: list[tuple[str, list[int]]] = []
             for req_id, row in rows:
                 if row < len(valid_rows) and req_id in requests:
                     n_valid = max(len(valid_rows[row]), 1)
@@ -3707,12 +3966,20 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     if (governor is not None and req_id not in paused_req_ids
                             and drafts_copy is not None and row < len(drafts_copy) and drafts_copy[row] > 0):
                         governor.observe(req_id, n_valid, int(drafts_copy[row]))
+                    if sam_drafter is not None and valid_rows[row]:
+                        sam_entries.append((req_id, valid_rows[row]))
+            if sam_drafter is not None:
+                # Atomic step-level enqueue (even when empty) so _last_ingested_seq advances once per step.
+                sam_drafter.enqueue_confirmed_step(sam_step_seq, sam_entries)
 
         return record
 
     def _reset_async_spec_state(self) -> None:
         """Forget the previous step's results (e.g. those of warmup's dummy requests)."""
         self.input_batch.prev_sampled_token_ids = None
+        self._sam_prev_sampled_token_ids = None
+        if self._sam_drafter is not None:
+            self._sam_drafter.reset_async_state()
         self.input_batch.prev_req_id_to_index = None
         self._async_spec_prev_num_valid = None
         self._async_spec_prev_num_drafts = None
@@ -3982,7 +4249,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if self._draft_kv_cache_views:
             logger.info("Draft KV cache layers in the target attention group: %s", sorted(self._draft_kv_cache_views))
 
-    def _update_states(self, scheduler_output: "SchedulerOutput") -> bool:
+    def _update_states(self, scheduler_output: "SchedulerOutput", warmup_mode: bool = False) -> bool:
         """Update the cached states and the persistent batch with the scheduler
         output.
 
@@ -4010,9 +4277,13 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self._mtp_kv_dirty_reqs.discard(req_id)
             self._spec_governor_next_paused.discard(req_id)
             self._spec_governor.drop(req_id)
+            if self._sam_drafter is not None:
+                # Drop on both finish AND preemption so resumed requests rebuild cleanly from full prompt_token_ids.
+                self._sam_drafter.remove_request(req_id)
             # A request both preempted and finished in this step (e.g. aborted after a cache reset) is finished.
             if req_id in scheduler_output.finished_req_ids:
                 self._preempted_generators.pop(req_id, None)
+                self._req_gumbel_seed.pop(req_id, None)
             elif req_state is not None and req_state.generator is not None:
                 self._preempted_generators[req_id] = req_state.generator
         # A dropped request may come back in this same step; its previous-step row must not be scattered into it.
@@ -4128,6 +4399,23 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 sampling_params.sampling_type == SamplingType.RANDOM_SEED:
                 generator = torch.Generator(device=self.device)
                 generator.manual_seed(sampling_params.seed)
+            if sampling_params is not None and sampling_params.seed is not None:
+                s = int(sampling_params.seed)
+                self._req_gumbel_seed[req_id] = (s ^ (s >> 31)) & 0x7FFFFFFF
+            elif req_id not in self._req_gumbel_seed:
+                # Derive default seed deterministically from req_id so all TP ranks agree with zero sync.
+                self._req_gumbel_seed[req_id] = zlib.crc32(req_id.encode("utf-8")) & 0x7FFFFFFF
+            # Non-empty only for a request resumed after preemption.
+            restored_outputs = (
+                list(new_req_data.prefill_token_ids[new_req_data.prompt_len:])
+                if new_req_data.prefill_token_ids else []
+            )
+            if self._sam_drafter is not None and not warmup_mode and new_req_data.prompt_token_ids:
+                self._sam_drafter.register_request(
+                    req_id,
+                    new_req_data.prompt_token_ids,
+                    output_token_ids=restored_outputs or None,
+                )
             if pooling_params:
                 assert (task := pooling_params.task) is not None, ("You did not set `task` in the API")
 
@@ -4145,8 +4433,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 generator=generator,
                 block_ids=new_req_data.block_ids,
                 num_computed_tokens=new_req_data.num_computed_tokens,
-                # Non-empty only for a request resumed after preemption.
-                output_token_ids=list(new_req_data.prefill_token_ids[new_req_data.prompt_len:]),
+                output_token_ids=restored_outputs,
                 lora_request=new_req_data.lora_request,
             )
 
@@ -4195,6 +4482,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             num_output_tokens = req_data.num_output_tokens[i]
             if is_last_rank and num_output_tokens < len(req_state.output_token_ids):
                 del req_state.output_token_ids[num_output_tokens:]
+                if self._sam_drafter is not None and not warmup_mode and req_state.prompt_token_ids:
+                    self._sam_drafter.register_request(
+                        req_id,
+                        req_state.prompt_token_ids,
+                        output_token_ids=req_state.output_token_ids or None,
+                    )
                 if req_index is not None:
                     # The request's own prompt length: the row's num_prompt_tokens may already include outputs.
                     num_tokens = req_state.num_prompt_tokens + num_output_tokens
@@ -7926,13 +8219,33 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                       logits_device: torch.Tensor,
                       request_ids: Optional[list[str]] = None,
                       pad_to: Optional[int] = None,
-                      logits_requests=None) -> tuple[torch.Tensor, SamplingMetadata]:
+                      logits_requests=None,
+                      async_spec_delta: Optional[torch.Tensor] = None) -> tuple[torch.Tensor, SamplingMetadata]:
         htorch.core.mark_step()
         # Async scheduling: repair -1 placeholders before penalties read them.
         self.input_batch.update_async_output_token_ids(self._async_spec_prev_num_slots())
         sampling_metadata = self._prepare_sampling(batch_changed, request_ids, pad_to, logits_requests)
         self.sampler.topk_topp_sampler.hpu_topk_cap = hpu_sampler.topk_cap(self.input_batch)
-        sampler_output = self.sampler(logits=logits_device, sampling_metadata=sampling_metadata)
+        if self._hashed_gumbel_enabled and not sampling_metadata.all_greedy:
+            req_list = list(request_ids) if request_ids is not None else list(self.requests.keys())
+            if logits_requests and len(req_list) > len(logits_requests):
+                req_list = [rid for rid in req_list if rid in logits_requests]
+            req_seeds_dev, host_pos_dev = self._prepare_hashed_gumbel_inputs(req_list, logits_device.shape[0])
+            if async_spec_delta is not None and async_spec_delta.numel() > 0:
+                n_d = min(int(async_spec_delta.shape[0]), int(host_pos_dev.shape[0]))
+                if n_d == host_pos_dev.shape[0]:
+                    host_pos_dev = (host_pos_dev - async_spec_delta[:n_d].to(torch.int32)).clamp(min=0)
+                else:
+                    delta_pad = torch.zeros_like(host_pos_dev)
+                    delta_pad[:n_d] = async_spec_delta[:n_d].to(torch.int32)
+                    host_pos_dev = (host_pos_dev - delta_pad).clamp(min=0)
+            self.sampler.topk_topp_sampler.hpu_hashed_seeds = hpu_sampler.mix_seed_step(req_seeds_dev, host_pos_dev)
+        else:
+            self.sampler.topk_topp_sampler.hpu_hashed_seeds = None
+        try:
+            sampler_output = self.sampler(logits=logits_device, sampling_metadata=sampling_metadata)
+        finally:
+            self.sampler.topk_topp_sampler.hpu_hashed_seeds = None
         htorch.core.mark_step()
         return sampler_output, sampling_metadata
 
@@ -8031,7 +8344,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self._finalize_async_spec_step()
         self.run_defragmenter(scheduler_output, warmup_mode)
 
-        batch_changed = self._update_states(scheduler_output)
+        batch_changed = self._update_states(scheduler_output, warmup_mode=warmup_mode)
         if getattr(scheduler_output, "kv_cache_block_copies", None) and not warmup_mode:
             self._execute_kv_cache_block_copies(scheduler_output)
         if self.use_async_spec:
@@ -8477,9 +8790,11 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     ##### Sampling Start #####
                     spec_decode_metadata = decode_data.spec_decode_metadata
                     if spec_decode_metadata is None:
-                        sampler_output, sampling_metadata = self._run_sampling(batch_changed, logits_device,
+                        sampler_output, sampling_metadata = self._run_sampling(batch_changed,
+                                                                               logits_device,
                                                                                pd_info.decode_req_ids,
-                                                                               logits_device.shape[0])
+                                                                               logits_device.shape[0],
+                                                                               async_spec_delta=self._async_spec_delta)
                         decode_sampled_token_ids.append(sampler_output.sampled_token_ids.flatten())
                         logprobs_segments.append((list(pd_info.decode_req_ids), sampler_output.logprobs_tensors))
                     else:
@@ -8508,21 +8823,59 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                             logits_device,
                             sampling_metadata,
                         )
+                        if fast_sampled_ids is None:
+                            fast_sampled_ids = self._fast_stochastic_rejection_sample(
+                                spec_decode_metadata,
+                                logits_device,
+                                sampling_metadata,
+                                pd_info.decode_req_ids,
+                            )
                         if fast_sampled_ids is not None:
                             sampled_token_ids = fast_sampled_ids
                         else:
                             if hasattr(self.sampler, 'topk_topp_sampler'):
                                 self.sampler.topk_topp_sampler.hpu_topk_cap = hpu_sampler.topk_cap(self.input_batch)
+                            # Attach deterministic hashed seeds for fallback rejection sampling as well.
+                            fallback_sm = sampling_metadata
+                            if (self._hashed_gumbel_enabled and not warmup_mode
+                                    and not sampling_metadata.all_greedy):
+                                n_seqs_fb = len(spec_decode_metadata.num_draft_tokens)
+                                max_k_fb = spec_decode_metadata.draft_token_ids.numel() // max(1, n_seqs_fb)
+                                rs_dev, hp_dev = self._prepare_hashed_gumbel_inputs(pd_info.decode_req_ids, n_seqs_fb)
+                                dl_dev = (self._async_spec_delta[:n_seqs_fb]
+                                          if (self._async_spec_delta is not None
+                                              and self._async_spec_delta.shape[0] >= n_seqs_fb)
+                                          else torch.zeros((n_seqs_fb, ), dtype=torch.int32, device=logits_device.device))
+                                tp_dev = (hp_dev - dl_dev.to(torch.int32)).clamp(min=0).view(n_seqs_fb, 1)
+                                col_fb = torch.arange(max_k_fb + 1, dtype=torch.int32,
+                                                      device=logits_device.device).view(1, max_k_fb + 1)
+                                all_rs = hpu_sampler.mix_seed_step(rs_dev.view(n_seqs_fb, 1), tp_dev + col_fb)
+                                if hasattr(self.sampler, 'topk_topp_sampler'):
+                                    nd_fb = torch.tensor(spec_decode_metadata.num_draft_tokens,
+                                                         dtype=torch.int32).clamp(min=0, max=max_k_fb)
+                                    b_col_fb = async_h2d_copy(
+                                        torch.arange(n_seqs_fb, dtype=torch.int32) * (max_k_fb + 1) + nd_fb,
+                                        device=logits_device.device,
+                                    )
+                                    self.sampler.topk_topp_sampler.hpu_hashed_seeds = (
+                                        all_rs.reshape(n_seqs_fb * (max_k_fb + 1)).index_select(0, b_col_fb).contiguous()
+                                    )
+                                fallback_sm = replace(sampling_metadata,
+                                                      hpu_draft_row_seeds=all_rs[:, :max_k_fb].contiguous())
                             # Pass raw spec_decode_metadata with -1 sentinels directly: hpu_rejection_sampler
                             # natively clamps gather indices, rejects <0 drafts, and samples from the exact
                             # unmasked target distribution (including token 0). Cap defensively past first -1.
                             raw_draft_ids = spec_decode_metadata.draft_token_ids
-                            sampler_output = self.rejection_sampler(
-                                spec_decode_metadata,
-                                None,  # draft_probs
-                                logits_device,
-                                sampling_metadata,
-                            )
+                            try:
+                                sampler_output = self.rejection_sampler(
+                                    spec_decode_metadata,
+                                    None,  # draft_probs
+                                    logits_device,
+                                    fallback_sm,
+                                )
+                            finally:
+                                if hasattr(self.sampler, 'topk_topp_sampler'):
+                                    self.sampler.topk_topp_sampler.hpu_hashed_seeds = None
                             sampled_token_ids = _cap_sampled_tokens_for_truncated_drafts(
                                 sampler_output.sampled_token_ids, raw_draft_ids)
                             if sampler_output.logprobs_tensors is not None:
@@ -8604,8 +8957,14 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             logits = torch.cat(logits_decode + logits_prompt, dim=0)
             row_req_ids = structured_decode_req_ids + list(prefill_sampled_requests)
             self.apply_grammar_bitmask(grammar_output, logits, {req_id: (i, 1) for i, req_id in enumerate(row_req_ids)})
-            # Sampling metadata in the same row order.
-            sampler_output, _sampling_metadata = self._run_sampling(batch_changed, logits, row_req_ids, logits.shape[0])
+            # Sampling metadata in the same row order; apply async_spec_delta only to the leading decode rows.
+            struct_delta = (self._async_spec_delta[:len(structured_decode_req_ids)]
+                            if (self._async_spec_delta is not None and structured_decode_req_ids) else None)
+            sampler_output, _sampling_metadata = self._run_sampling(batch_changed,
+                                                                    logits,
+                                                                    row_req_ids,
+                                                                    logits.shape[0],
+                                                                    async_spec_delta=struct_delta)
             num_structured_decodes = len(structured_decode_req_ids)
             # Deal with the case of incomplete prompt
             for i in range(num_structured_decodes, logits.shape[0]):
@@ -8664,6 +9023,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         if async_spec_step:
             pass  # the host bookkeeping runs at the start of the next step (_finalize_async_spec_step)
         elif use_async_output:
+            # Stash step t-1's device sampled tokens before overwriting, so 2-step pipelined
+            # SAM+MTP blending (batch_queue_size=2) can verify step t-1 on device without D2H sync.
+            self._sam_prev_sampled_token_ids = self.input_batch.prev_sampled_token_ids
             self.input_batch.prev_sampled_token_ids = sampled_token_ids.flatten()
             # self.input_batch.prev_sampled_token_ids_invalid_indices
             invalid_req_indices_set = set(self.invalid_req_indices)
@@ -8787,6 +9149,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 req_id = self.input_batch.req_ids[req_idx]
                 req_state = self.requests[req_id]
                 req_state.output_token_ids.extend(sampled_ids)
+                if self._sam_drafter is not None and not warmup_mode:
+                    self._sam_drafter.extend_sync(req_id, sampled_ids)
         elif self._mamba_spec_decode:
             # With async scheduling, decodes' counts come with the async output
             # (_async_spec_accepted_recorder); prefill chunks clear their state col.
@@ -8815,7 +9179,8 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                                              non_flattened_hidden_states_prefills, sample_hidden_states_prefills,
                                              aux_hidden_states_prefills, num_decodes,
                                              prefill_data if num_prefills > 0 else None,
-                                             decode_data if num_decodes > 0 else None))
+                                             decode_data if num_decodes > 0 else None,
+                                             warmup_mode=warmup_mode))
         ################## Spec Decode end ##################
 
         # Create output.
@@ -8869,8 +9234,9 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     self._async_spec_prev_num_drafts,
                     cur_step_governor_paused,
                     committed_gdn_reqs=frozenset(cur_step_committed_gdn),
-                ) if self.use_async_spec_decode and (
+                ) if not warmup_mode and self.use_async_spec_decode and (
                     self._mamba_spec_decode or self._use_compact_gdn_spec() or self._spec_governor.enabled
+                    or self._sam_drafter is not None
                 ) else None,
                 resume_valid=self._async_spec_prev_resume_valid
                 if self.use_async_spec_decode and self._mamba_spec_decode and self.use_prefix_caching else None,
@@ -11959,6 +12325,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         num_decodes: Optional[int] = None,
         prefill_data: Optional[PrefillInputData] = None,
         decode_data: Optional[DecodeInputData] = None,
+        warmup_mode: bool = False,
     ) -> Union[list[list[int]], torch.Tensor]:
         if self.speculative_config.method == "ngram":
             assert isinstance(self.drafter, NgramProposer)
@@ -11979,6 +12346,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     aux_hidden_states,
                     num_decodes,
                     decode_data,
+                    warmup_mode=warmup_mode,
                 )
             # handle prefill
             if prefill_data is not None:
@@ -12129,8 +12497,10 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         aux_hidden_states: Optional[torch.Tensor],
         num_decodes: int,
         decode_data: DecodeInputData,
+        warmup_mode: bool = False,
     ):
         num_spec_tokens = self.speculative_config.num_speculative_tokens
+        in_warmup = warmup_mode or self.warmup_mode
         if decode_data.spec_decode_metadata is None:
             # No sequence scheduled any spec decode tokens
             # This happens at the end of decoding (or when sync governor paused all reqs)
@@ -12216,6 +12586,19 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         draft_token_ids = self.drafter.propose(target_token_ids, target_positions, target_hidden_states,
                                                last_token_indices, common_attn_metadata, decode_block_table, self)
 
+        # Blend SAM drafts on the bucket-aligned padded tensor BEFORE slicing [:num_decodes]
+        # so compiled HPU graphs stay keyed by decode bucket size rather than arbitrary num_decodes.
+        if self._sam_drafter is not None and not in_warmup and num_decodes > 0:
+            sam_req_ids = self.input_batch.req_ids[:num_decodes]
+            if self.use_async_spec_decode:
+                draft_token_ids = self._sam_drafter.maybe_blend_async(
+                    sam_req_ids,
+                    draft_token_ids,
+                    decode_sampled_token_ids_tensor,
+                    prev_sampled_toks=self._sam_prev_sampled_token_ids,
+                )
+            else:
+                draft_token_ids = self._sam_drafter.maybe_blend_sync(sam_req_ids, draft_token_ids)
         draft_token_ids = draft_token_ids[:num_decodes]
         if paused_flags is not None and any(paused_flags):
             keep_i32 = async_h2d_copy(

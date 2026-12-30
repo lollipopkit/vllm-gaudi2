@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     VLLM_HPU_CGUID_DYNAMIC_QUANT_MAX_ROWS: int = 32
     VLLM_HPU_FP8_LM_HEAD: bool = False
     VLLM_HPU_SAMPLER_TOPK_CAP: int = 64
+    VLLM_HPU_HASHED_GUMBEL: bool = True
     VLLM_HPU_GDN_PREFILL_TUNING: str = ""
     VLLM_HPU_GDN_TPC_DECODE: bool = False
     VLLM_HPU_GDN_REPLAY_SSM: bool = True
@@ -39,6 +40,9 @@ if TYPE_CHECKING:
     VLLM_HPU_SPEC_GOV_MIN_ACC: float = 0.35
     VLLM_HPU_SPEC_GOV_COOLDOWN: int = 16
     VLLM_HPU_SPEC_GOV_MAX_BATCH: int = 0
+    VLLM_HPU_SAM_DRAFTER: bool = True
+    VLLM_HPU_SAM_MIN_MATCH: int = 3
+    VLLM_HPU_MTP_MAX_STEPS: int = 0
     VLLM_HPU_GAUDI2_FP8_TPC: bool = True
     VLLM_HPU_GAUDI2_FP8_TPC_TORCH_LIB: str = ""
     VLLM_HPU_GAUDI2_FP8_TPC_MIN_ROWS: int = 1
@@ -189,6 +193,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # request's top_k <= N; 0 disables (native full sort).
     "VLLM_HPU_SAMPLER_TOPK_CAP":
     lambda: int(os.getenv("VLLM_HPU_SAMPLER_TOPK_CAP", "64")),
+    # Deterministic counter-based hashed Gumbel-max sampling and fused compiled T>0 exact spec verify.
+    "VLLM_HPU_HASHED_GUMBEL":
+    lambda: _bool_env("VLLM_HPU_HASHED_GUMBEL", "true"),
     # JSON object merged into the promoted GDN prefill tactic's tuning, e.g. '{"compute_dtype": "bfloat16"}'
     # (A/B of tactic knobs without editing the manifest).
     "VLLM_HPU_GDN_PREFILL_TUNING":
@@ -213,6 +220,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     lambda: int(os.getenv("VLLM_HPU_SPEC_GOV_COOLDOWN", "16")),
     "VLLM_HPU_SPEC_GOV_MAX_BATCH":
     lambda: int(os.getenv("VLLM_HPU_SPEC_GOV_MAX_BATCH", "0")),
+    # Shadow-view Suffix Automaton (raw + JSON-escape + unified-diff) paired with MTP.
+    "VLLM_HPU_SAM_DRAFTER":
+    lambda: _bool_env("VLLM_HPU_SAM_DRAFTER", "true"),
+    "VLLM_HPU_SAM_MIN_MATCH":
+    lambda: int(os.getenv("VLLM_HPU_SAM_MIN_MATCH", "3")),
+    # Optional cap on MTP sequential draft steps when num_speculative_tokens > cap (0 = full K).
+    # Remaining slots are padded with -1 for MTP and filled by SAM on suffix hit.
+    "VLLM_HPU_MTP_MAX_STEPS":
+    lambda: int(os.getenv("VLLM_HPU_MTP_MAX_STEPS", "0")),
     # Custom Gaudi2 FP8/GDN/ShortConv TPC kernels (tpc/): fused Add+RMSNorm+FP8, SandwichRMSNorm+FP8,
     # SiluAndMul+FP8, GDN prep/gated-norm, and LFM3 ShortConv decode. Activates only on Gaudi2 when the
     # custom kernel library is on GC_KERNEL_PATH and tpc/torch/gaudi2_fp8_tpc*.so is built.

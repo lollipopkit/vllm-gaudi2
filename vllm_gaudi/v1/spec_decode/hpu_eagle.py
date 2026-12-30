@@ -264,9 +264,15 @@ class HpuEagleProposer(EagleProposer):
                         qsa_block_table_dev=prepared_step_bt[0])
                 else:
                     common_attn_metadata.qsa_block_table_dev = prepared_step_bt[0]
-        use_fused_k1 = (self.num_speculative_tokens == 1 and last_token_indices.numel() > 0
+        mtp_max_steps = int(gaudi_envs.VLLM_HPU_MTP_MAX_STEPS)
+        eff_mtp_steps = (min(self.num_speculative_tokens, mtp_max_steps)
+                         if mtp_max_steps > 0 else self.num_speculative_tokens)
+        num_extra_steps = max(0, eff_mtp_steps - 1)
+        pad_tail_steps = self.num_speculative_tokens - eff_mtp_steps
+
+        use_fused_k1 = (eff_mtp_steps == 1 and last_token_indices.numel() > 0
                         and getattr(inner_model, "supports_fused_k1_argmax", False))
-        use_fused_step_next = (self.num_speculative_tokens >= 2 and last_token_indices.numel() > 0
+        use_fused_step_next = (eff_mtp_steps >= 2 and last_token_indices.numel() > 0
                                and getattr(inner_model, "supports_fused_step_with_next", False))
         want_qsa_reuse = (
             use_fused_step_next
@@ -298,14 +304,21 @@ class HpuEagleProposer(EagleProposer):
                            and not getattr(model_runner, "warmup_mode", False))
         ret_hidden_states = self.model(**model_kwargs)
         if use_fused_k1:
+            k1_out: torch.Tensor | None = None
             if (use_conf_stop and isinstance(ret_hidden_states, tuple) and len(ret_hidden_states) == 2
                     and ret_hidden_states[0].dim() == 1):
                 d0, c0 = ret_hidden_states
                 keep0 = (c0 >= conf_threshold).to(torch.int32)
-                return (d0.to(torch.int32) * keep0 + (keep0 - 1)).view(-1, 1)
-            if (isinstance(ret_hidden_states, torch.Tensor) and ret_hidden_states.dim() == 1
+                k1_out = (d0.to(torch.int32) * keep0 + (keep0 - 1)).view(-1, 1)
+            elif (isinstance(ret_hidden_states, torch.Tensor) and ret_hidden_states.dim() == 1
                     and ret_hidden_states.dtype in (torch.int32, torch.int64)):
-                return ret_hidden_states.view(-1, 1)
+                k1_out = ret_hidden_states.view(-1, 1)
+            if k1_out is not None:
+                if pad_tail_steps > 0:
+                    neg_pad = torch.full((k1_out.shape[0], pad_tail_steps), -1,
+                                         dtype=k1_out.dtype, device=k1_out.device)
+                    return torch.cat([k1_out, neg_pad], dim=1)
+                return k1_out
 
         reused_qsa_state: tuple[torch.Tensor, torch.Tensor] | None = None
         expected_next_lens = (4, 6) if use_conf_stop else (3, 5)
@@ -407,13 +420,19 @@ class HpuEagleProposer(EagleProposer):
         else:
             draft_token_ids_list = [draft_token_ids]
 
-        num_extra_steps = self.num_speculative_tokens - 1
         active_conf_rows = (min(batch_size, int(block_table_cpu_tensor.shape[0]))
                             if block_table_cpu_tensor.numel() > 0 else batch_size)
         if (conf_early_exit and cum_conf is not None and batch_size <= 2 and num_extra_steps > 0
                 and not bool((cum_conf[:active_conf_rows] >= conf_threshold).any().item())):
             neg_col = torch.full((batch_size, ), -1, dtype=draft_token_ids_list[0].dtype, device=draft_token_ids.device)
-            draft_token_ids_list.extend([neg_col] * num_extra_steps)
+            draft_token_ids_list.extend([neg_col] * (num_extra_steps + pad_tail_steps))
+            return torch.stack(draft_token_ids_list, dim=1)
+
+        if num_extra_steps == 0:
+            if pad_tail_steps > 0:
+                neg_col = torch.full((batch_size, ), -1, dtype=draft_token_ids_list[0].dtype,
+                                     device=draft_token_ids.device)
+                draft_token_ids_list.extend([neg_col] * pad_tail_steps)
             return torch.stack(draft_token_ids_list, dim=1)
 
         arange_cache = getattr(self, "_step_arange_cache", None)
@@ -585,6 +604,10 @@ class HpuEagleProposer(EagleProposer):
                     break
             else:
                 draft_token_ids_list.append(draft_token_ids)
+
+        if pad_tail_steps > 0:
+            neg_col = torch.full((batch_size, ), -1, dtype=draft_token_ids_list[0].dtype, device=draft_token_ids.device)
+            draft_token_ids_list.extend([neg_col] * pad_tail_steps)
 
         # [batch_size, num_speculative_tokens]
         draft_token_ids = torch.stack(draft_token_ids_list, dim=1)

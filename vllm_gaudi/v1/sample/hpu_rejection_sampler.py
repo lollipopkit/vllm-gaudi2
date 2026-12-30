@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from vllm_gaudi.ops import hpu_sampler
 from vllm_gaudi.v1._vendored.sample import rejection_sampler
 import torch
 from typing import Callable, Optional
@@ -125,21 +126,30 @@ def rejection_sample_random(
     return _assemble_output(draft_token_ids, kept, replacement_token_ids, bonus_token_ids, num_drafts)
 
 
-def _random_inputs(num_draft_tokens: list[int], max_num_draft_tokens: int, vocab_size: int,
-                   generators: dict[int, torch.Generator], device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+def _random_inputs(
+    num_draft_tokens: list[int],
+    max_num_draft_tokens: int,
+    vocab_size: int,
+    generators: dict[int, torch.Generator],
+    device: torch.device,
+    draft_row_seeds: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Uniform samples for the drafts and inv_q for the recovered tokens.
 
-    Drawn as upstream does: for every request, then again from the generator
-    of each seeded request that has drafts (requests without drafts draw
-    nothing from it, for reproducibility). float32 instead of upstream's
-    float64, which Gaudi lacks. Uniform samples are kept above 0: one of 0
-    would keep a draft the target gives probability 0.
-
-    The exponential samples behind inv_q are -log of uniform ones. Gaudi's
-    exponential_() draws samples that are correlated across a row, which
-    skews the recovered tokens towards the most likely one.
+    When ``draft_row_seeds`` ([num_seqs, max_num_draft_tokens] int32) is supplied,
+    draws stateless deterministic hashed uniform and exponential samples without
+    stateful device RNG or per-request generator host loops. Note: fallback
+    recovery uses column 0's row seed with an independent salt (exact marginal
+    distribution since at most one position recovers per step).
     """
     num_seqs = len(num_draft_tokens)
+    if (draft_row_seeds is not None and max_num_draft_tokens > 0
+            and draft_row_seeds.shape == (num_seqs, max_num_draft_tokens)):
+        zero_idx = torch.zeros((1, 1), dtype=torch.int32, device=device)
+        uniform_probs = hpu_sampler.hashed_uniform(zero_idx, draft_row_seeds, salt=hpu_sampler._HASH_SALT_ACCEPT)
+        vocab_ids = torch.arange(vocab_size, dtype=torch.int32, device=device).view(1, vocab_size)
+        q = hpu_sampler.hashed_uniform(vocab_ids, draft_row_seeds[:, :1], salt=hpu_sampler._HASH_SALT_RECOVER)
+        return uniform_probs, q.log_().neg_().reciprocal_()
     uniform_probs = torch.rand((num_seqs, max_num_draft_tokens), dtype=torch.float32, device=device)
     q = torch.rand((num_seqs, vocab_size), dtype=torch.float32, device=device)
     for i, generator in generators.items():
@@ -186,9 +196,11 @@ def rejection_sample(
     assert sampling_metadata.temperature.shape[0] == num_seqs, \
         "Sampling metadata needs one row per request in the decode batch."
     target_probs = target_logits.softmax(dim=-1, dtype=torch.float32)
+    draft_row_seeds = getattr(sampling_metadata, "hpu_draft_row_seeds", None)
     uniform_probs, inv_q = _random_inputs(num_draft_tokens,
                                           draft_token_ids.numel() // num_seqs, target_probs.shape[-1],
-                                          sampling_metadata.generators, target_probs.device)
+                                          sampling_metadata.generators, target_probs.device,
+                                          draft_row_seeds=draft_row_seeds)
     return rejection_sample_random(draft_token_ids, target_probs, bonus_token_ids, num_draft_tokens,
                                    sampling_metadata.temperature < _SAMPLING_EPS, uniform_probs, inv_q)
 
