@@ -89,8 +89,36 @@ void main(tensor residual, tensor block_output, tensor injection, tensor norm_w,
             const float64 sum_sq = reduce_add_fast_nolut(sq0 + sq1, xmasks);
             const float64 inv_rms = rsqrt_nolut(sum_sq * inv_h + eps);
 
-            // Pass 2: GemmaRMSNorm from VLM (zero HBM re-read of combined).
-            for (int k = 0; k < n_vecs; k++)
+            // Pass 2: 4x-unrolled GemmaRMSNorm from VLM (hides norm_w load and VPU latency).
+            int k = 0;
+            for (; k + 3 < n_vecs; k += 4)
+            {
+                const int col0 = base_col + ((k + 0) << 6);
+                const int col1 = base_col + ((k + 1) << 6);
+                const int col2 = base_col + ((k + 2) << 6);
+                const int col3 = base_col + ((k + 3) << 6);
+                int5 wc0 = {col0, 0, 0, 0, 0}, wc1 = {col1, 0, 0, 0, 0};
+                int5 wc2 = {col2, 0, 0, 0, 0}, wc3 = {col3, 0, 0, 0, 0};
+                const float64 w0 = ld_bf16_as_f32(wc0, norm_w);
+                const float64 w1 = ld_bf16_as_f32(wc1, norm_w);
+                const float64 w2 = ld_bf16_as_f32(wc2, norm_w);
+                const float64 w3 = ld_bf16_as_f32(wc3, norm_w);
+                const float64 s0 = c_vlm[k + 0] * inv_rms;
+                const float64 s1 = c_vlm[k + 1] * inv_rms;
+                const float64 s2 = c_vlm[k + 2] * inv_rms;
+                const float64 s3 = c_vlm[k + 3] * inv_rms;
+                const float64 y0 = s0 * (1.0f + w0);
+                const float64 y1 = s1 * (1.0f + w1);
+                const float64 y2 = s2 * (1.0f + w2);
+                const float64 y3 = s3 * (1.0f + w3);
+                int5 oc0 = {col0, b, 0, 0, 0}, oc1 = {col1, b, 0, 0, 0};
+                int5 oc2 = {col2, b, 0, 0, 0}, oc3 = {col3, b, 0, 0, 0};
+                st_f32_as_bf16(oc0, xn_out, y0);
+                st_f32_as_bf16(oc1, xn_out, y1);
+                st_f32_as_bf16(oc2, xn_out, y2);
+                st_f32_as_bf16(oc3, xn_out, y3);
+            }
+            for (; k < n_vecs; k++)
             {
                 const int col = base_col + (k << 6);
                 int5 wc = {col, 0, 0, 0, 0};

@@ -24,37 +24,42 @@
 #define MAX_GROUPS 512
 #define MAX_CORES 64
 
-#define INSERT_DRAW(e_in, rs_in)                     \
-    do                                               \
-    {                                                \
-        int _e = (e_in);                             \
-        if (_e < 0 || _e >= num_experts)             \
-            break;                                   \
-        int _g = e_to_grp[_e];                       \
-        if (_g < 0 || (raw_e_cnt[_g] & 0xF) >= 4)    \
-        {                                            \
-            if (num_groups < group_limit)            \
-            {                                        \
-                _g = num_groups++;                   \
-                e_to_grp[_e] = _g;                   \
-                raw_e_cnt[_g] = _e << 4;             \
-            }                                        \
-            else                                     \
-            {                                        \
-                _g = -1;                             \
-            }                                        \
-        }                                            \
-        if (_g >= 0)                                 \
-        {                                            \
-            const int _ec = raw_e_cnt[_g];           \
-            const int _c = _ec & 0xF;                \
-            const int _idx = _c >> 1;                \
-            if (_c & 1)                              \
-                raw_rs[_g][_idx] |= ((rs_in) << 16); \
-            else                                     \
-                raw_rs[_g][_idx] = (rs_in);          \
-            raw_e_cnt[_g] = _ec + 1;                 \
-        }                                            \
+#include "inkling2_bf16_common.h"
+
+// e_to_grp[e] stores (g << 4) | cnt (0 = unused, cnt in 1..4).
+// (_gc & 3) == 0 detects BOTH unused (cnt==0) and full (cnt==4) in a single instruction,
+// avoiding any raw_e_cnt[g] read on both the ~80% fast new-group path and the append path.
+#define INSERT_DRAW(e_in, rs_in)                              \
+    do                                                        \
+    {                                                         \
+        const int _e = (e_in);                                \
+        if ((unsigned int)_e >= (unsigned int)eff_experts)    \
+            break;                                            \
+        const int _gc = e_to_grp[_e];                         \
+        if ((_gc & 3) == 0)                                   \
+        {                                                     \
+            if (num_groups < group_limit)                     \
+            {                                                 \
+                const int _g = num_groups++;                  \
+                e_to_grp[_e] = (_g << 4) | 1;                 \
+                raw_e_cnt[_g] = (_e << 4) | 1;                \
+                raw_rs[_g][0] = (rs_in);                      \
+                raw_rs[_g][1] = 0;                            \
+            }                                                 \
+        }                                                     \
+        else                                                  \
+        {                                                     \
+            const int _g = _gc >> 4;                          \
+            const int _c = _gc & 0xF;                         \
+            e_to_grp[_e] = _gc + 1;                           \
+            raw_e_cnt[_g] = (_e << 4) | (_c + 1);             \
+            if (_c == 1)                                      \
+                raw_rs[_g][0] |= ((rs_in) << 16);             \
+            else if (_c == 2)                                 \
+                raw_rs[_g][1] = (rs_in);                      \
+            else                                              \
+                raw_rs[_g][1] |= ((rs_in) << 16);             \
+        }                                                     \
     } while (0)
 
 void main(tensor topk_ids, tensor group_meta, tensor group_count,
@@ -64,15 +69,17 @@ void main(tensor topk_ids, tensor group_meta, tensor group_count,
     const int B = get_dim_size(topk_ids, 1);
     const int meta_width = get_dim_size(group_meta, 0);
     const int group_limit = (meta_width < MAX_GROUPS) ? meta_width : MAX_GROUPS;
+    const int eff_experts = (num_experts <= 0) ? 0 : ((num_experts < MAX_EXPERTS) ? num_experts : MAX_EXPERTS);
+    const int eff_cores = (num_cores < 1) ? 1 : ((num_cores > MAX_CORES) ? MAX_CORES : num_cores);
 
-    // Bit-packed 32-bit int arrays keep static SLM at ~9.7 KiB (< 16 KiB Gaudi2 SLM limit):
+    // Bit-packed 32-bit int arrays keep static SLM at ~9.2 KiB (< 16 KiB Gaudi2 SLM limit):
     //   raw_e_cnt[g] = (e << 4) | cnt, raw_rs[g][0..1] = rs0|(rs1<<16), rs2|(rs3<<16),
     //   order_cnt[g] = (src << 4) | cnt.
     int e_to_grp[MAX_EXPERTS];
     int raw_e_cnt[MAX_GROUPS];
     int raw_rs[MAX_GROUPS][2];
     int order_cnt[MAX_GROUPS];
-    int b_out[2][MAX_CORES + 1];
+    int row_buf[4];
 
     #pragma clang loop unroll(disable)
     for (int b = 0; b < B; b += 4)
@@ -81,20 +88,25 @@ void main(tensor topk_ids, tensor group_meta, tensor group_count,
         prefetch(gen_addr(pf, topk_ids));
     }
 
-    const int E4 = num_experts & ~3;
+    // 4-stripe clear prevents LLVM LoopIdiomRecognize from collapsing into a slow 1-store/12-cycle memset.
+    const int q_e = eff_experts >> 2;
+    const int q2_e = q_e << 1;
+    const int q3_e = q2_e + q_e;
+    const int q4_e = q_e << 2;
     #pragma clang loop unroll(disable)
-    for (int e = 0; e < E4; e += 4)
+    for (int e = 0; e < q_e; e++)
     {
-        e_to_grp[e + 0] = -1;
-        e_to_grp[e + 1] = -1;
-        e_to_grp[e + 2] = -1;
-        e_to_grp[e + 3] = -1;
+        e_to_grp[e] = 0;
+        e_to_grp[e + q_e] = 0;
+        e_to_grp[e + q2_e] = 0;
+        e_to_grp[e + q3_e] = 0;
     }
     #pragma clang loop unroll(disable)
-    for (int e = E4; e < num_experts; e++)
-        e_to_grp[e] = -1;
+    for (int e = q4_e; e < eff_experts; e++)
+        e_to_grp[e] = 0;
 
-    // Stream topk_ids (4x-unrolled global loads) directly into cnt<=4 expert groups.
+    // Pipeline global scalar loads in chunks of 4 into SLM row_buf, then run a single compact
+    // INSERT_DRAW body (keeps I-cache footprint small while hiding HBM/L2 load latency).
     const int topK4 = topK & ~3;
     int rs = 0;
     int num_groups = 0;
@@ -105,16 +117,17 @@ void main(tensor topk_ids, tensor group_meta, tensor group_count,
         #pragma clang loop unroll(disable)
         for (int s = 0; s < topK4; s += 4)
         {
-            const int v0 = s_i32_ld_g((__global__ int*)gen_addr(c0, topk_ids));
-            const int v1 = s_i32_ld_g((__global__ int*)gen_addr(c1, topk_ids));
-            const int v2 = s_i32_ld_g((__global__ int*)gen_addr(c2, topk_ids));
-            const int v3 = s_i32_ld_g((__global__ int*)gen_addr(c3, topk_ids));
+            row_buf[0] = s_i32_ld_g((__global__ int*)gen_addr(c0, topk_ids));
+            row_buf[1] = s_i32_ld_g((__global__ int*)gen_addr(c1, topk_ids));
+            row_buf[2] = s_i32_ld_g((__global__ int*)gen_addr(c2, topk_ids));
+            row_buf[3] = s_i32_ld_g((__global__ int*)gen_addr(c3, topk_ids));
             c0[0] += 4; c1[0] += 4; c2[0] += 4; c3[0] += 4;
-            INSERT_DRAW(v0, rs + 0);
-            INSERT_DRAW(v1, rs + 1);
-            INSERT_DRAW(v2, rs + 2);
-            INSERT_DRAW(v3, rs + 3);
-            rs += 4;
+            #pragma clang loop unroll(disable)
+            for (int k = 0; k < 4; k++)
+            {
+                INSERT_DRAW(row_buf[k], rs);
+                rs++;
+            }
         }
         #pragma clang loop unroll(disable)
         for (int s = topK4; s < topK; s++)
@@ -126,11 +139,19 @@ void main(tensor topk_ids, tensor group_meta, tensor group_count,
         }
     }
 
-    // O(G) 4-bucket counting sort by ascending cnt (1, 2, 3, 4).
+    // O(G) 4-bucket counting sort by ascending cnt (1, 2, 3, 4), 2x interleaved (compact + hides SLM latency).
     int bc[4] = {0, 0, 0, 0};
+    const int G2 = num_groups & ~1;
     #pragma clang loop unroll(disable)
-    for (int g = 0; g < num_groups; g++)
-        bc[(raw_e_cnt[g] & 0xF) - 1]++;
+    for (int g = 0; g < G2; g += 2)
+    {
+        const int c0 = (raw_e_cnt[g + 0] & 0xF) - 1;
+        const int c1 = (raw_e_cnt[g + 1] & 0xF) - 1;
+        bc[c0]++;
+        bc[c1]++;
+    }
+    if (G2 < num_groups)
+        bc[(raw_e_cnt[G2] & 0xF) - 1]++;
 
     int off[4];
     off[0] = 0;
@@ -139,101 +160,89 @@ void main(tensor topk_ids, tensor group_meta, tensor group_count,
     off[3] = off[2] + bc[2];
 
     const int w_lut[5] = {0, 10, 14, 19, 25};
-    int total_w = 0;
+    const int total_w = bc[0] * 10 + bc[1] * 14 + bc[2] * 19 + bc[3] * 25;
     #pragma clang loop unroll(disable)
-    for (int g = 0; g < num_groups; g++)
+    for (int g = 0; g < G2; g += 2)
     {
-        const int c = raw_e_cnt[g] & 0xF;
-        const int dst = off[c - 1]++;
-        order_cnt[dst] = (g << 4) | c;
-        total_w += w_lut[c];
+        const int c0 = raw_e_cnt[g + 0] & 0xF;
+        const int c1 = raw_e_cnt[g + 1] & 0xF;
+        const int d0 = off[c0 - 1]++;
+        const int d1 = off[c1 - 1]++;
+        order_cnt[d0] = ((g + 0) << 4) | c0;
+        order_cnt[d1] = ((g + 1) << 4) | c1;
+    }
+    if (G2 < num_groups)
+    {
+        const int c = raw_e_cnt[G2] & 0xF;
+        order_cnt[off[c - 1]++] = (G2 << 4) | c;
     }
 
-    // Single-pass exact boundary partitioning for both n_w13_blks and n_w2_blks:
-    // the group index g where cw_g <= c * total_w / num_cores < cw_{g+1} is independent of n_blks,
-    // so both w13 and w2 boundaries share one O(G + num_cores) integer walk with zero float/div ops.
+    // Single-pass scalar group walk + 64-lane VPU parallel tile-boundary math for all cores at once.
+    const int64 lane = (int64)read_lane_id_4b_b();
     const int same_blks = (n_w2_blks == n_w13_blks) ? 1 : 0;
     const int total_tiles0 = num_groups * n_w13_blks;
     const int total_tiles1 = num_groups * n_w2_blks;
-    b_out[0][0] = 0;
-    b_out[1][0] = 0;
 
+    int64 v_g = 0, v_cw = 0, v_w = 1;
     int g = 0, cw = 0;
     int w = (num_groups > 0) ? w_lut[order_cnt[0] & 0xF] : 1;
     int target_w = 0;
-    int prev_b0 = 0, prev_b1 = 0;
     #pragma clang loop unroll(disable)
-    for (int c = 1; c < num_cores; c++)
+    for (int c = 1; c < eff_cores; c++)
     {
         target_w += total_w;
         #pragma clang loop unroll(disable)
-        while (g < num_groups && (cw + w) * num_cores <= target_w)
+        while (g < num_groups && (cw + w) * eff_cores <= target_w)
         {
             cw += w;
             g++;
             if (g < num_groups)
                 w = w_lut[order_cnt[g] & 0xF];
         }
-        int b0, b1;
-        if (g >= num_groups)
-        {
-            b0 = total_tiles0;
-            b1 = total_tiles1;
-        }
-        else
-        {
-            const int rem_nc = target_w - cw * num_cores;
-            const int w_nc = w * num_cores;
-            const int half_w_nc = w_nc >> 1;
-
-            int rem0 = rem_nc * n_w13_blks + half_w_nc;
-            int blk0 = 0;
-            #pragma clang loop unroll(disable)
-            while (rem0 >= w_nc && blk0 < n_w13_blks)
-            {
-                rem0 -= w_nc;
-                blk0++;
-            }
-            b0 = g * n_w13_blks + blk0;
-
-            if (same_blks)
-            {
-                b1 = b0;
-            }
-            else
-            {
-                int rem1 = rem_nc * n_w2_blks + half_w_nc;
-                int blk1 = 0;
-                #pragma clang loop unroll(disable)
-                while (rem1 >= w_nc && blk1 < n_w2_blks)
-                {
-                    rem1 -= w_nc;
-                    blk1++;
-                }
-                b1 = g * n_w2_blks + blk1;
-            }
-        }
-        if (b0 < prev_b0)
-            b0 = prev_b0;
-        if (b0 > total_tiles0)
-            b0 = total_tiles0;
-        b_out[0][c] = b0;
-        prev_b0 = b0;
-
-        if (!same_blks)
-        {
-            if (b1 < prev_b1)
-                b1 = prev_b1;
-            if (b1 > total_tiles1)
-                b1 = total_tiles1;
-            b_out[1][c] = b1;
-            prev_b1 = b1;
-        }
+        const bool64 mc = v_i32_cmp_eq_b(lane, c);
+        v_g = v_i32_mov_vb(g, 0, v_g, mc, 0);
+        v_cw = v_i32_mov_vb(cw, 0, v_cw, mc, 0);
+        v_w = v_i32_mov_vb(w, 0, v_w, mc, 0);
     }
-    b_out[0][num_cores] = total_tiles0;
-    b_out[1][num_cores] = total_tiles1;
 
-    const int64 lane = (int64)read_lane_id_4b_b();
+    // Compute exact round-to-nearest tile boundaries across all cores simultaneously on the 64-lane VPU.
+    // Zero out inactive lanes (>= eff_cores) before multiplying so v_rem_nc stays bounded in [0, w*eff_cores).
+    const int64 v_active_lane = v_i32_mov_vb((int64)0, 0, lane, v_i32_cmp_geq_b(lane, eff_cores), 0);
+    const int64 v_target_w = v_active_lane * total_w;
+    const int64 v_rem_nc = v_target_w - v_cw * eff_cores;
+    const int64 v_w_nc = v_w * eff_cores;
+    const int64 v_half_w_nc = v_w_nc >> 1;
+    const float64 v_inv_w_nc = rcp_pos_nolut(v_convert_i32_to_f32_b(v_w_nc, 0, 0, 1, 0));
+
+    const int64 v_rem0 = v_rem_nc * n_w13_blks + v_half_w_nc;
+    int64 v_blk0 = v_convert_f32_to_i32_b(v_convert_i32_to_f32_b(v_rem0, 0, 0, 1, 0) * v_inv_w_nc, SW_RZ, 0, 1, 0);
+    v_blk0 = v_i32_mov_vb(v_blk0 - 1, 0, v_blk0, v_i32_cmp_grt_b(v_blk0 * v_w_nc, v_rem0), 0);
+    v_blk0 = v_i32_mov_vb(v_blk0 + 1, 0, v_blk0, v_i32_cmp_leq_b((v_blk0 + 1) * v_w_nc, v_rem0), 0);
+    v_blk0 = v_i32_min_b(v_i32_max_b(v_blk0, 0), n_w13_blks);
+    int64 v_b13 = v_g * n_w13_blks + v_blk0;
+    const bool64 m_past = v_i32_cmp_geq_b(v_g, num_groups);
+    v_b13 = v_i32_mov_vb((int64)total_tiles0, 0, v_b13, m_past, 0);
+    v_b13 = v_i32_min_b(v_i32_max_b(v_b13, 0), total_tiles0);
+    v_b13 = v_i32_mov_vb((int64)0, 0, v_b13, v_i32_cmp_eq_b(lane, 0), 0);
+    v_b13 = v_i32_mov_vb((int64)total_tiles0, 0, v_b13, v_i32_cmp_eq_b(lane, eff_cores), 0);
+    v_b13 = v_i32_mov_vb((int64)0, 0, v_b13, v_i32_cmp_grt_b(lane, eff_cores), 0);
+
+    int64 v_b2 = v_b13;
+    if (!same_blks)
+    {
+        const int64 v_rem1 = v_rem_nc * n_w2_blks + v_half_w_nc;
+        int64 v_blk1 = v_convert_f32_to_i32_b(v_convert_i32_to_f32_b(v_rem1, 0, 0, 1, 0) * v_inv_w_nc, SW_RZ, 0, 1, 0);
+        v_blk1 = v_i32_mov_vb(v_blk1 - 1, 0, v_blk1, v_i32_cmp_grt_b(v_blk1 * v_w_nc, v_rem1), 0);
+        v_blk1 = v_i32_mov_vb(v_blk1 + 1, 0, v_blk1, v_i32_cmp_leq_b((v_blk1 + 1) * v_w_nc, v_rem1), 0);
+        v_blk1 = v_i32_min_b(v_i32_max_b(v_blk1, 0), n_w2_blks);
+        v_b2 = v_g * n_w2_blks + v_blk1;
+        v_b2 = v_i32_mov_vb((int64)total_tiles1, 0, v_b2, m_past, 0);
+        v_b2 = v_i32_min_b(v_i32_max_b(v_b2, 0), total_tiles1);
+        v_b2 = v_i32_mov_vb((int64)0, 0, v_b2, v_i32_cmp_eq_b(lane, 0), 0);
+        v_b2 = v_i32_mov_vb((int64)total_tiles1, 0, v_b2, v_i32_cmp_eq_b(lane, eff_cores), 0);
+        v_b2 = v_i32_mov_vb((int64)0, 0, v_b2, v_i32_cmp_grt_b(lane, eff_cores), 0);
+    }
+
     int n_chunks = (num_groups + 63) >> 6;
     if (n_chunks < 1)
         n_chunks = 1;
@@ -247,32 +256,46 @@ void main(tensor topk_ids, tensor group_meta, tensor group_count,
         int g_end = g_base + 64;
         if (g_end > num_groups)
             g_end = num_groups;
-        int64 v_e = 0, v_cnt = 0, v_r0 = 0, v_r1 = 0, v_r2 = 0, v_r3 = 0;
+        const int g_end2 = g_base + ((g_end - g_base) & ~1);
+        int64 v_ec = 0, v_rs01 = 0, v_rs23 = 0;
+
+        // Gather only 3 packed words per group into VRF (halves scalar->vector inserts),
+        // then unpack all 6 output rows in parallel across 64 lanes on the VPU.
         #pragma clang loop unroll(disable)
-        for (int g = g_base; g < g_end; g++)
+        for (int gg = g_base; gg < g_end2; gg += 2)
         {
-            const int oc_v = order_cnt[g];
-            const int src = oc_v >> 4;
-            const int cnt = oc_v & 0xF;
-            const int rs01 = raw_rs[src][0];
-            const int r0 = rs01 & 0xFFFF;
-            const int r1 = (cnt > 1) ? ((rs01 >> 16) & 0xFFFF) : r0;
-            int r2 = r0, r3 = r0;
-            if (cnt > 2)
-            {
-                const int rs23 = raw_rs[src][1];
-                r2 = rs23 & 0xFFFF;
-                if (cnt > 3)
-                    r3 = (rs23 >> 16) & 0xFFFF;
-            }
-            const bool64 m = v_i32_cmp_eq_b(lane, g - g_base);
-            v_e = v_i32_mov_vb(raw_e_cnt[src] >> 4, 0, v_e, m, 0);
-            v_cnt = v_i32_mov_vb(cnt, 0, v_cnt, m, 0);
-            v_r0 = v_i32_mov_vb(r0, 0, v_r0, m, 0);
-            v_r1 = v_i32_mov_vb(r1, 0, v_r1, m, 0);
-            v_r2 = v_i32_mov_vb(r2, 0, v_r2, m, 0);
-            v_r3 = v_i32_mov_vb(r3, 0, v_r3, m, 0);
+            const int s0 = order_cnt[gg + 0] >> 4;
+            const int s1 = order_cnt[gg + 1] >> 4;
+            const int ec0 = raw_e_cnt[s0];
+            const int ec1 = raw_e_cnt[s1];
+            const int a0 = raw_rs[s0][0], b0 = raw_rs[s0][1];
+            const int a1 = raw_rs[s1][0], b1 = raw_rs[s1][1];
+            const int l0 = gg - g_base;
+            const bool64 m0 = v_i32_cmp_eq_b(lane, l0);
+            const bool64 m1 = v_i32_cmp_eq_b(lane, l0 + 1);
+            v_ec = v_i32_mov_vb(ec0, 0, v_ec, m0, 0);
+            v_rs01 = v_i32_mov_vb(a0, 0, v_rs01, m0, 0);
+            v_rs23 = v_i32_mov_vb(b0, 0, v_rs23, m0, 0);
+            v_ec = v_i32_mov_vb(ec1, 0, v_ec, m1, 0);
+            v_rs01 = v_i32_mov_vb(a1, 0, v_rs01, m1, 0);
+            v_rs23 = v_i32_mov_vb(b1, 0, v_rs23, m1, 0);
         }
+        if (g_end2 < g_end)
+        {
+            const int src = order_cnt[g_end2] >> 4;
+            const bool64 m = v_i32_cmp_eq_b(lane, g_end2 - g_base);
+            v_ec = v_i32_mov_vb(raw_e_cnt[src], 0, v_ec, m, 0);
+            v_rs01 = v_i32_mov_vb(raw_rs[src][0], 0, v_rs01, m, 0);
+            v_rs23 = v_i32_mov_vb(raw_rs[src][1], 0, v_rs23, m, 0);
+        }
+
+        const int64 v_e = (int64)v_u32_shr_b((uint64)v_ec, 4);
+        const int64 v_cnt = v_ec & 0xF;
+        const int64 v_r0 = v_rs01 & 0xFFFF;
+        const int64 v_r1 = v_i32_mov_vb((int64)(v_u32_shr_b((uint64)v_rs01, 16) & 0xFFFFu), 0, v_r0, v_i32_cmp_grt_b(v_cnt, 1), 0);
+        const int64 v_r2 = v_i32_mov_vb(v_rs23 & 0xFFFF, 0, v_r0, v_i32_cmp_grt_b(v_cnt, 2), 0);
+        const int64 v_r3 = v_i32_mov_vb((int64)(v_u32_shr_b((uint64)v_rs23, 16) & 0xFFFFu), 0, v_r0, v_i32_cmp_grt_b(v_cnt, 3), 0);
+
         int5 oc = {g_base, 0, 0, 0, 0};
         v_i32_st_tnsr(oc, group_meta, v_e);
         oc[1] = 1; v_i32_st_tnsr(oc, group_meta, v_cnt);
@@ -283,36 +306,17 @@ void main(tensor topk_ids, tensor group_meta, tensor group_count,
     }
 
     {
-        int64 v_b13 = 0, v_b2 = 0;
-        const int c_end = (num_cores + 1 < 64) ? (num_cores + 1) : 64;
-        if (same_blks)
-        {
-            #pragma clang loop unroll(disable)
-            for (int c = 0; c < c_end; c++)
-                v_b13 = v_i32_mov_vb(b_out[0][c], 0, v_b13, v_i32_cmp_eq_b(lane, c), 0);
-            v_b2 = v_b13;
-        }
-        else
-        {
-            #pragma clang loop unroll(disable)
-            for (int c = 0; c < c_end; c++)
-            {
-                const bool64 m = v_i32_cmp_eq_b(lane, c);
-                v_b13 = v_i32_mov_vb(b_out[0][c], 0, v_b13, m, 0);
-                v_b2 = v_i32_mov_vb(b_out[1][c], 0, v_b2, m, 0);
-            }
-        }
         int5 oc = {0, 6, 0, 0, 0};
         v_i32_st_tnsr(oc, group_meta, v_b13);
         oc[1] = 7;
         v_i32_st_tnsr(oc, group_meta, v_b2);
     }
-    if (num_cores >= 64)
+    if (eff_cores == 64)
     {
         int5 oc = {64, 6, 0, 0, 0};
-        v_i32_st_tnsr_partial(oc, group_meta, (int64)b_out[0][64], 0, 0, 0, 1, 0);
+        v_i32_st_tnsr_partial(oc, group_meta, (int64)total_tiles0, 0, 0, 0, 1, 0);
         oc[1] = 7;
-        v_i32_st_tnsr_partial(oc, group_meta, (int64)b_out[same_blks ? 0 : 1][64], 0, 0, 0, 1, 0);
+        v_i32_st_tnsr_partial(oc, group_meta, (int64)total_tiles1, 0, 0, 0, 1, 0);
     }
 
     int64 v_gc = v_i32_mov_vb(num_groups, 0, (int64)0, v_i32_cmp_eq_b(lane, 0), 0);

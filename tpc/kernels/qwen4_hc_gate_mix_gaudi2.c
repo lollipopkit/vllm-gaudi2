@@ -24,7 +24,31 @@ void main(tensor xn, tensor gate, tensor block_input, int hc_count)
         {
             const int d = v << 6;
             float64 acc = 0.0f;
-            for (int s = 0; s < hc_count; s++)
+            int s = 0;
+            for (; s + 3 < hc_count; s += 4)
+            {
+                int5 ic0 = {(s + 0) * H + d, b, 0, 0, 0};
+                int5 ic1 = {(s + 1) * H + d, b, 0, 0, 0};
+                int5 ic2 = {(s + 2) * H + d, b, 0, 0, 0};
+                int5 ic3 = {(s + 3) * H + d, b, 0, 0, 0};
+                const float64_quad_t sg = sigmoid_or_silu_fast_bf16_x4(
+                    ld_bf16_as_f32(ic0, gate), ld_bf16_as_f32(ic1, gate),
+                    ld_bf16_as_f32(ic2, gate), ld_bf16_as_f32(ic3, gate), 1);
+                acc = v_f32_mac_b(sg.v0, ld_bf16_as_f32(ic0, xn), acc);
+                acc = v_f32_mac_b(sg.v1, ld_bf16_as_f32(ic1, xn), acc);
+                acc = v_f32_mac_b(sg.v2, ld_bf16_as_f32(ic2, xn), acc);
+                acc = v_f32_mac_b(sg.v3, ld_bf16_as_f32(ic3, xn), acc);
+            }
+            for (; s + 1 < hc_count; s += 2)
+            {
+                int5 ic0 = {(s + 0) * H + d, b, 0, 0, 0};
+                int5 ic1 = {(s + 1) * H + d, b, 0, 0, 0};
+                const float64_pair_t sg = sigmoid_or_silu_fast_bf16_x2(
+                    ld_bf16_as_f32(ic0, gate), ld_bf16_as_f32(ic1, gate), 1);
+                acc = v_f32_mac_b(sg.v1, ld_bf16_as_f32(ic0, xn), acc);
+                acc = v_f32_mac_b(sg.v2, ld_bf16_as_f32(ic1, xn), acc);
+            }
+            for (; s < hc_count; s++)
             {
                 int5 ic = {s * H + d, b, 0, 0, 0};
                 const float64 xv = ld_bf16_as_f32(ic, xn);

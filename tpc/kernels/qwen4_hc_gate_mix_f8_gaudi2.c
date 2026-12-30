@@ -35,24 +35,46 @@ void main(tensor xn, tensor gate, tensor out_f8, tensor out_sc, tensor block_inp
         bfloat128 am = 0;
         int slot = 0;
 
-        // Pass 1: gated stream mix, store BF16 block_input, pack BF16 into VLM, track per-row amax.
+        // Pass 1: 4x VPU-pipelined gated stream mix, store BF16 block_input, pack BF16 into VLM, track per-row amax.
         for (int d = 0; d < H128; d += 128, slot++)
         {
             float64 acc0 = 0.0f;
             float64 acc1 = 0.0f;
-            for (int s = 0; s < hc_count; s++)
+            int s = 0;
+            for (; s + 1 < hc_count; s += 2)
+            {
+                const int col0 = s * H + d;
+                const int col1 = (s + 1) * H + d;
+                int5 ic00 = {col0, b, 0, 0, 0};
+                int5 ic01 = {col0 + 64, b, 0, 0, 0};
+                int5 ic10 = {col1, b, 0, 0, 0};
+                int5 ic11 = {col1 + 64, b, 0, 0, 0};
+                const float64 g00 = ld_bf16_as_f32(ic00, gate);
+                const float64 g01 = ld_bf16_as_f32(ic01, gate);
+                const float64 g10 = ld_bf16_as_f32(ic10, gate);
+                const float64 g11 = ld_bf16_as_f32(ic11, gate);
+                const float64_quad_t sg = sigmoid_or_silu_fast_bf16_x4(g00, g01, g10, g11, 1);
+                const float64 x00 = ld_bf16_as_f32(ic00, xn);
+                const float64 x01 = ld_bf16_as_f32(ic01, xn);
+                const float64 x10 = ld_bf16_as_f32(ic10, xn);
+                const float64 x11 = ld_bf16_as_f32(ic11, xn);
+                acc0 = v_f32_mac_b(sg.v0, x00, acc0);
+                acc1 = v_f32_mac_b(sg.v1, x01, acc1);
+                acc0 = v_f32_mac_b(sg.v2, x10, acc0);
+                acc1 = v_f32_mac_b(sg.v3, x11, acc1);
+            }
+            for (; s < hc_count; s++)
             {
                 const int col = s * H + d;
                 int5 ic0 = {col, b, 0, 0, 0};
                 int5 ic1 = {col + 64, b, 0, 0, 0};
-                const float64 x0 = ld_bf16_as_f32(ic0, xn);
-                const float64 x1 = ld_bf16_as_f32(ic1, xn);
                 const float64 g0 = ld_bf16_as_f32(ic0, gate);
                 const float64 g1 = ld_bf16_as_f32(ic1, gate);
-                const float64 sg0 = sigmoid_zero_lut(g0);
-                const float64 sg1 = sigmoid_zero_lut(g1);
-                acc0 = v_f32_mac_b(sg0, x0, acc0);
-                acc1 = v_f32_mac_b(sg1, x1, acc1);
+                const float64_pair_t sg = sigmoid_or_silu_fast_bf16_x2(g0, g1, 1);
+                const float64 x0 = ld_bf16_as_f32(ic0, xn);
+                const float64 x1 = ld_bf16_as_f32(ic1, xn);
+                acc0 = v_f32_mac_b(sg.v1, x0, acc0);
+                acc1 = v_f32_mac_b(sg.v2, x1, acc1);
             }
             const bfloat128 b0 = v_convert_f32_to_bf16_b(acc0 * inv_hc, 0, 0, 0, 1, 0);
             const bfloat128 b1 = v_convert_f32_to_bf16_b(acc1 * inv_hc, 0, 0, 0, 1, 0);
@@ -68,7 +90,22 @@ void main(tensor xn, tensor gate, tensor out_f8, tensor out_sc, tensor block_inp
         if (H & 64)
         {
             float64 acc0 = 0.0f;
-            for (int s = 0; s < hc_count; s++)
+            int s = 0;
+            for (; s + 3 < hc_count; s += 4)
+            {
+                int5 ic0 = {(s + 0) * H + H128, b, 0, 0, 0};
+                int5 ic1 = {(s + 1) * H + H128, b, 0, 0, 0};
+                int5 ic2 = {(s + 2) * H + H128, b, 0, 0, 0};
+                int5 ic3 = {(s + 3) * H + H128, b, 0, 0, 0};
+                const float64_quad_t sg = sigmoid_or_silu_fast_bf16_x4(
+                    ld_bf16_as_f32(ic0, gate), ld_bf16_as_f32(ic1, gate),
+                    ld_bf16_as_f32(ic2, gate), ld_bf16_as_f32(ic3, gate), 1);
+                acc0 = v_f32_mac_b(sg.v0, ld_bf16_as_f32(ic0, xn), acc0);
+                acc0 = v_f32_mac_b(sg.v1, ld_bf16_as_f32(ic1, xn), acc0);
+                acc0 = v_f32_mac_b(sg.v2, ld_bf16_as_f32(ic2, xn), acc0);
+                acc0 = v_f32_mac_b(sg.v3, ld_bf16_as_f32(ic3, xn), acc0);
+            }
+            for (; s < hc_count; s++)
             {
                 int5 ic0 = {s * H + H128, b, 0, 0, 0};
                 const float64 x0 = ld_bf16_as_f32(ic0, xn);
